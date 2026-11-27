@@ -1,21 +1,28 @@
 #!/usr/bin/env node
 /**
- * Gitee 镜像同步：把这次发版的三个平台更新包（自动更新用）和手工安装包
- * （dmg / msi）镜像到 Gitee，并把更新清单里的下载地址改成 Gitee。客户端
- * 检查更新时先读 Gitee 清单，读不到（超时 / 404）再读 GitHub 清单兜底。
+ * Gitee 镜像同步：把这次发版要镜像的更新包和手工安装包（dmg / msi）传到 Gitee，
+ * 并把更新清单里的下载地址改成 Gitee。客户端检查更新时先读 Gitee 清单，读不到
+ * （超时 / 404）再读 GitHub 清单兜底。
+ *
+ * 正式版（release.yml 的 gitee-sync job、Gitee Backfill）只镜像 Windows 的
+ * setup.exe 与手工安装包；macOS 的两个 .app.tar.gz 不传 Gitee，清单里 darwin
+ * 条目保留 GitHub 地址（它们只给自动更新用，占 Gitee 附件容量最大）。
+ * beta 通道只发 Gitee，仍然三个平台的载荷全传，见 PLATFORMS 的 mirrorStable。
  *
  * 为什么单开一个脚本，而不是塞进 release.mjs：
  *   三个平台的构建 job 是并行的、各自只合并自己那条清单；镜像必须等三份安装包
  *   都齐了才有意义，所以放在全部构建成功之后串行跑一次。Gitee 侧只有一个写者，
  *   不用处理并发写清单。
  *
- * Gitee 侧结构（和 GitHub 一一对应）：
- *   - 每次发版建一个 tag `vX.Y.Z` + 同 tag 的发行版，附件名与 GitHub 完全相同
- *     （ws-workbench-setup.exe / ws-workbench_<arch>.app.tar.gz 这些更新载荷，
- *     外加 ws-workbench_<ver>_<arch>.dmg / ws-workbench_<ver>_x64_en-US.msi
- *     这些手工安装包），旧版本的下载地址不会失效。
+ * Gitee 侧结构：
+ *   - 每次发版建一个 tag `vX.Y.Z` + 同 tag 的发行版，附件名与 GitHub 一致
+ *     （ws-workbench-setup.exe，加 ws-workbench_<ver>_<arch>.dmg /
+ *     ws-workbench_<ver>_x64_en-US.msi 这些手工安装包），旧版本的下载地址不会失效。
  *   - 清单文件：<默认分支>/updates/latest.json，客户端从 raw 地址读取。
  *   - 全程只用 Gitee API（私人令牌），不在 Gitee 上推 git。
+ *   - 发行版页面上那两行「下载 Source code (zip) / (tar.gz)」是 Gitee 按 tag 自动
+ *     生成的源码包（/archive/refs/tags/<tag>.zip），不是脚本传的附件，API 没有开关；
+ *     Gitee 仓库里只有清单和 README，所以那两个包本身很小。
  *
  * 顺序上先写一份「下载地址还是 GitHub」的清单到 Gitee，再上传附件、校验、
  * 最后把地址换成 Gitee：即使上传失败，Gitee 清单里的版本号也是最新的，
@@ -61,12 +68,19 @@ const GITHUB_BRANCH = process.env.GITHUB_BRANCH || 'main'
 /**
  * 更新载荷：本地文件名（与 release.mjs 的 assetFile 一致）→ 更新清单里的平台键。
  * 上传到 Gitee 时沿用同名文件，清单里的 URL 按 `releases/download/<tag>/<文件名>` 拼。
+ *
+ * `mirrorStable` 决定正式版镜像要不要传这份载荷：macOS 的 .app.tar.gz 只给自动
+ * 更新用、体积最大，正式版不再存一份到 Gitee（省仓库附件容量，也少传两个大包），
+ * 清单里 darwin 两个条目保留 GitHub 地址；beta 通道只有 Gitee 一个源，照常全传。
  */
 const PLATFORMS = [
-  { key: 'windows-x86_64', asset: 'ws-workbench-setup.exe' },
-  { key: 'darwin-aarch64', asset: 'ws-workbench_aarch64.app.tar.gz' },
-  { key: 'darwin-x86_64', asset: 'ws-workbench_x86_64.app.tar.gz' },
+  { key: 'windows-x86_64', asset: 'ws-workbench-setup.exe', mirrorStable: true },
+  { key: 'darwin-aarch64', asset: 'ws-workbench_aarch64.app.tar.gz', mirrorStable: false },
+  { key: 'darwin-x86_64', asset: 'ws-workbench_x86_64.app.tar.gz', mirrorStable: false },
 ]
+
+/** 正式版镜像的平台集合（beta 通道不走这里，用完整的 PLATFORMS）。 */
+const STABLE_PLATFORMS = PLATFORMS.filter((platform) => platform.mirrorStable)
 
 /**
  * 手工安装包：自动更新用不到 dmg / msi（macOS 走 .app.tar.gz，Windows 走 NSIS
@@ -137,12 +151,12 @@ function fetchBranch(branch) {
 }
 
 /** 找到本次要镜像的更新载荷和手工安装包；缺哪份就跳过哪份（载荷缺了清单里保留 GitHub 地址）。 */
-function locateAssets(version) {
+function locateAssets(version, platforms = PLATFORMS) {
   if (!existsSync(DIR)) fail(`产物目录不存在: ${DIR}（CI 里由 release.yml 的 download-artifact 准备）`)
   const files = walk(DIR)
   const found = {}
   const missing = []
-  for (const platform of PLATFORMS) {
+  for (const platform of platforms) {
     const hit = files.find((path) => basename(path) === platform.asset)
     if (hit) found[platform.key] = hit
     else missing.push(`${platform.asset}（${platform.key}）`)
@@ -738,7 +752,9 @@ async function main() {
   }
   if (Object.keys(base.platforms || {}).length === 0) fail('清单里没有任何平台条目')
 
-  const { found: assets, installers } = locateAssets(version)
+  // 正式版只镜像 STABLE_PLATFORMS（Windows 载荷 + 手工安装包）；macOS 的
+  // .app.tar.gz 留在 GitHub，清单里 darwin 两条不会被改写。
+  const { found: assets, installers } = locateAssets(version, STABLE_PLATFORMS)
 
   const tag = `v${version}`
   log(`版本: ${tag}   产物目录: ${DIR}`)
@@ -748,6 +764,10 @@ async function main() {
     log('[dry-run] 只打印计划，不写任何远端')
     for (const platform of PLATFORMS) {
       const local = assets[platform.key]
+      if (!platform.mirrorStable) {
+        log(`[dry-run] ${platform.key}: 正式版不镜像 ${platform.asset}，清单保持 GitHub 地址`)
+        continue
+      }
       log(
         `[dry-run] ${platform.key}: ` +
           (local ? `上传 ${basename(local)} → releases/download/${tag}/${platform.asset}` : '缺少产物，保持 GitHub 地址')
@@ -776,12 +796,12 @@ async function main() {
   const release = await ensureRelease(branch, tag, base)
 
   // 3) 上传 + 校验；失败的平台保持 GitHub 地址
-  //    三个平台并行传：Gitee 海外上行实测只有 20-30KB/s 且按连接限速，
+  //    并行传：Gitee 海外上行实测只有 20-30KB/s 且按连接限速，
   //    串行要一个多小时（v1.0.22 的 gitee-sync 跑了 85 分钟）。
   const uploaded = {}
   const failures = []
   await Promise.all(
-    PLATFORMS.map(async (platform) => {
+    STABLE_PLATFORMS.map(async (platform) => {
       const local = assets[platform.key]
       if (!local) return
       const size = statSync(local).size
@@ -796,6 +816,13 @@ async function main() {
       }
     })
   )
+
+  // 按设计不传 Gitee 的载荷（正式版的 macOS .app.tar.gz）：这些平台的清单地址
+  // 保持 GitHub，客户端更新慢一点但没有 404，也不会占 Gitee 附件容量。
+  const notMirrored = PLATFORMS.filter((platform) => !platform.mirrorStable)
+  if (notMirrored.length > 0) {
+    log(`不传 Gitee（清单保持 GitHub 地址）: ${notMirrored.map((platform) => platform.asset).join('、')}`)
+  }
 
   // 3b) 上传手工安装包（dmg / msi）：只是发行版附件，不进更新清单，
   //     失败不影响客户端更新，但会在下面的失败汇总里标出来。
