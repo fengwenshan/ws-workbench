@@ -149,17 +149,23 @@ pub(super) fn resolve_loop(
             }
         }
         first = false;
-        // 第 0 轮结束 = 首批地址已经注入（或确认这批域名没有内网地址）。
-        // 「就绪」以这一刻为准，系统通知绑在它后面。
-        if round == 0 {
+        // 「就绪」= 首批地址注入**并且**补扫过一轮缓存。第 0 轮只能覆盖「连接前
+        // 缓存里已有的 + 记住的子域」；隧道刚起来的那一两秒里，先前连不上的程序
+        // 会集中重试解析，这些名字正好落在第 1 轮（不睡，立刻扫）。等这一轮再置
+        // 就绪，系统通知才不会比用户真正要的那个地址早（实机 22:34：通知之后
+        // 1 秒才发现 cas / api，用户体感就是「通知弹了但还打不开」）。
+        if round == 1 {
             ready.store(true, Ordering::Relaxed);
         }
-        let interval = if round < FAST_SCAN_ROUNDS {
+        round += 1;
+        // 第 0 轮之后不睡：第 1 轮紧接着跑，别为了等一个扫描周期把就绪往后拖 1 秒。
+        let interval = if round <= 1 {
+            Duration::ZERO
+        } else if round <= FAST_SCAN_ROUNDS {
             Duration::from_secs(1)
         } else {
             CACHE_POLL_INTERVAL
         };
-        round += 1;
         // 分片睡眠：teardown 时最多 200ms 就能退出，不用等满一个扫描周期
         let deadline = std::time::Instant::now() + interval;
         while std::time::Instant::now() < deadline {

@@ -1418,7 +1418,7 @@ impl Worker {
                     self.status.updated_at = now();
                     let _ = self.session.write_status(&self.status);
                     if injected {
-                        self.mark("就绪（首批内网地址已注入）");
+                        self.mark("就绪（首批内网地址已注入，并补扫过一轮缓存）");
                     } else {
                         self.log(&format!(
                             "[就绪] 等了 {} 秒仍没有可注入的内网地址，先按已连接处理\
