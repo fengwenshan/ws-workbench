@@ -22,6 +22,14 @@
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// 最近一次地址变更发生在哪块网卡（`ifIndex`；0 = 未知 / 平台不提供）。
+///
+/// worker 用它把「隧道网卡自己配地址」这种必然事件过滤掉：一次换网比对要拍全量
+/// 网络快照（Windows 上 3 次 PowerShell、五六秒），而连接过程中隧道网卡上线、
+/// 被脚本配地址都会触发系统回调，漏过滤就会把隧道建立本身拖慢五六秒。
+#[cfg(target_os = "windows")]
+static LAST_IF_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// 单调递增的变更代号。Windows / macOS 有真实值，其它平台恒为 0。
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +48,21 @@ impl Watcher {
     pub fn generation(&self) -> u64 {
         current_generation()
     }
+
+    /// 最近一次变更属于哪块网卡（0 = 未知）。
+    pub fn last_if_index(&self) -> u32 {
+        current_if_index()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn current_if_index() -> u32 {
+    LAST_IF_INDEX.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn current_if_index() -> u32 {
+    0
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -65,13 +88,18 @@ pub fn spawn() -> Option<Watcher> {
 
     /// 注册时的第一次回调（`MibInitialNotification`）不是真变化，要跳过；
     /// 其余事件（新增 / 删除地址、参数变化）都当作「可能换网了」。
+    ///
+    /// 回调跑在系统线程上，只允许写两个原子量：代号 +1、记下变更的网卡索引。
     unsafe extern "system" fn on_address_change(
         _context: *const core::ffi::c_void,
-        _row: *const MIB_UNICASTIPADDRESS_ROW,
+        row: *const MIB_UNICASTIPADDRESS_ROW,
         kind: MIB_NOTIFICATION_TYPE,
     ) {
         if kind == MibInitialNotification {
             return;
+        }
+        if !row.is_null() {
+            LAST_IF_INDEX.store((*row).InterfaceIndex, Ordering::Relaxed);
         }
         GENERATION.fetch_add(1, Ordering::Relaxed);
     }

@@ -34,26 +34,31 @@ pub enum Trigger {
     ModeSwitched,
 }
 
-/// 判定只需要这两个字段；单独抽出来是为了让判定成为纯函数、可测。
+/// 判定只需要这三个字段；单独抽出来是为了让判定成为纯函数、可测。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub phase: String,
     pub applied_mode: String,
+    /// 分流是否真的可用（首批内网地址已注入，见 `VpnStatus::ready`）
+    pub ready: bool,
 }
 
 impl Snapshot {
-    pub fn new(phase: &str, applied_mode: &str) -> Snapshot {
+    pub fn new(phase: &str, applied_mode: &str, ready: bool) -> Snapshot {
         Snapshot {
             phase: phase.to_string(),
             applied_mode: applied_mode.to_string(),
+            ready,
         }
     }
 }
 
 /// 对比前后两次状态，返回这次该发哪些通知。
 ///
-/// - 「已连接」只在**阶段发生跃迁**时报一次：状态文件里 phase 会在每次写盘时重复
-///   出现，按内容比较才不会连环弹；
+/// - 「已连接」只在**第一次真正可用**时报一次：`phase` 进入 `connected` 还不够，
+///   规则域名此时可能一个内网地址都还没解析到；要等 `ready`（首批地址注入完成）
+///   或者 worker 的兜底定时器把 `ready` 置上。两种到达顺序都只报一次，所以判据
+///   是「现在是 connected 且 ready，而之前不是」。
 /// - 「已断开」只认「本来连着」这个前提，`disconnecting` 与随后的 `disconnected` 算
 ///   同一次断开，不会连弹两条；
 /// - 模式切换只在「本来就连着」的时候报：连上那一拍 worker 会把 `applied_mode`
@@ -62,7 +67,9 @@ pub fn triggers(prev: &Snapshot, next: &Snapshot) -> Vec<Trigger> {
     let mut out = Vec::new();
     let was_connected = prev.phase == "connected";
     let is_connected = next.phase == "connected";
-    if is_connected && !was_connected {
+    let was_ready = was_connected && prev.ready;
+    let is_ready = is_connected && next.ready;
+    if is_ready && !was_ready {
         out.push(Trigger::Connected);
     }
     if was_connected && (next.phase == "disconnected" || next.phase == "disconnecting") {
@@ -304,39 +311,66 @@ mod tests {
     }
 
     #[test]
-    fn only_the_transition_into_connected_notifies() {
-        let idle = Snapshot::new("disconnected", "");
-        let connecting = Snapshot::new("connecting", "");
-        let connected = Snapshot::new("connected", "rule");
+    fn only_the_transition_into_ready_connected_notifies() {
+        let idle = Snapshot::new("disconnected", "", false);
+        let connecting = Snapshot::new("connecting", "", false);
+        let connected = Snapshot::new("connected", "rule", true);
         assert_eq!(triggers(&idle, &connecting), vec![]);
         assert_eq!(triggers(&connecting, &connected), vec![Trigger::Connected]);
         // 状态文件重复写同样的内容：不再弹
         assert_eq!(triggers(&connected, &connected), vec![]);
         // 断开重连能再弹一次
         assert_eq!(
-            triggers(&Snapshot::new("failed", "rule"), &connected),
+            triggers(&Snapshot::new("failed", "rule", false), &connected),
             vec![Trigger::Connected]
         );
     }
 
     #[test]
+    fn connected_but_not_ready_waits_for_the_first_batch() {
+        // 现场顺序：布线完成先把 phase 写成 connected，几百毫秒到几秒后首批内网
+        // 地址才注入。这段窗口里发「已连接」，用户打开内网是打不开的。
+        let wiring = Snapshot::new("connected", "rule", false);
+        let ready = Snapshot::new("connected", "rule", true);
+        let connecting = Snapshot::new("connecting", "rule", false);
+        assert_eq!(
+            triggers(&connecting, &wiring),
+            vec![],
+            "还没就绪就不能报「已连接」"
+        );
+        assert_eq!(
+            triggers(&wiring, &ready),
+            vec![Trigger::Connected],
+            "就绪那一下才报"
+        );
+        assert_eq!(triggers(&ready, &ready), vec![], "就绪后重复写不再报");
+        // 连上了但一直没就绪就掉线：只报断开，不补一条假的「已连接」
+        assert_eq!(
+            triggers(&wiring, &Snapshot::new("disconnected", "rule", false)),
+            vec![Trigger::Disconnected]
+        );
+        // 就绪状态回到 connecting（换网重连）不算断开，也不重复报
+        assert_eq!(triggers(&ready, &connecting), vec![]);
+    }
+
+    #[test]
     fn mode_switch_only_counts_while_already_connected() {
-        let connected = Snapshot::new("connected", "rule");
-        let global = Snapshot::new("connected", "global");
+        let connected = Snapshot::new("connected", "rule", true);
+        let global = Snapshot::new("connected", "global", true);
         assert_eq!(triggers(&connected, &global), vec![Trigger::ModeSwitched]);
         // 连上那一拍 applied_mode 一起写入，不能当成「用户切了模式」
         assert_eq!(
             triggers(
-                &Snapshot::new("connecting", "rule"),
-                &Snapshot::new("connected", "global")
+                &Snapshot::new("connecting", "rule", false),
+                &Snapshot::new("connected", "global", true)
             ),
             vec![Trigger::Connected]
         );
         // 还不知道旧模式（空串）时不报，避免启动时凭空弹一条
         assert_eq!(
             triggers(
-                &Snapshot::new("connected", ""),
-                &Snapshot::new("connected", "direct")
+                &Snapshot::new("connected", "", true),
+                &Snapshot::new("connected", "direct", true)
             ),
             vec![]
         );
@@ -344,28 +378,34 @@ mod tests {
 
     #[test]
     fn disconnect_notifies_once_and_only_after_being_connected() {
-        let connected = Snapshot::new("connected", "rule");
+        let connected = Snapshot::new("connected", "rule", true);
         // disconnecting → disconnected 是同一次断开，只报一次
         assert_eq!(
-            triggers(&connected, &Snapshot::new("disconnecting", "rule")),
+            triggers(&connected, &Snapshot::new("disconnecting", "rule", false)),
             vec![Trigger::Disconnected]
         );
         assert_eq!(
-            triggers(&Snapshot::new("disconnecting", "rule"), &Snapshot::new("disconnected", "")),
+            triggers(
+                &Snapshot::new("disconnecting", "rule", false),
+                &Snapshot::new("disconnected", "", false)
+            ),
             vec![]
         );
         // 轮询恰好跳过 disconnecting：直接从 connected 落到 disconnected 也要报
         assert_eq!(
-            triggers(&connected, &Snapshot::new("disconnected", "")),
+            triggers(&connected, &Snapshot::new("disconnected", "", false)),
             vec![Trigger::Disconnected]
         );
         // 本来就没连上（启动、失败、连接没成）不该报「已断开」
         assert_eq!(
-            triggers(&Snapshot::new("failed", "rule"), &Snapshot::new("disconnected", "")),
+            triggers(
+                &Snapshot::new("failed", "rule", false),
+                &Snapshot::new("disconnected", "", false)
+            ),
             vec![]
         );
         assert_eq!(
-            triggers(&Snapshot::new("", ""), &Snapshot::new("disconnected", "")),
+            triggers(&Snapshot::new("", "", false), &Snapshot::new("disconnected", "", false)),
             vec![]
         );
     }

@@ -26,6 +26,12 @@ const GUARD_INTERVAL: Duration = Duration::from_secs(15);
 const POLL_INTERVAL_MS: u64 = 200;
 /// 等待隧道就绪的最长时间
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+/// 两次全量网络快照之间的最小间隔。一次快照在 Windows 上要起 3 次 PowerShell
+/// （现场实测 5~6 秒），换网比对不能连着拍。
+const SNAPSHOT_MIN_GAP: Duration = Duration::from_secs(2);
+/// 「就绪」的兜底等待：布线完成后最多等这么久，仍没有可注入的内网地址就先按
+/// 已连接处理（VPN DNS 不可达、域名没有 A 记录时不能让通知一直不来）。
+const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// worker 退出码
 pub const EXIT_OK: i32 = 0;
@@ -125,6 +131,15 @@ struct Worker {
     net_generation: u64,
     /// 换网后需要重连：主循环看到就撤布线、重新拉起 openconnect
     restart_requested: bool,
+    /// 进程启动时刻：`[耗时]` 行用它算分段耗时（T0）
+    t0: Instant,
+    /// 上次拍网络快照的时刻。快照要起好几次 PowerShell（实测 5~6 秒），
+    /// 换网比对不能连着拍。
+    last_snapshot_at: Instant,
+    /// 这一趟主动加上了 `--no-dtls`（上次在同一张网络里 DTLS 握手超时过）
+    dtls_skipped: bool,
+    /// 这一趟看到过 DTLS 握手超时：隧道能建，但 UDP 通道不可用，记下来省下次的时间
+    dtls_timed_out: bool,
 }
 
 impl Worker {
@@ -176,7 +191,23 @@ impl Worker {
             netwatch,
             net_generation,
             restart_requested: false,
+            t0: Instant::now(),
+            last_snapshot_at: Instant::now(),
+            dtls_skipped: false,
+            dtls_timed_out: false,
         }
+    }
+
+    /// 分段耗时埋点：T0 = worker 进程启动。
+    ///
+    /// 没有这行时，连接慢只能靠人手对日志时间戳；有了它每一段都有数，
+    /// 改动前后能直接比。
+    fn mark(&self, label: &str) {
+        self.log(&format!(
+            "[耗时] T+{}ms {}",
+            self.t0.elapsed().as_millis(),
+            label
+        ));
     }
 
     fn log(&self, line: &str) {
@@ -188,6 +219,11 @@ impl Worker {
         self.status.phase = phase;
         self.status.message = message.to_string();
         self.status.updated_at = now();
+        // 「就绪」只在 connected 期间有意义：任何别的阶段都清掉，否则下一轮连接
+        // 会带着上一轮的 true 直接发通知。
+        if !matches!(phase, VpnPhase::Connected) {
+            self.status.ready = false;
+        }
         if let Err(e) = self.session.write_status(&self.status) {
             self.log(&format!("[worker] 写状态失败: {}", e));
         }
@@ -197,8 +233,7 @@ impl Worker {
     fn fail(&mut self, message: &str) -> i32 {
         self.status.error = message.to_string();
         self.set_phase(VpnPhase::Failed, message);
-        // 失败现场最重要：先抓一眼网卡/路由/NRPT，再清理。
-        #[cfg(target_os = "windows")]
+        // 失败现场最重要：先抓一眼网卡/路由/NRPT，再清理（这里必须同步，进程随后就退）。
         self.dump_network_state("失败时");
         self.cleanup_routes();
         let _ = self.session.write_status(&self.status);
@@ -208,53 +243,36 @@ impl Worker {
         EXIT_FAILED
     }
 
-    /// Windows：把当前网卡、IP、路由、NRPT 状态写进 worker.log。
+    /// 诊断：把网卡 / IP / 路由 / NRPT 状态写进 worker.log。
     ///
-    /// 现场机器拿不到管理员 shell 时，这是唯一能远程判断「路由装没装、
-    /// NRPT 有没有生效」的证据。命令本身也会进 powershell.log。
-    #[cfg(target_os = "windows")]
+    /// 现场机器拿不到管理员 shell 时，这是唯一能远程判断「路由装没装、NRPT 有没有
+    /// 生效」的证据。采集实现按平台分派在 `vpn/netstate/`，这里只负责写日志。
     fn dump_network_state(&mut self, label: &str) {
-        let idx = self.status.tun_index;
-        // 还没拿到 tunidx（认证失败、连接器不存在等）时也要留一份全局网络状态，
-        // 否则失败现场只剩 NRPT/Dnscache，最关键的网卡和默认路由反而没有。
-        let iface = if idx == 0 {
-            r#"'--- adapters ---';
-Get-NetAdapter | Format-Table Name,InterfaceDescription,Status,LinkSpeed,ifIndex -AutoSize | Out-String -Width 220;
-'--- ipv4 ---';
-Get-NetIPAddress -AddressFamily IPv4 | Format-Table IPAddress,PrefixLength,InterfaceIndex,InterfaceAlias -AutoSize | Out-String -Width 220;
-'--- routes ---';
-Get-NetRoute -AddressFamily IPv4 | Format-Table DestinationPrefix,NextHop,InterfaceIndex,RouteMetric -AutoSize | Out-String -Width 220;
-'--- dns ---';
-Get-DnsClientServerAddress | Format-Table InterfaceIndex,InterfaceAlias,AddressFamily,ServerAddresses -AutoSize | Out-String -Width 220;
-"#
-            .to_string()
-        } else {
-            format!(
-                r#"'--- adapter ---';
-Get-NetAdapter -InterfaceIndex {idx} | Format-List Name,InterfaceDescription,Status,LinkSpeed;
-'--- ipv4 ---';
-Get-NetIPAddress -InterfaceIndex {idx} -AddressFamily IPv4 | Format-List IPAddress,PrefixLength,PrefixOrigin;
-'--- routes ---';
-Get-NetRoute -InterfaceIndex {idx} -AddressFamily IPv4 | Format-Table DestinationPrefix,NextHop,RouteMetric -AutoSize | Out-String -Width 220;
-'--- dns ---';
-Get-DnsClientServerAddress -InterfaceIndex {idx} -AddressFamily IPv4 | Format-List ServerAddresses;
-"#,
-                idx = idx
-            )
-        };
-        let script = format!(
-            r#"$ErrorActionPreference='SilentlyContinue';
-{iface}'--- nrpt ---';
-Get-DnsClientNrptRule | Where-Object -Property DisplayName -Like 'ws-workbench:*' | Format-List DisplayName,Namespace,NameServers;
-'--- dnscache ---';
-Get-Service -Name Dnscache | Format-List Status,StartType
-"#,
-            iface = iface
-        );
-        match crate::winps::run(&script) {
-            Ok(text) => self.log(&format!("[诊断] {} 网络状态:\n{}", label, text.trim())),
-            Err(e) => self.log(&format!("[诊断] {} 读取网络状态失败：{}", label, e)),
+        match crate::vpn::netstate::collect(self.status.tun_index) {
+            Some(Ok(text)) => self.log(&format!("[诊断] {} 网络状态:\n{}", label, text.trim())),
+            Some(Err(e)) => self.log(&format!("[诊断] {} 读取网络状态失败：{}", label, e)),
+            // 这个平台没有一次性快照：正常情况，不是错误
+            None => {}
         }
+    }
+
+    /// 成功路径的诊断快照：另起线程拍，不占连接主循环。
+    ///
+    /// 一次采集要几百毫秒到几秒（Windows 要起 PowerShell）。放在 `set_phase(Connected)`
+    /// 之前会把「已连接」整整推迟这些秒数，通知也跟着晚 —— 它只是排障信息，不值得。
+    fn dump_network_state_async(&mut self, label: &str) {
+        let session = self.session.clone();
+        let if_index = self.status.tun_index;
+        let label = label.to_string();
+        std::thread::spawn(move || match crate::vpn::netstate::collect(if_index) {
+            Some(Ok(text)) => {
+                session.append_log(&format!("[诊断] {} 网络状态:\n{}", label, text.trim()))
+            }
+            Some(Err(e)) => {
+                session.append_log(&format!("[诊断] {} 读取网络状态失败：{}", label, e))
+            }
+            None => {}
+        });
     }
 
     /// 记录一行输出；同时从脚本回报里提取隧道参数
@@ -267,6 +285,26 @@ Get-Service -Name Dnscache | Format-List Status,StartType
         self.tail.push(trimmed.to_string());
         if self.tail.len() > 40 {
             self.tail.remove(0);
+        }
+
+        // 认证完成的分界点：从这里到「隧道配置完成」之间的耗时是纯服务端交互
+        // （例如等 DTLS 握手），和本地布线无关，分开记才看得清慢在哪一段。
+        if trimmed.starts_with("CSTP connected") {
+            self.mark("CSTP 已连接（认证完成）");
+        }
+
+        // DTLS 握手超时（UDP 端口被拦，又没有 ICMP 回绝）：隧道照样会建，但
+        // openconnect 在放弃 DTLS 之前**不会配置隧道**——这就是「认证早就完成却还要
+        // 干等十几秒」的根因。记一次，下次连接直接跳过这段。
+        if trimmed.starts_with("DTLS handshake timed out") && !self.dtls_timed_out {
+            self.dtls_timed_out = true;
+            match self.session.mark_dtls_blocked() {
+                Ok(()) => self.log(
+                    "[隧道] DTLS 握手超时（UDP 通道不可用），本次隧道改走 HTTPS；\
+                     已记下，下次连接跳过这段等待",
+                ),
+                Err(e) => self.log(&format!("[隧道] DTLS 握手超时，记录状态失败：{}", e)),
+            }
         }
 
         if let Some((key, value)) = script::parse_marker_line(trimmed) {
@@ -295,6 +333,9 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                             "非 connect，不触发接管"
                         }
                     ));
+                    if self.script_done {
+                        self.mark("隧道配置完成（脚本）");
+                    }
                 }
                 "error" => {
                     // 脚本主动回报的致命错误；openconnect 随后会以非零退出，
@@ -577,14 +618,37 @@ Get-Service -Name Dnscache | Format-List Status,StartType
     /// 只比「网关 + 接口索引」：换 Wi-Fi 时这两样一定变（新网段的新网关），
     /// 而隧道网卡自己上下线、DHCP 续租不会改变物理默认出口 —— 那些事件
     /// 不该触发重连，否则一连上就会自己把自己踢掉。
+    ///
+    /// 这里还有一条硬约束：**比对一次要拍全量网络快照**（Windows 上 3 次 PowerShell，
+    /// 现场实测 5~6 秒）。所以连接过程中一律不比对：隧道网卡上线、脚本给网卡配地址
+    /// 都会触发系统回调，那时拍快照会把主循环卡住，脚本回报与布线全被推迟，
+    /// 连接时间凭空多出十几秒。连接期间的换网交给 openconnect 的失败/超时兜底。
     fn poll_network_change(&mut self) {
-        let Some(generation) = self.netwatch.as_ref().map(|watcher| watcher.generation()) else {
+        let Some(watcher) = self.netwatch.as_ref() else {
             return;
         };
+        let generation = watcher.generation();
         if generation == self.net_generation {
             return;
         }
+        let changed_if = watcher.last_if_index();
+
+        // 前两种情况不比对，但代号要吃掉：否则同一个事件每轮都会进来。
+        if self.status.phase != VpnPhase::Connected {
+            self.net_generation = generation;
+            return;
+        }
+        // 已连接：隧道网卡自己的地址抖动（rekey、续租）不算换网
+        if changed_if != 0 && changed_if == self.status.tun_index {
+            self.net_generation = generation;
+            return;
+        }
+        // 刚拍过快照：这一轮先不比，代号不吃掉，下一轮再看
+        if self.last_snapshot_at.elapsed() < SNAPSHOT_MIN_GAP {
+            return;
+        }
         self.net_generation = generation;
+
         // 换网时地址事件会连着来好几条（旧地址删除、新地址加入），先等系统稳定，
         // 顺便把这段窗口里堆积的事件一起吃掉。
         thread::sleep(Duration::from_millis(1200));
@@ -607,12 +671,6 @@ Get-Service -Name Dnscache | Format-List Status,StartType
             self.snapshot.default_gateway,
             self.snapshot.default_if_index
         ));
-        if self.status.phase != VpnPhase::Connected {
-            // 连接过程中换网：这条连接按旧出口建，失败由 connect 超时 / 脚本失败处理，
-            // 不必在这里打断（打断反而会让用户看到一次莫名其妙的「正在重连」）。
-            self.log("[网络] 连接还在进行，本次不触发重连");
-            return;
-        }
         self.restart_requested = true;
     }
 
@@ -1068,6 +1126,7 @@ Get-Service -Name Dnscache | Format-List Status,StartType
 
         self.snapshot = snapshot.clone();
         self.status.snapshot = Some(snapshot);
+        self.last_snapshot_at = Instant::now();
         let _ = self.session.write_status(&self.status);
     }
 
@@ -1127,6 +1186,18 @@ Get-Service -Name Dnscache | Format-List Status,StartType
 
         let mut request = self.request.clone();
         request.script_path = script_path.to_string_lossy().to_string();
+        self.dtls_skipped = false;
+        self.dtls_timed_out = false;
+        // 上一次在同一张网络里等 DTLS 等到超时过：这次直接关掉。
+        // 现场实测这段空转要 12~20 秒，而 UDP 被拦时它永远不会成功。
+        if self.session.dtls_blocked() {
+            request.extra_args.push("--no-dtls".to_string());
+            self.dtls_skipped = true;
+            self.log(
+                "[隧道] 上次 DTLS 握手超时（UDP 多半被拦），本次跳过 DTLS 以加快连接；\
+                 换网或 24 小时后会重新尝试",
+            );
+        }
         // 认证失败时最该先排除的是密码本身有没有问题，但密码又不能落进日志。
         // 只打三个不泄密的特征：长度、是否全 ASCII、首尾有没有空白。
         self.log(&format!(
@@ -1156,6 +1227,7 @@ Get-Service -Name Dnscache | Format-List Status,StartType
     /// 外层循环会按新出口重新拉起一次（见 [`Worker::run_openconnect`]）。
     fn run_tunnel(&mut self) -> TunnelRun {
         self.take_snapshot();
+        self.mark("网络快照完成");
         // 连接超时按「这一趟」算，不看 status.started_at：换网重连时 started_at
         // 还是第一次连接的时间，用它会让第二趟一进循环就判超时。
         let attempt_started = Instant::now();
@@ -1170,6 +1242,7 @@ Get-Service -Name Dnscache | Format-List Status,StartType
             self.request.connector_path,
             spawn_args.join(" ")
         ));
+        self.mark("openconnect 已启动");
 
         // Windows：把 openconnect 绑到「随 worker 一起退出」的作业对象上。
         // worker 被任务管理器强杀 / 崩溃时不会执行清理代码，只有这个作业对象能
@@ -1189,6 +1262,8 @@ Get-Service -Name Dnscache | Format-List Status,StartType
         self.set_phase(VpnPhase::Connecting, "正在建立隧道并等待服务端下发地址");
 
         let mut routes_applied = false;
+        // 布线完成之后的「就绪」兜底计时（见 READY_TIMEOUT）
+        let mut ready_deadline: Option<Instant> = None;
         let mut guard_at = Instant::now() + GUARD_INTERVAL;
         loop {
             self.drain_output(&rx);
@@ -1215,6 +1290,8 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                 let _ = child.wait();
                 self.drain_output(&rx);
                 self.cleanup_routes();
+                // 换网了：新网络可能放行 UDP，DTLS 记录要清掉，让下一趟重新探测
+                self.session.clear_dtls_state();
                 self.set_phase(VpnPhase::Connecting, "网络已切换，正在按新出口重连");
                 return TunnelRun::Restart;
             }
@@ -1254,8 +1331,6 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                     let _ = child.wait();
                     return TunnelRun::Exited(self.fail(&e));
                 }
-                #[cfg(target_os = "windows")]
-                self.dump_network_state("接管成功后");
                 match self.degraded_reason.clone() {
                     // 降级：隧道在建，但没有接管系统流量（例如当前平台还没有分流实现）
                     Some(reason) => {
@@ -1278,10 +1353,47 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                         self.set_phase(VpnPhase::Connected, &message);
                     }
                 }
+                // 诊断快照放在 phase 落盘之后、并且异步：它要起一次 PowerShell，
+                // 不能让「已连接」和系统通知等它。
+                self.dump_network_state_async("接管成功后");
+                self.mark("布线完成");
+                // 这一趟既没跳过 DTLS 也没超时：说明本网络 DTLS 可用（或者服务端
+                // 没启用），把之前「不通」的记录清掉，别让它一直背着。
+                if !self.dtls_skipped && !self.dtls_timed_out {
+                    self.session.clear_dtls_state();
+                }
                 self.last_mode_check = Instant::now();
                 self.last_rules_check = Instant::now();
                 routes_applied = true;
+                ready_deadline = Some(Instant::now() + READY_TIMEOUT);
                 guard_at = Instant::now() + GUARD_INTERVAL;
+            }
+
+            // 「就绪」：分流首批内网地址已经注入隧道（没接管/没域名规则时恒为 true）。
+            // 系统通知等这个标志，否则就是现场那条「提示已连接、打开内网还要再等几秒」。
+            if routes_applied && !self.status.ready {
+                let injected = self
+                    .split
+                    .as_ref()
+                    .map(|split| split.is_ready())
+                    .unwrap_or(true);
+                let expired = ready_deadline
+                    .map(|deadline| Instant::now() >= deadline)
+                    .unwrap_or(false);
+                if injected || expired {
+                    self.status.ready = true;
+                    self.status.updated_at = now();
+                    let _ = self.session.write_status(&self.status);
+                    if injected {
+                        self.mark("就绪（首批内网地址已注入）");
+                    } else {
+                        self.log(&format!(
+                            "[就绪] 等了 {} 秒仍没有可注入的内网地址，先按已连接处理\
+                             （规则域名可能要等第一次解析，见 docs/platform.md）",
+                            READY_TIMEOUT.as_secs()
+                        ));
+                    }
+                }
             }
 
             match child.try_wait() {
@@ -1513,6 +1625,8 @@ fn elapsed_since(timestamp: &str) -> Duration {
 
 /// worker 入口
 pub fn run(session_dir: &Path) -> i32 {
+    // 分段耗时的 T0：从进程入口算，前面的残留清理（要起 PowerShell）也算连接耗时。
+    let t0 = Instant::now();
     // worker 是独立进程（macOS 走 osascript 提权、Windows 走计划任务），入口环境里
     // 没有 LANG/LC_ALL；openconnect 会按系统语言翻译输出，而这里要靠
     // "Login failed" / "CSTP connected" / "Set up tun device failed" 这类英文行
@@ -1564,6 +1678,8 @@ pub fn run(session_dir: &Path) -> i32 {
     // 半默认路由还挂在 VPN 网卡上。先还原再连，否则会把残留状态当成「用户自己配的」。
     crate::vpn::fulltunnel::restore_stale(&session);
     let mut worker = Worker::new(session, request);
+    worker.t0 = t0;
+    worker.mark("worker 就绪");
 
     // 权限问题排查的第一现场：日志里必须先能回答「这个 worker 到底提权了没有、
     // 跑的是哪个 exe」。之前只有间接证据（Get-NetAdapter 报「拒绝访问」），

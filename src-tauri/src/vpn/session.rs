@@ -41,6 +41,14 @@ pub const ALIVE_FILE: &str = "main.alive";
 pub const GUI_PID_FILE: &str = "main.pid";
 /// 这条连接是哪个实例开的（只有它能断开 / 改规则，别的实例只能看）
 pub const OWNER_FILE: &str = "owner.json";
+/// DTLS 探测结果：openconnect 的 DTLS（UDP）在这张网络里通不通。
+///
+/// 现场最常见的形态是 UDP 被拦、又没有 ICMP 回绝 —— openconnect 会干等 12~20 秒
+/// 才放弃 DTLS，而这段时间隧道根本不配置（要等它做 MTU 探测）。记一次结果，后续
+/// 连接直接加 `--no-dtls`；换网或超过 [`DTLS_STATE_TTL`] 再重新探测。
+pub const DTLS_FILE: &str = "dtls.state";
+/// 记住「DTLS 不通」的时长。太长会在网络恢复 UDP 之后一直不用 DTLS。
+pub const DTLS_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// 连接的归属：开它的那个主进程。
 ///
@@ -334,6 +342,33 @@ impl VpnSession {
         modified.elapsed().ok()
     }
 
+    pub fn dtls_path(&self) -> PathBuf {
+        self.dir.join(DTLS_FILE)
+    }
+
+    /// 记下「这张网络里 DTLS 握手超时」，后续连接据此跳过 DTLS。
+    ///
+    /// 只写时间戳：判断是否过期用记录时间，不依赖网关（换网会直接清掉记录）。
+    pub fn mark_dtls_blocked(&self) -> Result<(), String> {
+        self.ensure()?;
+        Self::write_atomic(&self.dtls_path(), &format!("blocked {}\n", unix_now()))
+    }
+
+    /// DTLS 是否已经确认在这张网络上不通（且记录还没过期）。
+    pub fn dtls_blocked(&self) -> bool {
+        match fs::read_to_string(self.dtls_path()) {
+            Ok(content) => parse_dtls_state(&content, unix_now()),
+            Err(_) => false,
+        }
+    }
+
+    /// 换网 / DTLS 可用时清掉记录，下一次连接重新探测。
+    pub fn clear_dtls_state(&self) {
+        if self.dtls_path().exists() {
+            let _ = fs::remove_file(self.dtls_path());
+        }
+    }
+
     /// 删掉运行期控制文件（断开 / 退出时调用）
     ///
     /// 含 `owner.json`：隧道没了就不该再有人「持有」它，否则别的窗口会一直以为
@@ -438,6 +473,28 @@ impl VpnSession {
     pub fn scrub_request(&self) {
         self.delete_request();
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// `dtls.state` 的解析：`blocked <unix 秒>`，且记录未超过 [`DTLS_STATE_TTL`]。
+///
+/// 单独抽出来是为了能单测：这个判断直接决定「要不要牺牲 DTLS 换 12~20 秒」，
+/// 宁可认不出（返回 false，照常尝试）也不要误判成永久关闭。
+fn parse_dtls_state(content: &str, now: u64) -> bool {
+    let Some(rest) = content.trim().strip_prefix("blocked ") else {
+        return false;
+    };
+    let Ok(at) = rest.trim().parse::<u64>() else {
+        return false;
+    };
+    // 时钟被往回调过（at > now）时按「刚记下」处理：多跳过几次比永远不再探测安全
+    now.saturating_sub(at) < DTLS_STATE_TTL.as_secs()
 }
 
 #[cfg(test)]
@@ -782,5 +839,32 @@ mod tests {
             "touch_alive 没有刷新 LastWriteTime: {:?}",
             modified
         );
+    }
+
+    #[test]
+    fn dtls_state_only_blocks_when_recent() {
+        let now = 1_000_000u64;
+        assert!(parse_dtls_state(&format!("blocked {}\n", now - 60), now));
+        // 刚记下（时钟回拨也按刚记下处理）
+        assert!(parse_dtls_state(&format!("blocked {}", now), now));
+        assert!(parse_dtls_state(&format!("blocked {}", now + 60), now));
+        // 过期：必须重新探测，否则 UDP 恢复后会一直不用 DTLS
+        let past_ttl = now - DTLS_STATE_TTL.as_secs() - 1;
+        assert!(!parse_dtls_state(&format!("blocked {}", past_ttl), now));
+        // 认不出的内容一律不拦，宁可按默认（尝试 DTLS）走
+        assert!(!parse_dtls_state("", now));
+        assert!(!parse_dtls_state("blocked", now));
+        assert!(!parse_dtls_state("blocked abc", now));
+        assert!(!parse_dtls_state("ok 1000", now));
+    }
+
+    #[test]
+    fn dtls_state_round_trip_and_clear() {
+        let session = temp_session("dtls");
+        assert!(!session.dtls_blocked(), "初始不该拦 DTLS");
+        session.mark_dtls_blocked().unwrap();
+        assert!(session.dtls_blocked());
+        session.clear_dtls_state();
+        assert!(!session.dtls_blocked(), "换网后要重新探测 DTLS");
     }
 }

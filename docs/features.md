@@ -147,14 +147,15 @@ node_modules
 三个「隧道本身没坏、但用户以为规则失效」的场景，macOS 与 Windows 用同一套处理：
 
 - **关机 / 重启 / 注销前先断开**：在系统终止流程里同步写停止请求，最多等 2.5 秒让 worker 撤掉路由与解析器配置再放行。Windows 走 `WM_QUERYENDSESSION` 子类过程；macOS 走 `RunEvent::Exit`（`applicationWillTerminate → LoopDestroyed`，loginwindow 会等本进程退出，所以这几秒等于「先断开再关机」）。Windows 上不返回 `FALSE` 拦关机：`lParam` 区分不出关机 / 重启 / 休眠，拦下来再自己发起容易把重启变成关机。超时也放行，残留交给下次启动的 `cleanup_stale` / `restore_stale` 兜底；强制关机、断电这类系统不给收尾机会的情况拦不住。
-- **换网后自动重连**：Windows 用 `NotifyUnicastIpAddressChange` 地址变更回调；macOS 每 2 秒用 `getifaddrs` 取一次「接口名 + IPv4」指纹（只是系统调用、不起子进程），代号一变 worker 再比一次物理默认出口。确认换了网就撤掉旧布线、重新拉起 openconnect；隧道网卡自身抖动不算换网。
+- **换网后自动重连**：Windows 用 `NotifyUnicastIpAddressChange` 地址变更回调；macOS 每 2 秒用 `getifaddrs` 取一次「接口名 + IPv4」指纹（只是系统调用、不起子进程），代号一变 worker 再比一次物理默认出口。确认换了网就撤掉旧布线、重新拉起 openconnect；隧道网卡自身抖动不算换网。回调现在还会记下「变更发生在哪块网卡」：已连接时隧道网卡自己的地址抖动直接跳过；**连接过程中一律不做换网比对**——那个比对要拍全量网络快照（Windows 上 3 次 PowerShell、实机 5~6 秒），而隧道建起来时网卡地址事件必然连着来，旧写法会让隧道建好后再白等十几秒才布线。
+- **DTLS 记忆**：openconnect 在 DTLS 握手出结果之前不配置隧道（要用它做 MTU 探测）。服务端下发的 UDP 端口被拦、又没有 ICMP 回绝时，这段空转要 12~20 秒（实机两次测量）。隧道建好但 DTLS 超时过，就在会话目录记一条 `dtls.state`，之后同一张网络里的连接自动加 `--no-dtls` 跳过这段等待；换网（重连）或超过 24 小时后清掉记录重新探测，DTLS 可用的网络不会一直被关着。
 - **点名「绕过规则的已有连接」**：路由注入只影响新连接，nginx / 数据库客户端这类长连接建立于布线之前，改路由也带不进去。worker 每 60 秒扫一次已建立的 TCP 连接：远端落在隧道路由里、本地又不是隧道地址的，在日志里点名进程与远端地址（Windows `Get-NetTCPConnection`，macOS `lsof -nP -iTCP -sTCP:ESTABLISHED -F pcn`），提示「重启这个程序后新连接才会按规则走」。nginx 自己配的 DNS（`resolver` / DoH）同样拦不住，日志里给的是同一条建议。
 
 #### 系统通知
 
 四个「状态真的变了」的时刻发一条**系统通知**（Windows 通知 / macOS 通知中心），窗口最小化到托盘、或者用户切到别的应用时也能知道结果：
 
-- **连接生效**：`phase` 从非 `connected` 跳到 `connected`（不是点完按钮就发，避免「点了但没连上」也报成功）
+- **连接生效**：`phase` 从非 `connected` 跳到 `connected` **并且** `ready` 置上（不是点完按钮就发，也不是布线完成就发）。`ready` = 分流首批内网地址已经注入隧道（没有域名规则时随 `connected` 一起置 true；等 5 秒仍没有可注入的地址就按已连接处理并记一行日志）。没有它就会出现「提示已连接、打开内网却打不开」——现场实测通知比首个可用地址早 7 秒
 - **断开生效**：从 `connected` 落到 `disconnecting` / `disconnected`。`disconnecting → disconnected` 算同一次断开，只报一条；本来就失败或没连上的不报
 - **规则生效**：规则热更新写进会话目录之后
 - **代理模式生效**：`applied_mode` 在已连接状态下发生变化才算；连上那一拍 worker 会把 `applied_mode` 一起写进去，不能当成用户切了模式

@@ -356,6 +356,13 @@ pub struct VpnStatus {
     /// 布线后需要用户处理的提示（例如系统代理会绕开按域名分流）
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// 「分流真的可用了」：首批内网地址已注入隧道。
+    ///
+    /// `phase=connected` 只代表路由/NRPT 装好，规则域名此刻可能还解析不到任何内网
+    /// 地址；系统通知必须等到这个标志，否则就是「提示已连接、打开内网却打不开」。
+    /// 没有域名规则时随 connected 一起置 true。
+    #[serde(default)]
+    pub ready: bool,
     /// 失败原因
     #[serde(default)]
     pub error: String,
@@ -389,6 +396,7 @@ impl Default for VpnStatus {
             snapshot: None,
             server_scope: ServerScope::default(),
             warnings: Vec::new(),
+            ready: false,
             error: String::new(),
             pid: 0,
             started_at: String::new(),

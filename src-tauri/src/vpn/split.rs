@@ -99,6 +99,10 @@ const CACHE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Windows：每扫几次缓存做一轮字面域名的主动解析（15 秒 / 3 秒 = 5）
 #[cfg(target_os = "windows")]
 const CACHE_ROUNDS_PER_RESOLVE: u64 = 5;
+/// Windows：每扫几轮缓存复检一次已注入的 `/32`（路由可能被别的软件删掉）。
+/// 复检以外的轮次只装新增地址，不再每 3 秒重装一遍（每条都是一次 PowerShell）。
+#[cfg(target_os = "windows")]
+const RECONFIRM_ROUNDS: u64 = 5;
 /// Windows：一轮解析最多等多久（域名多、并发线程多时兜底）
 #[cfg(target_os = "windows")]
 const RESOLVE_ROUND_DEADLINE: Duration = Duration::from_secs(5);
@@ -758,6 +762,12 @@ pub struct SplitTunnel {
     stop: Arc<AtomicBool>,
     /// macOS 的 DNS 转发线程 / Windows 的主动解析线程
     thread: Option<std::thread::JoinHandle<()>>,
+    /// 「分流真的可用了」：首轮解析跑完、首批内网地址已经注入隧道。
+    ///
+    /// 和 `phase=connected` 不是一回事：connected 只代表路由/NRPT 装好了，
+    /// 规则域名此刻还解析不到任何内网地址。系统通知必须等这个标志，
+    /// 否则就是「提示已连接，打开内网却打不开」。
+    ready: Arc<AtomicBool>,
     /// 布线后检测到的、需要用户处理的警告（系统代理会绕开按域名分流等）
     warnings: Vec<String>,
 }
@@ -839,6 +849,7 @@ impl SplitTunnel {
             dns_queries: Arc::new(AtomicUsize::new(0)),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
+            ready: Arc::new(AtomicBool::new(false)),
             warnings: Vec::new(),
         };
 
@@ -862,14 +873,40 @@ impl SplitTunnel {
                 me.teardown();
                 return Err(e);
             }
-            if let Err(e) = me.start_resolver(session) {
+        }
+        // 先把「连接前应用已经解析过的名字」捞出来，再清 DNS 缓存。
+        //
+        // 顺序反了就是白干：Windows 没有本机转发器，系统 DNS 缓存是首批 /32 的
+        // **唯一**来源；先 flush 等于把用户刚打开的那个内网域名抹掉，只能等他再
+        // 访问一次（现场表现就是「通知说连上了，内网还要再等七八秒」）。
+        #[cfg(target_os = "windows")]
+        let seed = if needs_dns {
+            scan_system_dns_cache(&me.rules, &me.server_ips, &me.dynamic, &me.memo, session)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let seed: Vec<Ipv4Addr> = Vec::new();
+        flush_dns_cache();
+        if needs_dns {
+            if let Err(e) = me.start_resolver(session, seed) {
                 me.teardown();
                 return Err(e);
             }
             me.check_system_proxy(session);
+        } else {
+            // 没有域名规则：不装解析器，也就没有「等首批地址」这回事
+            me.ready.store(true, Ordering::Relaxed);
         }
-        flush_dns_cache();
         Ok(me)
+    }
+
+    /// 分流是否真的可用了：首批内网地址已经注入（没有域名规则时恒为 true）。
+    ///
+    /// 主进程/worker 用它决定「什么时候才算连接生效」，见 `VpnStatus::ready`。
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
     }
 
     /// 检测系统代理会不会绕开按域名分流（只在有域名规则时有意义）。
@@ -1107,18 +1144,21 @@ impl SplitTunnel {
 
     /// 起 DNS 分流线程：macOS 是随机高位端口的转发器；Windows 优先用本机转发器
     /// 转发器（NRPT 指过来），只有转发器不可用时才退回后台主动解析线程。
-    fn start_resolver(&mut self, session: &VpnSession) -> Result<(), String> {
+    fn start_resolver(&mut self, session: &VpnSession, seed: Vec<Ipv4Addr>) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
+            // macOS 走本机转发器：转发器一绑上、resolver 文件一写，域名立刻可解析，
+            // 不需要「首批地址」这一步
+            let _ = seed;
             self.start_forwarder(session)
         }
         #[cfg(target_os = "windows")]
         {
-            self.start_resolve_thread(session)
+            self.start_resolve_thread(session, seed)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = session;
+            let _ = (session, seed);
             Err("当前平台还没有按域名分流解析的实现".to_string())
         }
     }
@@ -1145,7 +1185,12 @@ impl SplitTunnel {
             "[分流] 本机转发器监听 {}:{}（随机高位端口，不占 53），上游 VPN DNS {:?}",
             FORWARDER_HOST, self.forwarder_port, self.vpn_dns
         ));
-        self.spawn_forwarder(socket, session)
+        let started = self.spawn_forwarder(socket, session);
+        if started.is_ok() {
+            // 转发器绑上、resolver 文件写完，域名此刻起就能解析：这就是「就绪」
+            self.ready.store(true, Ordering::Relaxed);
+        }
+        started
     }
 
     /// 起转发线程（仅 macOS：Windows 不用本机转发器，见 local_dns/windows.rs）。
@@ -1306,7 +1351,11 @@ impl SplitTunnel {
     /// - 每 [`RESOLVE_INTERVAL`] 直接向 VPN DNS 主动解析规则里的字面域名，覆盖
     ///   「还没人访问过」和「服务端轮询地址」两种情况。
     #[cfg(target_os = "windows")]
-    fn start_resolve_thread(&mut self, session: &VpnSession) -> Result<(), String> {
+    fn start_resolve_thread(
+        &mut self,
+        session: &VpnSession,
+        seed: Vec<Ipv4Addr>,
+    ) -> Result<(), String> {
         let domains = self.tunnel_domains();
         let rules = self.rules.clone();
         let server_ips = self.server_ips.clone();
@@ -1320,6 +1369,7 @@ impl SplitTunnel {
         let tun_index = self.tun_index();
         let dynamic = Arc::clone(&self.dynamic);
         let stop = Arc::clone(&self.stop);
+        let ready = Arc::clone(&self.ready);
         let log = session.clone();
         let handle = std::thread::Builder::new()
             .name("ws-dns-resolver".to_string())
@@ -1334,6 +1384,8 @@ impl SplitTunnel {
                     tun_index,
                     dynamic,
                     stop,
+                    ready,
+                    seed,
                     log,
                 )
             })
@@ -2134,6 +2186,8 @@ fn resolve_loop(
     tun_index: u32,
     dynamic: Arc<Mutex<BTreeSet<Ipv4Addr>>>,
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    seed: Vec<Ipv4Addr>,
     session: VpnSession,
 ) {
     let mut first = true;
@@ -2141,29 +2195,42 @@ fn resolve_loop(
     let mut last_error = String::new();
     let mut cache_error: Option<String> = None;
     let mut round: u64 = 0;
+    // 第 0 轮直接用调用方在 flush 之前拍下的缓存快照：缓存刚被清空，这时再扫一遍
+    // 只会是空的，白起一次 PowerShell。
+    let mut seed = Some(seed);
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let mut found: Vec<Ipv4Addr> = Vec::new();
+        let mut found: Vec<Ipv4Addr> = seed.take().unwrap_or_default();
         // 回退路径下用户态看不到子域查询，但 DNS Client 的缓存里有应用刚解析过的
         // 名字。每轮扫一遍，`DOMAIN-SUFFIX` 的任意子域也能补进隧道。
-        match scan_system_dns_cache(&rules, &server_ips, &dynamic, &memo, &session) {
-            Ok(ips) => found.extend(ips),
-            Err(e) => {
-                if cache_error.as_deref() != Some(e.as_str()) {
-                    session.append_log(&format!(
-                        "[分流] 读取系统 DNS 缓存失败：{}（只影响子域自动补路由）",
-                        e
-                    ));
-                    cache_error = Some(e);
+        if round > 0 {
+            match scan_system_dns_cache(&rules, &server_ips, &dynamic, &memo, &session) {
+                Ok(ips) => found.extend(ips),
+                Err(e) => {
+                    if cache_error.as_deref() != Some(e.as_str()) {
+                        session.append_log(&format!(
+                            "[分流] 读取系统 DNS 缓存失败：{}（只影响子域自动补路由）",
+                            e
+                        ));
+                        cache_error = Some(e);
+                    }
                 }
             }
         }
         if round % CACHE_ROUNDS_PER_RESOLVE == 0 {
             found.extend(resolve_all(&domains, &upstreams));
         }
-        match sync_dynamic_routes(&found, tun_index, &tun_dev, &dynamic, &session, &server_ips) {
+        match sync_dynamic_routes(
+            &found,
+            tun_index,
+            &tun_dev,
+            &dynamic,
+            &session,
+            &server_ips,
+            round % RECONFIRM_ROUNDS == 0,
+        ) {
             Ok(added) => {
                 if !last_error.is_empty() {
                     session.append_log("[分流] 内网地址注入隧道已恢复");
@@ -2195,6 +2262,11 @@ fn resolve_loop(
             }
         }
         first = false;
+        // 第 0 轮结束 = 首批地址已经注入（或确认这批域名没有内网地址）。
+        // 「就绪」以这一刻为准，系统通知绑在它后面。
+        if round == 0 {
+            ready.store(true, Ordering::Relaxed);
+        }
         round += 1;
         // 分片睡眠：teardown 时最多 200ms 就能退出，不用等满一个扫描周期
         let deadline = std::time::Instant::now() + CACHE_POLL_INTERVAL;
@@ -2384,6 +2456,7 @@ fn sync_dynamic_routes(
     dynamic: &Arc<Mutex<BTreeSet<Ipv4Addr>>>,
     session: &VpnSession,
     server_ips: &[Ipv4Addr],
+    recheck: bool,
 ) -> Result<usize, String> {
     let mut wanted: Vec<Ipv4Addr> = Vec::new();
     for ip in found {
@@ -2395,6 +2468,12 @@ fn sync_dynamic_routes(
         return Ok(0);
     }
     let before: BTreeSet<Ipv4Addr> = dynamic.lock().map(|set| set.clone()).unwrap_or_default();
+    // 集合没变、又不是复检轮：没必要每 3 秒把同样的 /32 重装一遍（每条都是一次
+    // PowerShell）。复检留着是因为路由可能被别的软件删掉，见上面的说明。
+    let changed = wanted.iter().any(|ip| !before.contains(ip));
+    if !changed && !recheck {
+        return Ok(0);
+    }
     let cidrs: Vec<String> = wanted.iter().map(|ip| format!("{}/32", ip)).collect();
     route::ensure_onlink_routes(&cidrs, tun_index, 1)?;
     let mut added = 0usize;

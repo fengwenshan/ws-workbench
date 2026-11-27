@@ -150,6 +150,13 @@ export interface VpnStatus {
   server_scope?: ServerScope
   /** 布线后需要用户处理的提示（例如系统代理会绕开按域名分流） */
   warnings?: string[]
+  /**
+   * 分流是否真的可用（首批内网地址已注入）。
+   *
+   * `phase === 'connected'` 只代表路由/NRPT 装好，规则域名此刻可能还解析不到
+   * 内网地址；系统通知由后端等这个标志再发。老版本 status.json 里没有这个字段。
+   */
+  ready?: boolean
   error: string
   pid: number
   started_at: string

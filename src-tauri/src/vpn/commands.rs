@@ -1309,6 +1309,7 @@ pub fn start_status_poller(app: AppHandle) {
                 let current = notify::Snapshot::new(
                     status.phase.as_str(),
                     status.applied_mode.as_str(),
+                    status.ready,
                 );
                 if notified_ready {
                     for trigger in notify::triggers(&notified, &current) {
