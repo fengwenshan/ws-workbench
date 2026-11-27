@@ -21,15 +21,15 @@
 ## 阶段 2：拆分（只搬家，不改行为）
 
 - [x] 2.2 `worker.rs` 的 Windows 诊断 dump → `vpn/netstate/{mod,windows}.rs`，并且成功路径改为异步（失败路径保持同步，进程随后就退）
-- [ ] 2.1 `vpn/route.rs` → `vpn/route/{mod,common,windows,macos}.rs`
-- [ ] 2.3 `split.rs` 的 Windows 解析/注入/NRPT 段 → `vpn/split/windows.rs`
+- [x] 2.1 `vpn/split.rs` → `vpn/split/{mod,windows}.rs`（Windows 侧：NRPT / 缓存扫描 / 主动解析 / 动态 `/32` / 绕过点名）；`macos.rs` 还差，见 2.6
+- [ ] 2.2 `vpn/route.rs` → `vpn/route/{mod,common,windows,macos}.rs`
+- [x] 2.3 `vpn/worker.rs` 的 Windows 诊断 dump → `vpn/netstate/{mod,windows}.rs`，并且成功路径改为异步（失败路径保持同步，进程随后就退）
 - [x] 2.4 `pnpm build` 绿；`cargo test --lib` 694 passed / 0 failed（非提权 shell 下要把 `TEMP`/`TMP` 指到仓库内 `.tmp/test-temp`，否则系统临时目录写入被拒会让一百多个用例假失败，见 AGENTS.md §3）
-- [ ] 2.5 单独一个 `refactor(vpn):` 提交
-- [ ] 2.6 同步 `docs/development.md` 的未拆清单
+- [x] 2.5 单独一个 `refactor(vpn):` 提交（`7c5688d`）
+- [ ] 2.6 收尾：`split/mod.rs` 里的 macOS 分支（转发器 / `/etc/resolver` / `guard` / `teardown` 的分派）抽成 `split/macos.rs`
 
-> 2.1 / 2.3 没赶上这一批：这一批改的是**行为**，三处 Windows 分支这次是局部加在既有文件里
-> （`split.rs` 的预热快照、`worker.rs` 的换网过滤），macOS 一个字节都没动。
-> 下一批的第一件事就是把这四个文件按 `mod/common/windows/macos` 拆完，再谈阶段 3 的批量下发。
+> 拆分是纯搬家：`cargo test --lib` 694 passed 与拆分前一致，没有一行行为改动。
+> `route.rs` 留在下一批，和阶段 3.4b 一起做——批量下发正好要改它的调用方式。
 
 ## 阶段 3：省时（Windows）
 
