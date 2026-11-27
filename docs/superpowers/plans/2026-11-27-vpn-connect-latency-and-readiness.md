@@ -37,7 +37,11 @@
 - [x] 3.2 netwatch 记 `InterfaceIndex`；隧道自身的变更、以及连接过程中的变更都不做快照；2 秒内不重复拍
 - [x] 3.3 `dump_network_state` 挪到 connected 之后异步
 - [x] 3.4a 稳态：`sync_dynamic_routes` 只在「有新地址」或每 5 轮复检时才起 PowerShell
-- [ ] 3.4b 布线批量化：静态路由 + IP 规则一次下发；NRPT 少一次校验查询；快照 3 合 1
+- [x] 3.4b 布线批量化（部分）：VPN DNS 的 `/32` + IP 规则合成一次 `ensure_onlink_routes`
+      （`split/windows.rs::apply_tunnel_routes_batch`，整批失败才退回逐条）
+- [ ] 3.4c NRPT 少一次校验查询（`apply_nrpt` 写完还要再读一遍 `installed_rules`）
+- [ ] 3.4d 快照 3 合 1（`list_interfaces` / `list_default_routes` / `list_interface_metrics`
+      各起一次 PowerShell，实机合计 4.7 秒，是「点连接到握手」那段的大头）
 - [ ] 3.5 真机对比阶段 1 的分段数字
 
 ## 阶段 4：就绪与通知

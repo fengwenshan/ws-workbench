@@ -429,6 +429,49 @@ pub(super) fn process_names(pids: &[u32]) -> std::collections::HashMap<u32, Stri
 // 平台方法放在这里而不是 `split/mod.rs`：改 NRPT / 缓存扫描时不该让 macOS 的文件
 // 出现在 diff 里。字段可见性由子模块继承，不需要额外的 getter。
 impl SplitTunnel {
+    /// Windows：把所有隧道路由合成一次 PowerShell 下发。
+    ///
+    /// 每条路由单独起一次 `powershell.exe` 在实机上要 0.9~2.4 秒（进程启动占大头），
+    /// 固定路由 + IP 规则通常 3~6 条，就是 3~5 秒，全压在「点连接到能用」的路上。
+    /// `ensure_onlink_routes` 把「查存在性 + 缺哪条补哪条」写进同一个脚本，一次进程
+    /// 干完；脚本是幂等的，热更新时重复调用也不会重复加路由。
+    ///
+    /// 整批失败才退回逐条：那样才能定位到具体哪条装不上（单条失败不拖累其它规则）。
+    pub(super) fn apply_tunnel_routes_batch(
+        &mut self,
+        dns: &[String],
+        rules: &[String],
+        session: &VpnSession,
+    ) -> BTreeMap<String, String> {
+        let mut failed = BTreeMap::new();
+        let mut all: Vec<String> = dns.iter().cloned().collect();
+        all.extend(rules.iter().cloned());
+        if all.is_empty() {
+            return failed;
+        }
+        let index = self.tun_index();
+        match crate::vpn::route::ensure_onlink_routes(&all, index, 1) {
+            Ok(()) => {}
+            Err(e) => {
+                session.append_log(&format!(
+                    "[分流] 批量下发 {} 条隧道路由失败：{}；改为逐条重试",
+                    all.len(),
+                    e
+                ));
+                for cidr in &all {
+                    if let Err(err) = crate::vpn::route::ensure_onlink_routes(
+                        std::slice::from_ref(cidr),
+                        index,
+                        1,
+                    ) {
+                        failed.insert(cidr.clone(), err);
+                    }
+                }
+            }
+        }
+        failed
+    }
+
     /// Windows：NRPT 直接指向 VPN DNS，不用本机转发器（也不占 53）。
     ///
     /// 原设计是「NRPT 指向本机转发器 → 转发器按应答装 `/32` → 再回包」，这样

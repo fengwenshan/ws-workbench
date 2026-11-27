@@ -930,6 +930,41 @@ impl SplitTunnel {
         self.tun_index
     }
 
+    /// 把一批网段装进隧道，返回「网段 → 失败原因」。
+    ///
+    /// 这只是分派：Windows 一次 PowerShell 批量下发（见 `windows.rs`），macOS 的
+    /// `route add` 本身就是一次 fork，逐条更快也不用拼脚本。
+    #[cfg(target_os = "windows")]
+    fn apply_tunnel_routes(
+        &mut self,
+        dns: &[String],
+        rules: &[String],
+        session: &VpnSession,
+    ) -> BTreeMap<String, String> {
+        self.apply_tunnel_routes_batch(dns, rules, session)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn apply_tunnel_routes(
+        &mut self,
+        dns: &[String],
+        rules: &[String],
+        session: &VpnSession,
+    ) -> BTreeMap<String, String> {
+        let mut failed = BTreeMap::new();
+        for cidr in dns {
+            if let Err(e) = add_tunnel_route(cidr, &self.tun_dev, self.tun_index()) {
+                failed.insert(cidr.clone(), e);
+            }
+        }
+        for cidr in rules {
+            if let Err(e) = self.install_ip_tunnel_route(cidr, session) {
+                failed.insert(cidr.clone(), e);
+            }
+        }
+        failed
+    }
+
     /// 装固定路由：VPN DNS 的 `/32`（失败致命）+ IP 规则的隧道网段（单条失败继续）。
     fn install_routes(
         &mut self,
@@ -938,17 +973,28 @@ impl SplitTunnel {
         session: &VpnSession,
         snapshot: &super::models::NetworkSnapshot,
     ) -> Result<(), String> {
-        for ip in &self.vpn_dns {
-            let cidr = format!("{}/32", ip);
-            add_tunnel_route(&cidr, &self.tun_dev, self.tun_index())?;
-            if !self.static_routes.contains(&cidr) {
-                self.static_routes.push(cidr);
+        let dns_cidrs: Vec<String> = self
+            .vpn_dns
+            .iter()
+            .map(|ip| format!("{}/32", ip))
+            .collect();
+        let rule_cidrs: Vec<String> = ip_tunnel.to_vec();
+        // 平台实现只负责「把这些网段装进隧道」，失败明细返回给这里做日志与致命性判断
+        let failed = self.apply_tunnel_routes(&dns_cidrs, &rule_cidrs, session);
+
+        for cidr in &dns_cidrs {
+            if let Some(err) = failed.get(cidr) {
+                // VPN DNS 自己的 /32 装不进去 = 后面所有解析都不通，按致命处理
+                return Err(format!("VPN DNS 的 {} 装不进隧道：{}", cidr, err));
+            }
+            if !self.static_routes.contains(cidr) {
+                self.static_routes.push(cidr.clone());
             }
         }
 
-        for cidr in ip_tunnel {
-            match self.install_ip_tunnel_route(cidr, session) {
-                Ok(()) => {
+        for cidr in &rule_cidrs {
+            match failed.get(cidr) {
+                None => {
                     if !self.static_routes.contains(cidr) {
                         self.static_routes.push(cidr.clone());
                     }
@@ -960,7 +1006,7 @@ impl SplitTunnel {
                         cidr, self.tun_dev
                     ));
                 }
-                Err(e) => session.append_log(&format!(
+                Some(e) => session.append_log(&format!(
                     "[分流] IP 规则 {} 未注入：{}（其它规则不受影响）",
                     cidr, e
                 )),
@@ -1019,6 +1065,10 @@ impl SplitTunnel {
     /// macOS 上如果同前缀已经有一条系统路由（本机局域网 on-link、别的 VPN 客户端
     /// 装的路由），显式配置优先：记下原出口后 `route change` 到隧道，断开时还原。
     /// Windows 直接同前缀 + metric 1 新增，系统按 metric 择优，断开只删自己那条。
+    ///
+    /// Windows 侧已经改成整批下发（见 `windows.rs` 的 `apply_tunnel_routes_batch`），
+    /// 这条逐条路径只剩 macOS 在用。
+    #[cfg(not(target_os = "windows"))]
     fn install_ip_tunnel_route(&mut self, cidr: &str, session: &VpnSession) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
