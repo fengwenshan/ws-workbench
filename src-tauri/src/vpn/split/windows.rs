@@ -72,6 +72,15 @@ pub(super) fn resolve_loop(
     let mut last_error = String::new();
     let mut cache_error: Option<String> = None;
     let mut round: u64 = 0;
+    // 主动解析的名单 = 规则里的字面域名 + 以前见过、且现在仍然该走隧道的子域。
+    // 后者就是用户马上要打开的那几个（cas / api / npm …），只靠缓存扫描的话首批
+    // 拿不到它们，通知弹了、页面还要再等几秒。
+    let mut resolve_names = domains.clone();
+    for sub in session.known_subs() {
+        if tunnels_domain(&rules, &sub) && !resolve_names.iter().any(|n| n == &sub) {
+            resolve_names.push(sub);
+        }
+    }
     // 第 0 轮直接用调用方在 flush 之前拍下的缓存快照：缓存刚被清空，这时再扫一遍
     // 只会是空的，白起一次 PowerShell。
     let mut seed = Some(seed);
@@ -97,7 +106,7 @@ pub(super) fn resolve_loop(
             }
         }
         if round % CACHE_ROUNDS_PER_RESOLVE == 0 {
-            found.extend(resolve_all(&domains, &upstreams));
+            found.extend(resolve_all(&resolve_names, &upstreams));
         }
         match sync_dynamic_routes(
             &found,
@@ -203,6 +212,8 @@ pub(super) fn scan_system_dns_cache(
                 "[分流] 系统 DNS 缓存发现子域 {} -> {}，补注入隧道",
                 name, ip
             ));
+            // 记下名字：下一次连接先主动解析一遍，用户第一个点击就不用再等这一圈
+            let _ = session.remember_sub(&name);
         }
         out.push(ip);
     }

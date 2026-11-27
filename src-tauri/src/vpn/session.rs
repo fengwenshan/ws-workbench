@@ -50,6 +50,11 @@ pub const DTLS_FILE: &str = "dtls.state";
 /// 记住「DTLS 不通」的时长。太长会在网络恢复 UDP 之后一直不用 DTLS。
 pub const DTLS_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// 见过的内网子域名（跨连接复用，见 [`VpnSession::known_subs`]）。
+pub const SUBS_FILE: &str = "dns-subs.txt";
+/// 记多少个。一个人常用的内网服务远到不了这个数；连接时每多一个就是一次 DNS 查询。
+pub const SUBS_MAX: usize = 64;
+
 /// 连接的归属：开它的那个主进程。
 ///
 /// 两台机器无关；这里管的是**同一台机器上同时开着两个 ws-workbench**（开发版 +
@@ -367,6 +372,50 @@ impl VpnSession {
         if self.dtls_path().exists() {
             let _ = fs::remove_file(self.dtls_path());
         }
+    }
+
+    fn subs_path(&self) -> PathBuf {
+        self.dir.join(SUBS_FILE)
+    }
+
+    /// 以前在缓存里见过、并且当时该走隧道的子域名。
+    ///
+    /// 回退路径没有本机转发器，子域地址只能从系统 DNS 缓存里「捡」：应用没解析过就
+    /// 看不见，而缓存的 TTL 又往往撑不到下次连接。于是每次重连后第一次打开内网站点，
+    /// 都要等「应用解析 → 我们扫到 → 注入」这一圈（实测 3~5 秒），系统通知已经弹过了。
+    /// 把名字记下来、连接时先主动解析一遍，首批就能把它们装进隧道。
+    ///
+    /// 只是一串主机名（不含凭据、不含密码），和同目录的 `ip-routes.txt`、`worker.log` 同级。
+    pub fn known_subs(&self) -> Vec<String> {
+        match fs::read_to_string(self.subs_path()) {
+            Ok(text) => text
+                .lines()
+                .map(|line| line.trim().to_ascii_lowercase())
+                .filter(|line| !line.is_empty())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 记一个新的子域名；已经在里面就什么都不做。
+    ///
+    /// 满了从最旧的开始丢（文件按发现顺序追加），这样长期用一个服务不会被新名字挤掉。
+    pub fn remember_sub(&self, name: &str) -> Result<(), String> {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Ok(());
+        }
+        let mut subs = self.known_subs();
+        if subs.iter().any(|item| item == &name) {
+            return Ok(());
+        }
+        subs.push(name);
+        if subs.len() > SUBS_MAX {
+            let drop = subs.len() - SUBS_MAX;
+            subs.drain(0..drop);
+        }
+        self.ensure()?;
+        Self::write_atomic(&self.subs_path(), &format!("{}\n", subs.join("\n")))
     }
 
     /// 删掉运行期控制文件（断开 / 退出时调用）
@@ -866,5 +915,27 @@ mod tests {
         assert!(session.dtls_blocked());
         session.clear_dtls_state();
         assert!(!session.dtls_blocked(), "换网后要重新探测 DTLS");
+    }
+
+    #[test]
+    fn known_subs_dedupe_and_cap() {
+        let session = temp_session("subs");
+        assert!(session.known_subs().is_empty(), "一开始没有记录");
+        session.remember_sub("Cas.RisenCN.com").unwrap();
+        session.remember_sub("cas.risencn.com").unwrap();
+        assert_eq!(
+            session.known_subs(),
+            vec!["cas.risencn.com".to_string()],
+            "同名（大小写不同）只留一条，并且统一成小写"
+        );
+        for i in 0..SUBS_MAX + 5 {
+            session.remember_sub(&format!("sub{}.risencn.com", i)).unwrap();
+        }
+        let subs = session.known_subs();
+        assert_eq!(subs.len(), SUBS_MAX, "超过上限要截断");
+        assert!(
+            !subs.iter().any(|item| item == "cas.risencn.com"),
+            "满员后从最旧的开始丢"
+        );
     }
 }
