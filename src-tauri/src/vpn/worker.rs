@@ -32,6 +32,13 @@ const SNAPSHOT_MIN_GAP: Duration = Duration::from_secs(2);
 /// 「就绪」的兜底等待：布线完成后最多等这么久，仍没有可注入的内网地址就先按
 /// 已连接处理（VPN DNS 不可达、域名没有 A 记录时不能让通知一直不来）。
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// 「认证完成 → 配置隧道」超过这么久，就认定 DTLS 在这张网络上不可用。
+///
+/// openconnect 要先拿 DTLS 做 MTU 探测，UDP 被拦时它会空转 12~20 秒才放弃。
+/// 正常可用的网络里这段是毫秒级，5 秒足够区分；不能只看报错文字——同一件事
+/// 有的网络报 `handshake timed out`，有的报 `handshake failed: Resource
+/// temporarily unavailable`（实测 Windows 上是 EAGAIN）。
+const DTLS_SLOW_AFTER: Duration = Duration::from_secs(5);
 
 /// worker 退出码
 pub const EXIT_OK: i32 = 0;
@@ -136,10 +143,12 @@ struct Worker {
     /// 上次拍网络快照的时刻。快照要起好几次 PowerShell（实测 5~6 秒），
     /// 换网比对不能连着拍。
     last_snapshot_at: Instant,
-    /// 这一趟主动加上了 `--no-dtls`（上次在同一张网络里 DTLS 握手超时过）
+    /// 这一趟主动加上了 `--no-dtls`（上次在同一张网络里 DTLS 拖慢过连接）
     dtls_skipped: bool,
-    /// 这一趟看到过 DTLS 握手超时：隧道能建，但 UDP 通道不可用，记下来省下次的时间
-    dtls_timed_out: bool,
+    /// 这一趟确认 DTLS 不可用/拖慢：隧道能建，但 UDP 通道要么被拦要么超时，记下来省下次的时间
+    dtls_slow: bool,
+    /// 认证完成（`CSTP connected`）的时刻，用来量「等 DTLS 等了多久」
+    cstp_at: Option<Instant>,
 }
 
 impl Worker {
@@ -194,7 +203,8 @@ impl Worker {
             t0: Instant::now(),
             last_snapshot_at: Instant::now(),
             dtls_skipped: false,
-            dtls_timed_out: false,
+            dtls_slow: false,
+            cstp_at: None,
         }
     }
 
@@ -212,6 +222,21 @@ impl Worker {
 
     fn log(&self, line: &str) {
         self.session.append_log(line);
+    }
+
+    /// 认定 DTLS 在这张网络上不可用：记进会话目录，下次连接直接 `--no-dtls`。
+    ///
+    /// `why` 只进日志，说明这次是怎么判出来的（超时 / 空等了多久），因为
+    /// openconnect 的报错文字在不同网络里不一样，事后看日志得知道依据。
+    fn mark_dtls_slow(&mut self, why: &str) {
+        self.dtls_slow = true;
+        match self.session.mark_dtls_blocked() {
+            Ok(()) => self.log(&format!(
+                "[隧道] DTLS 不可用（{}），本次隧道改走 HTTPS；已记下，下次连接跳过这段等待",
+                why
+            )),
+            Err(e) => self.log(&format!("[隧道] DTLS 不可用（{}），记录状态失败：{}", why, e)),
+        }
     }
 
     /// 更新阶段并落盘，主进程轮询 status.json 后推给界面
@@ -290,20 +315,27 @@ impl Worker {
         // 认证完成的分界点：从这里到「隧道配置完成」之间的耗时是纯服务端交互
         // （例如等 DTLS 握手），和本地布线无关，分开记才看得清慢在哪一段。
         if trimmed.starts_with("CSTP connected") {
+            self.cstp_at = Some(Instant::now());
             self.mark("CSTP 已连接（认证完成）");
         }
 
         // DTLS 握手超时（UDP 端口被拦，又没有 ICMP 回绝）：隧道照样会建，但
         // openconnect 在放弃 DTLS 之前**不会配置隧道**——这就是「认证早就完成却还要
         // 干等十几秒」的根因。记一次，下次连接直接跳过这段。
-        if trimmed.starts_with("DTLS handshake timed out") && !self.dtls_timed_out {
-            self.dtls_timed_out = true;
-            match self.session.mark_dtls_blocked() {
-                Ok(()) => self.log(
-                    "[隧道] DTLS 握手超时（UDP 通道不可用），本次隧道改走 HTTPS；\
-                     已记下，下次连接跳过这段等待",
-                ),
-                Err(e) => self.log(&format!("[隧道] DTLS 握手超时，记录状态失败：{}", e)),
+        if trimmed.starts_with("DTLS handshake timed out") && !self.dtls_slow {
+            self.mark_dtls_slow("握手超时");
+        }
+
+        // 同一件事的另一种说法：有的网络不回 ICMP，openconnect 报的是
+        // `DTLS handshake failed: Resource temporarily unavailable`（实测 Windows 上是
+        // EAGAIN），随后照样空等十几秒才 `Configured as`。所以不能只认关键字，按
+        // 「认证完成到配置隧道之间实际花了多久」来判定，两种报错都盖得住。
+        if trimmed.starts_with("Configured as ") && !self.dtls_slow {
+            if let Some(at) = self.cstp_at {
+                let waited = at.elapsed();
+                if waited >= DTLS_SLOW_AFTER {
+                    self.mark_dtls_slow(&format!("配置隧道前等 {} 毫秒", waited.as_millis()));
+                }
             }
         }
 
@@ -1187,14 +1219,15 @@ impl Worker {
         let mut request = self.request.clone();
         request.script_path = script_path.to_string_lossy().to_string();
         self.dtls_skipped = false;
-        self.dtls_timed_out = false;
+        self.dtls_slow = false;
+        self.cstp_at = None;
         // 上一次在同一张网络里等 DTLS 等到超时过：这次直接关掉。
         // 现场实测这段空转要 12~20 秒，而 UDP 被拦时它永远不会成功。
         if self.session.dtls_blocked() {
             request.extra_args.push("--no-dtls".to_string());
             self.dtls_skipped = true;
             self.log(
-                "[隧道] 上次 DTLS 握手超时（UDP 多半被拦），本次跳过 DTLS 以加快连接；\
+                "[隧道] 上次 DTLS 拖慢了连接（UDP 多半被拦），本次跳过 DTLS 以加快连接；\
                  换网或 24 小时后会重新尝试",
             );
         }
@@ -1357,9 +1390,9 @@ impl Worker {
                 // 不能让「已连接」和系统通知等它。
                 self.dump_network_state_async("接管成功后");
                 self.mark("布线完成");
-                // 这一趟既没跳过 DTLS 也没超时：说明本网络 DTLS 可用（或者服务端
+                // 这一趟既没跳过 DTLS 也没被拖慢：说明本网络 DTLS 可用（或者服务端
                 // 没启用），把之前「不通」的记录清掉，别让它一直背着。
-                if !self.dtls_skipped && !self.dtls_timed_out {
+                if !self.dtls_skipped && !self.dtls_slow {
                     self.session.clear_dtls_state();
                 }
                 self.last_mode_check = Instant::now();

@@ -28,6 +28,16 @@ const RESOLVE_INTERVAL: Duration = Duration::from_secs(15);
 #[cfg(target_os = "windows")]
 const CACHE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
+/// 连接后的前这么多轮改用 1 秒间隔扫缓存。
+///
+/// 现场：连上 30 多秒后第一次访问某个新子域（`api.risencn.com`），应用先解析、
+/// 再拿一个还没有路由的地址去连，我们最多要 3 秒后才发现它进了缓存，加上应用
+/// 自己的重试退避，体感是「点了之后还要等 5 秒」。刚连上的那分钟正是这种
+/// 「第一次访问」最密集的时候，把这段时间的发现间隔压到 1 秒，代价是每分钟多
+/// 起 40 次 PowerShell，之后回到 3 秒。
+#[cfg(target_os = "windows")]
+const FAST_SCAN_ROUNDS: u64 = 60;
+
 /// Windows：每扫几次缓存做一轮字面域名的主动解析（15 秒 / 3 秒 = 5）
 #[cfg(target_os = "windows")]
 const CACHE_ROUNDS_PER_RESOLVE: u64 = 5;
@@ -106,7 +116,8 @@ pub(super) fn resolve_loop(
                 if first {
                     session.append_log(&format!(
                         "[分流] 按域名解析：{} 个域名，首批注入 {} 个内网地址；\
-                         之后每 {} 秒扫一次系统 DNS 缓存（子域），每 {} 秒主动解析一次字面域名",
+                         之后扫系统 DNS 缓存补子域（刚连接的一分钟每秒一次，之后每 {} 秒），\
+                         每 {} 秒主动解析一次字面域名",
                         domains.len(),
                         added,
                         CACHE_POLL_INTERVAL.as_secs(),
@@ -134,9 +145,14 @@ pub(super) fn resolve_loop(
         if round == 0 {
             ready.store(true, Ordering::Relaxed);
         }
+        let interval = if round < FAST_SCAN_ROUNDS {
+            Duration::from_secs(1)
+        } else {
+            CACHE_POLL_INTERVAL
+        };
         round += 1;
         // 分片睡眠：teardown 时最多 200ms 就能退出，不用等满一个扫描周期
-        let deadline = std::time::Instant::now() + CACHE_POLL_INTERVAL;
+        let deadline = std::time::Instant::now() + interval;
         while std::time::Instant::now() < deadline {
             if stop.load(Ordering::Relaxed) {
                 return;
