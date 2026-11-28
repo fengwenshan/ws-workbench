@@ -642,16 +642,15 @@ impl SplitTunnel {
             ));
             return Ok(wanted.len());
         }
-        let mut count = crate::vpn::win_dns::apply_namespace_rules(&self.domains, servers)?;
-        if count > 0 {
-            let after = crate::vpn::win_dns::installed_rules().unwrap_or_default();
-            if !crate::vpn::win_dns::rules_cover(&wanted, &after) {
-                session.append_log(&format!(
-                    "[分流] NRPT 写完后规则不完整（现有 {:?}），重写一次",
-                    after
-                ));
-                count = crate::vpn::win_dns::apply_namespace_rules(&self.domains, servers)?;
-            }
+        // 写和校验在同一个 PowerShell 里完成（见 `apply_and_list_rules`）：现场出现过
+        // 「写入返回成功、实际没生效」，这一步不能省，但也不用再单独起一次进程去读。
+        let (mut count, after) = crate::vpn::win_dns::apply_and_list_rules(&self.domains, servers)?;
+        if count > 0 && !crate::vpn::win_dns::rules_cover(&wanted, &after) {
+            session.append_log(&format!(
+                "[分流] NRPT 写完后规则不完整（现有 {:?}），重写一次",
+                after
+            ));
+            count = crate::vpn::win_dns::apply_namespace_rules(&self.domains, servers)?;
         }
         Ok(count)
     }

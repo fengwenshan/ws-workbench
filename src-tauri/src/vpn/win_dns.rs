@@ -167,6 +167,57 @@ fn parse_added_count(text: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// 写 NRPT，并在**同一个脚本**里把写完的规则读回来。
+///
+/// 写完之后必须读回来校验：现场出现过「写入返回成功、实际没有生效」，只信写回的
+/// 条数会漏掉。以前是两次 `powershell.exe`（写一次、读一次），每次进程启动要
+/// 0.9~1.5 秒，全压在连接关键路径上；把读回挪进同一个脚本，省掉一次往返。
+///
+/// 返回（写成功条数, 系统里实际生效的规则）。
+pub fn apply_and_list_rules(
+    domains: &[String],
+    servers: &[Ipv4Addr],
+) -> Result<(usize, Vec<(String, Vec<Ipv4Addr>)>), String> {
+    if domains.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    if servers.is_empty() {
+        return Err("服务端没有下发 DNS，无法为内网域名配置解析".to_string());
+    }
+    if !ensure_dns_client() {
+        return Err("DNS Client 服务（Dnscache）没有运行，NRPT 规则不会生效".to_string());
+    }
+    let text = winps::run(&build_apply_and_list_script(domains, servers))?;
+    let value = winps::parse_json(&text)?;
+    let added = value
+        .get("added")
+        .and_then(|count| count.as_u64())
+        .unwrap_or(0) as usize;
+    let rules = value
+        .get("rules")
+        .cloned()
+        .map(parse_rules_value)
+        .unwrap_or_default();
+    Ok((added, rules))
+}
+
+/// 生成「清掉旧规则 → 写新规则 → 读回生效情况」的单脚本，输出一个 JSON 对象。
+fn build_apply_and_list_script(domains: &[String], servers: &[Ipv4Addr]) -> String {
+    // `build_apply_script` 以裸 `$added` 结尾（把数字打到 stdout），这里换成 JSON 输出
+    let head = build_apply_script(domains, servers);
+    let head = head.trim_end_matches("$added");
+    format!(
+        "{head}\
+         ConvertTo-Json -InputObject ([pscustomobject]@{{ \
+           added = $added; \
+           rules = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.DisplayName -like '{prefix}*' }} | ForEach-Object {{ \
+               [pscustomobject]@{{ ns = [string]$_.Namespace; \
+                 servers = @($_.NameServers | ForEach-Object {{ [string]$_ }}) }} }}) }}) -Compress",
+        prefix = RULE_PREFIX
+    )
+}
+
 /// 列出当前生效的、属于我们的域名（`ws-workbench:` 前缀被打掉）。
 ///
 /// 新版本每个域名有两条规则（`域名` 和 `.域名`），这里统一归一化成基础域名并去重，
@@ -239,28 +290,41 @@ pub fn installed_namespaces() -> Result<Vec<String>, String> {
 /// 按命名空间判等会跳过重写，NRPT 就还指着 VPN DNS，而日志却说交给我们了。
 pub fn installed_rules() -> Result<Vec<(String, Vec<Ipv4Addr>)>, String> {
     let text = winps::run(&build_rules_script())?;
-    let value = winps::parse_json(&text)?;
-    Ok(winps::json_array(value)
+    Ok(parse_rules_value(winps::parse_json(&text)?))
+}
+
+/// 把「ns / servers」形态的 JSON 数组解析成规则列表（写后读回、单独查询共用）。
+fn parse_rules_value(value: serde_json::Value) -> Vec<(String, Vec<Ipv4Addr>)> {
+    winps::json_array(value)
         .into_iter()
         .filter_map(|item| {
             let namespace = item.get("ns")?.as_str()?.trim().to_string();
             if namespace.is_empty() {
                 return None;
             }
-            let servers = item
-                .get("servers")
-                .and_then(|servers| servers.as_array())
-                .map(|servers| {
-                    servers
-                        .iter()
-                        .filter_map(|server| server.as_str())
-                        .filter_map(|server| server.trim().parse::<Ipv4Addr>().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let servers = parse_name_servers(item.get("servers"));
             Some((namespace, servers))
         })
-        .collect())
+        .collect()
+}
+
+/// 取 `NameServers`。
+///
+/// 必须同时接受字符串：PowerShell 的 `ConvertTo-Json` 会把**单元素数组**降级成标量
+/// （只有一个 VPN DNS 时 `["223.5.5.5"]` 会变成 `"223.5.5.5"`）。只认数组的话
+/// 解析出来永远是空列表，`rules_cover` 一直为假 —— 现场表现就是「规则明明没变，
+/// 每次连接都重写一遍 NRPT」，白付两次 PowerShell 的时间。
+fn parse_name_servers(value: Option<&serde_json::Value>) -> Vec<Ipv4Addr> {
+    let parse = |raw: &str| raw.trim().parse::<Ipv4Addr>().ok();
+    match value {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str())
+            .filter_map(parse)
+            .collect(),
+        Some(serde_json::Value::String(raw)) => parse(raw).into_iter().collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// 生成「列出我们自己的规则 + Namespace + NameServers」的脚本，输出 JSON 数组。
@@ -589,5 +653,24 @@ mod tests {
                 name
             );
         }
+    }
+
+
+    #[test]
+    fn single_name_server_json_is_not_treated_as_missing() {
+        // 实机输出（PowerShell 把单元素数组降级成字符串）：
+        //   {"added":2,"rules":[{"ns":"risencn.com","servers":"223.5.5.5"}]}
+        let value: serde_json::Value = serde_json::from_str(
+            r#"[{"ns":"risencn.com","servers":"223.5.5.5"},
+                {"ns":".x.com","servers":["1.1.1.1","8.8.8.8"]}]"#,
+        )
+        .unwrap();
+        let rules = parse_rules_value(value);
+        assert_eq!(
+            rules[0],
+            ("risencn.com".to_string(), vec!["223.5.5.5".parse().unwrap()]),
+            "单元素数组会变成字符串，解析成空列表会让 rules_cover 永远为假、每次都重写 NRPT"
+        );
+        assert_eq!(rules[1].1.len(), 2);
     }
 }
