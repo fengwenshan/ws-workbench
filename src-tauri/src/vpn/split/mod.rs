@@ -757,6 +757,14 @@ pub struct SplitTunnel {
     /// 还差一段（服务端回程路由、MTU、目标端口没起来都可能）。系统通知绑的是这个。
     /// 探不通也不许卡死：超时按已连接处理，只记一行日志。
     usable: Arc<AtomicBool>,
+    /// 本次连接里 NRPT 是不是已经写过（Windows）。
+    ///
+    /// worker 启动时会先 `cleanup_stale` 掉我们自己的 NRPT 规则，所以第一次写的时候
+    /// 系统里必然一条都没有：「先读一遍再决定要不要写」那一次 PowerShell 纯属白花
+    /// （实机 1.3 秒）。只有同一实例里第二次进入（热更新 / 重连）才需要判等。
+    #[cfg(target_os = "windows")]
+    nrpt_written: bool,
+
 
     /// 布线后检测到的、需要用户处理的警告（系统代理会绕开按域名分流等）
     warnings: Vec<String>,
@@ -841,6 +849,8 @@ impl SplitTunnel {
             thread: None,
             ready: Arc::new(AtomicBool::new(false)),
             usable: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "windows")]
+            nrpt_written: false,
             warnings: Vec::new(),
         };
 

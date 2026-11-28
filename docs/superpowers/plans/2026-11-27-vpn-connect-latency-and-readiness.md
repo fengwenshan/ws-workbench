@@ -39,8 +39,8 @@
 - [x] 3.4a 稳态：`sync_dynamic_routes` 只在「有新地址」或每 5 轮复检时才起 PowerShell
 - [x] 3.4b 布线批量化（部分）：VPN DNS 的 `/32` + IP 规则合成一次 `ensure_onlink_routes`
       （`split/windows.rs::apply_tunnel_routes_batch`，整批失败才退回逐条）
-- [ ] 3.4c NRPT 少一次校验查询（`apply_nrpt` 写完还要再读一遍 `installed_rules`）
-- [ ] 3.4d 快照 3 合 1（`list_interfaces` / `list_default_routes` / `list_interface_metrics`
+- [x] 3.4c NRPT 少一次校验查询：写+读回合并成一个脚本；本次连接第一次写不再先读（`cleanup_stale` 已清空）
+- [x] 3.4d 快照 3 合 1（`vpn/netquery/`，实机 4.6s → 2.2s；原计划写的 `list_interfaces` / `list_default_routes` / `list_interface_metrics`
       各起一次 PowerShell，实机合计 4.7 秒，是「点连接到握手」那段的大头）
 - [ ] 3.5 真机对比阶段 1 的分段数字
 

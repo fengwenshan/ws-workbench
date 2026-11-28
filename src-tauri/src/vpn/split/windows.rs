@@ -633,18 +633,24 @@ impl SplitTunnel {
             .into_iter()
             .map(|namespace| (namespace, servers.to_vec()))
             .collect();
-        let installed = crate::vpn::win_dns::installed_rules().unwrap_or_default();
-        if crate::vpn::win_dns::rules_cover(&wanted, &installed) {
-            session.append_log(&format!(
-                "[分流] NRPT 规则未变（{} 条，指向 {:?}），跳过重写",
-                wanted.len(),
-                servers
-            ));
-            return Ok(wanted.len());
+        // 本次连接第一次写：worker 启动时的 cleanup_stale 已经把我们自己的规则全删了，
+        // 没必要先起一次 PowerShell 去读（实机 1.3 秒）。只有同一实例里再进来（热更新 /
+        // 重连）才需要判等——那时规则还在，能省掉一次无谓的重写。
+        if self.nrpt_written {
+            let installed = crate::vpn::win_dns::installed_rules().unwrap_or_default();
+            if crate::vpn::win_dns::rules_cover(&wanted, &installed) {
+                session.append_log(&format!(
+                    "[分流] NRPT 规则未变（{} 条，指向 {:?}），跳过重写",
+                    wanted.len(),
+                    servers
+                ));
+                return Ok(wanted.len());
+            }
         }
         // 写和校验在同一个 PowerShell 里完成（见 `apply_and_list_rules`）：现场出现过
         // 「写入返回成功、实际没生效」，这一步不能省，但也不用再单独起一次进程去读。
         let (mut count, after) = crate::vpn::win_dns::apply_and_list_rules(&self.domains, servers)?;
+        self.nrpt_written = true;
         if count > 0 && !crate::vpn::win_dns::rules_cover(&wanted, &after) {
             session.append_log(&format!(
                 "[分流] NRPT 写完后规则不完整（现有 {:?}），重写一次",
