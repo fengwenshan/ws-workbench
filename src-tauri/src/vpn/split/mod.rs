@@ -750,6 +750,14 @@ pub struct SplitTunnel {
     /// 规则域名此刻还解析不到任何内网地址。系统通知必须等这个标志，
     /// 否则就是「提示已连接，打开内网却打不开」。
     ready: Arc<AtomicBool>,
+    /// 「隧道真的通了」：首批内网地址注入之后，从本机发起一次真实探测（Windows：
+    /// 对已注入的内网地址做 TCP 连接），能连上才算可用。
+    ///
+    /// 比 `ready` 更靠后一层：`ready` 只保证路由装完了，实机上装完到真的能收发
+    /// 还差一段（服务端回程路由、MTU、目标端口没起来都可能）。系统通知绑的是这个。
+    /// 探不通也不许卡死：超时按已连接处理，只记一行日志。
+    usable: Arc<AtomicBool>,
+
     /// 布线后检测到的、需要用户处理的警告（系统代理会绕开按域名分流等）
     warnings: Vec<String>,
 }
@@ -832,6 +840,7 @@ impl SplitTunnel {
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             ready: Arc::new(AtomicBool::new(false)),
+            usable: Arc::new(AtomicBool::new(false)),
             warnings: Vec::new(),
         };
 
@@ -880,6 +889,7 @@ impl SplitTunnel {
         } else {
             // 没有域名规则：不装解析器，也就没有「等首批地址」这回事
             me.ready.store(true, Ordering::Relaxed);
+            me.mark_usable();
         }
         Ok(me)
     }
@@ -889,6 +899,19 @@ impl SplitTunnel {
     /// 主进程/worker 用它决定「什么时候才算连接生效」，见 `VpnStatus::ready`。
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Relaxed)
+    }
+
+    /// 隧道是不是真的通了：就绪之后从本机发起过一次真实探测，并且连上了。
+    ///
+    /// 没有域名规则（没接管分流）时直接为 true；Windows 上探测超时也置 true
+    /// （只记一行日志），不允许因为「目标没监听」把通知永久卡住。
+    pub fn is_usable(&self) -> bool {
+        self.usable.load(Ordering::Relaxed)
+    }
+
+    /// 没有探测环节的路径（macOS 转发器、无需分流）直接置为可用。
+    pub(crate) fn mark_usable(&self) {
+        self.usable.store(true, Ordering::Relaxed);
     }
 
     /// 检测系统代理会不会绕开按域名分流（只在有域名规则时有意义）。
@@ -1221,6 +1244,9 @@ impl SplitTunnel {
         if started.is_ok() {
             // 转发器绑上、resolver 文件写完，域名此刻起就能解析：这就是「就绪」
             self.ready.store(true, Ordering::Relaxed);
+            // macOS 的转发器在本地就把应答转成了系统解析结果，没有「注入完还得
+            // 等隧道真的通」这一段，直接算可用
+            self.mark_usable();
         }
         started
     }

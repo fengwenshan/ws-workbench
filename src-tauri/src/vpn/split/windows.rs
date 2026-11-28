@@ -38,6 +38,15 @@ const CACHE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 #[cfg(target_os = "windows")]
 const FAST_SCAN_ROUNDS: u64 = 60;
 
+/// 就绪后「隧道真的通了」的探测：最多等多久、探哪些端口。
+///
+/// 443 / 80 是内网服务最常见的入口；探不通不算错误（目标可能用别的端口），
+/// 到点就按已连接处理，只记一行日志。
+#[cfg(target_os = "windows")]
+const USABLE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+#[cfg(target_os = "windows")]
+const USABLE_PROBE_PORTS: [u16; 2] = [443, 80];
+
 /// Windows：每扫几次缓存做一轮字面域名的主动解析（15 秒 / 3 秒 = 5）
 #[cfg(target_os = "windows")]
 const CACHE_ROUNDS_PER_RESOLVE: u64 = 5;
@@ -64,6 +73,7 @@ pub(super) fn resolve_loop(
     dynamic: Arc<Mutex<BTreeSet<Ipv4Addr>>>,
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
+    usable: Arc<AtomicBool>,
     seed: Vec<Ipv4Addr>,
     session: VpnSession,
 ) {
@@ -156,6 +166,15 @@ pub(super) fn resolve_loop(
         // 1 秒才发现 cas / api，用户体感就是「通知弹了但还打不开」）。
         if round == 1 {
             ready.store(true, Ordering::Relaxed);
+            // 就绪之后再探一次「真的能连上」：路由装完不等于隧道能收发（服务端
+            // 回程路由、目标端口没起来都得再看一眼）。探测跑在独立线程里，扫描
+            // 循环照常每秒一轮，不被它拖住。
+            spawn_usable_probe(
+                Arc::clone(&dynamic),
+                Arc::clone(&usable),
+                Arc::clone(&stop),
+                session.clone(),
+            );
         }
         round += 1;
         // 第 0 轮之后不睡：第 1 轮紧接着跑，别为了等一个扫描周期把就绪往后拖 1 秒。
@@ -185,6 +204,67 @@ pub(super) fn resolve_loop(
 /// 首次发现时顺手记一行「哪个子域带来的」，现场一眼能对上。
 /// 直连例外在这里同样生效：规则判定为直连的名字不会补路由。
 ///
+/// 就绪之后探一次「隧道真的通了没有」。
+///
+/// 路由装进内核 ≠ 能收发：服务端的回程路由、NAT 会话、目标端口没起来，任何一种
+/// 都会让「通知已连接、页面转圈」重复出现。这里对**已经注入隧道的内网地址**做
+/// 一次真实 TCP 连接（443 / 80，都是内网服务最常见的入口），连上就算可用。
+///
+/// 探测只决定通知何时发：超时也置可用，只记一行日志 —— 目标可能确实不监听
+/// 这两个端口，不能让通知永久卡住。
+#[cfg(target_os = "windows")]
+fn spawn_usable_probe(
+    dynamic: Arc<Mutex<BTreeSet<Ipv4Addr>>>,
+    usable: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    session: VpnSession,
+) {
+    let _ = std::thread::Builder::new()
+        .name("ws-vpn-probe".to_string())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let deadline = started + USABLE_PROBE_TIMEOUT;
+            loop {
+                let targets: Vec<Ipv4Addr> = dynamic
+                    .lock()
+                    .map(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+                for ip in &targets {
+                    for port in USABLE_PROBE_PORTS {
+                        let addr = SocketAddrV4::new(*ip, port);
+                        let ok = std::net::TcpStream::connect_timeout(
+                            &addr.into(),
+                            Duration::from_millis(400),
+                        )
+                        .is_ok();
+                        if ok {
+                            session.append_log(&format!(
+                                "[就绪] 隧道真的通了：{}:{} 已能连接（就绪后 {} 毫秒），系统通知紧随其后",
+                                ip,
+                                port,
+                                started.elapsed().as_millis()
+                            ));
+                            usable.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    session.append_log(&format!(
+                        "[就绪] {} 秒内没有探通内网的 443/80 端口（目标可能不监听），先按已连接处理",
+                        USABLE_PROBE_TIMEOUT.as_secs()
+                    ));
+                    usable.store(true, Ordering::Relaxed);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+}
+
 /// 缓存里的每一条（含直连例外的）都先进 [`DnsMemo`]：回退路径没有转发器，
 /// 热更新又会在 teardown 里清空 DNS Client 缓存（`Clear-DnsClientCache`），
 /// 只靠「等应用重新查询」的话删掉例外又要等到重连；记下账才能在重新布线时
@@ -603,6 +683,7 @@ impl SplitTunnel {
         let dynamic = Arc::clone(&self.dynamic);
         let stop = Arc::clone(&self.stop);
         let ready = Arc::clone(&self.ready);
+        let usable = Arc::clone(&self.usable);
         let log = session.clone();
         let handle = std::thread::Builder::new()
             .name("ws-dns-resolver".to_string())
@@ -618,6 +699,7 @@ impl SplitTunnel {
                     dynamic,
                     stop,
                     ready,
+                    usable,
                     seed,
                     log,
                 )

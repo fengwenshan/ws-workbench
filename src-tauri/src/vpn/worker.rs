@@ -31,7 +31,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 const SNAPSHOT_MIN_GAP: Duration = Duration::from_secs(2);
 /// 「就绪」的兜底等待：布线完成后最多等这么久，仍没有可注入的内网地址就先按
 /// 已连接处理（VPN DNS 不可达、域名没有 A 记录时不能让通知一直不来）。
-const READY_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// 必须盖住「就绪（首批注入 + 补扫一轮）≈ 2 秒」+「真实连通性探测最多 6 秒」
+/// 这两段，否则兜底会先到、把探测这道闸门架空（通知又变回「路由装好就弹」）。
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// 「认证完成 → 配置隧道」超过这么久，就认定 DTLS 在这张网络上不可用。
 ///
 /// openconnect 要先拿 DTLS 做 MTU 探测，UDP 被拦时它会空转 12~20 秒才放弃。
@@ -1402,13 +1405,15 @@ impl Worker {
                 guard_at = Instant::now() + GUARD_INTERVAL;
             }
 
-            // 「就绪」：分流首批内网地址已经注入隧道（没接管/没域名规则时恒为 true）。
-            // 系统通知等这个标志，否则就是现场那条「提示已连接、打开内网还要再等几秒」。
+            // 「就绪」：分流首批内网地址已经注入隧道，**并且**探测到隧道真的通了
+            // （没接管/没域名规则时两者恒为 true）。系统通知等这个标志，否则就是
+            // 现场那条「提示已连接、打开内网还要等几秒」——实机 08:24 那趟日志已经
+            // 跑完、通知也弹了，用户还要再等十秒才能打开页面。
             if routes_applied && !self.status.ready {
                 let injected = self
                     .split
                     .as_ref()
-                    .map(|split| split.is_ready())
+                    .map(|split| split.is_ready() && split.is_usable())
                     .unwrap_or(true);
                 let expired = ready_deadline
                     .map(|deadline| Instant::now() >= deadline)
@@ -1418,7 +1423,7 @@ impl Worker {
                     self.status.updated_at = now();
                     let _ = self.session.write_status(&self.status);
                     if injected {
-                        self.mark("就绪（首批内网地址已注入，并补扫过一轮缓存）");
+                        self.mark("就绪（首批内网地址已注入，并探测到隧道真的通了）");
                     } else {
                         self.log(&format!(
                             "[就绪] 等了 {} 秒仍没有可注入的内网地址，先按已连接处理\
