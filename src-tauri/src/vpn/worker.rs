@@ -1114,9 +1114,9 @@ impl Worker {
     // ======================= 网络快照 =======================
 
     fn take_snapshot(&mut self) {
-        let routes = route::list_default_routes().unwrap_or_default();
-        let metrics = route::list_interface_metrics().unwrap_or_default();
-        let interfaces = route::list_interfaces().unwrap_or_default();
+        // 三张表一次取回：分开在 Windows 上要起三次 PowerShell（实机 4.6 秒，
+        // 全在「点连接到能用」的路上），合并后一个进程就够，见 `netquery`。
+        let (interfaces, routes, metrics) = super::netquery::capture();
 
         let mut snapshot = NetworkSnapshot::default();
         if let Some(physical) = route::pick_physical_default(&routes, &metrics) {

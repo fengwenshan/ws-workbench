@@ -55,6 +55,7 @@ pub mod local_dns;
 pub mod models;
 pub mod netstate;
 pub mod netwatch;
+pub mod netquery;
 pub mod notify;
 pub mod platform;
 pub mod proxy;
