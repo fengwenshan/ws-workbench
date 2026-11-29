@@ -325,13 +325,13 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
 
   // ============================ 连接 / 断开 ============================
 
-  async function connect(profile?: VpnProfile | null) {
+  async function connect(profile?: VpnProfile | null): Promise<boolean> {
     const target = profile ?? selectedProfile.value
     if (!target) {
       pushLog('warn', '请先选择一个 VPN 配置')
-      return
+      return false
     }
-    if (connecting.value || phaseBusy.value) return
+    if (connecting.value || phaseBusy.value) return false
 
     connecting.value = true
     try {
@@ -359,9 +359,12 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
       // invoke 返回只代表「请求已写进会话目录」；提权 + 建隧道还有几秒。
       // 这里一直转圈到状态机真的落点，否则按钮会「亮一下 → 灭 → 再亮」。
       await waitForConnectOutcome()
+      // 终态可能是 connected / failed / disconnected，只有第一种算成功
+      return isConnected.value
     } catch (err: any) {
       pushLog('error', `连接失败: ${err}`)
       await refreshSnapshot()
+      return false
     } finally {
       connecting.value = false
     }
@@ -409,17 +412,28 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
    * 需要重拨就直接走现有的断开 + 连接，返回判定结果给界面挑提示文案。
    *
    * 失败时抛错（界面负责提示），不在这里吞掉：按钮的 loading 由 finally 收尾。
+   * 重拨没连上也算失败 —— `connect` 自己吞掉了错误，不回抛的话界面只会一直
+   * 停在「正在重新拨号」。
    */
   async function checkNetwork(): Promise<NetworkCheck> {
     if (!isConnected.value) throw new Error('VPN 未连接，没有可比对的基线')
+    if (networkBusy.value || connecting.value || disconnecting.value) {
+      throw new Error('正在切换连接状态，请稍后再试')
+    }
     networkChecking.value = true
     try {
       const result = await invoke<NetworkCheck>('vpn_check_network')
       pushLog('info', `[检查网络] ${result.reason}`)
       if (!result.should_redial) return result
+      // 检查期间用户可能已经自己点了断开：用户的动作优先，别把刚断开的隧道又连回去
+      if (!isConnected.value || disconnecting.value) return result
+      // 拨「当前生效的配置」：检查比对的是隧道里的服务端，用户可能已经切了选中项
+      const activeId = policyProfileId.value || status.value.profile_id
+      const target = profiles.value.find((p) => p.id === activeId) ?? selectedProfile.value
       networkDialing.value = true
       await disconnect()
-      await connect()
+      const ok = await connect(target)
+      if (!ok) throw new Error('重拨失败，请查看日志后手动重试')
       return result
     } finally {
       networkDialing.value = false
