@@ -48,7 +48,8 @@ pub const OWNER_FILE: &str = "owner.json";
 /// 连接直接加 `--no-dtls`。
 ///
 /// 清理者只有两处：已连接时用户在「检查网络」里发现出口变化
-/// （`commands::vpn_check_network`），以及 worker 里「这一趟没跳过 DTLS」的成功路径。
+/// （`commands::vpn_check_network`），以及 worker 里「这一趟既没跳过 DTLS、也没被拖慢」
+/// （`!dtls_skipped && !dtls_slow`；被拖慢正是刚写下这条记录的那一趟）的成功路径。
 /// 断开状态下换网时两处都没有机会清，记录会留到 [`DTLS_STATE_TTL`]（代价只是这段
 /// 时间继续走 HTTPS、少一点吞吐，不影响可用性）。
 pub const DTLS_FILE: &str = "dtls.state";

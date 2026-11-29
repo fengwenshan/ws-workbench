@@ -6,7 +6,7 @@
 
 ## 背景
 
-Windows 侧的连接时延优化（[2026-11-27 设计](2026-11-27-vpn-connect-latency-and-readiness-design.md)）已经把 PowerShell 批量、快照合并、稳态轮询、就绪信号这几项做完。macOS 上这些开销本来就不存在（没有 PowerShell，`netstat`/`ifconfig` 毫秒级，netwatch 是纯 `getifaddrs` 轮询），逐项核对后不需要照搬。
+Windows 侧的连接时延优化（[2026-11-27 设计](2026-11-27-vpn-connect-latency-and-readiness-design.md)）已经把 PowerShell 批量、快照合并、稳态轮询、就绪信号这几项做完。macOS 上这些开销本来就不存在（没有 PowerShell，`netstat`/`ifconfig` 毫秒级），逐项核对后不需要照搬。
 
 剩下唯一有量级的一段是 **DTLS 等待**，macOS 同样中招。
 
@@ -43,7 +43,7 @@ Configured as 192.168.136.98, with SSL connected and DTLS in progress
 缺口有三种场景，每种都要再等满 13 秒：
 
 - 全新机器第一次连接；
-- 换 Wi-Fi / 换网络（`clear_dtls_state`，因为新网络可能放行 UDP）；
+- 已连接时点「检查网络」发现出口变化（`clear_dtls_state`，因为新网络可能放行 UDP）；断开状态下换网时按钮不存在、没有清理机会，记录会留到 TTL；
 - 距上次记录超过 24 小时（`DTLS_STATE_TTL`）。
 
 ## 目标
@@ -80,13 +80,13 @@ fn should_retry_without_dtls(
 3. 判据成立时：
    - `mark_dtls_slow("首次 DTLS 握手失败")` → 写 `dtls.state`；
    - 杀掉 openconnect、`cleanup_routes()`、阶段回到「连接中」；
-   - 返回现有的 `TunnelRun::Restart`，由外层循环重新拉起一趟（与换网重连同一个出口，但不清 DTLS 记录）。
+   - 返回 `TunnelRun::Restart`，由外层循环重新拉起一趟（这个出口目前没有生产者——后台换网检测 netwatch 已删除，本单是它的第一个使用者；重试路径不清 DTLS 记录）。
 4. 第二趟 `connect_openconnect` 读到 `dtls_blocked()` → 追加 `--no-dtls`、`dtls_skipped = true`；判据里的 `already_skipped` 短路，天然防循环。
 5. 每趟连接最多重试 1 次（计数器随「开始连接」重置）。
 
 ### 一处必须小心的清理语义
 
-换网重连分支里有 `session.clear_dtls_state()`——换网后新网络可能放行 UDP，所以要重新探测。**我们的重试分支绝不能调用它**，否则第二趟又不会带 `--no-dtls`，形成重连死循环。两条分支的清理语义必须分开写，并在代码里注明原因。
+原来负责清记录的是 netwatch 的换网分支，已经删除。现在 `clear_dtls_state` 只在两处调用：`vpn_check_network`（已连接且出口变化）与 worker 里「这趟没跳过也没被拖慢」。**本单的重试路径绝不能调用它**，否则第二趟又不会带 `--no-dtls`，形成重连死循环，代码里要注明原因。
 
 `run_tunnel` 末尾还有一句「这趟既没跳过 DTLS、也没被拖慢，说明本网络 DTLS 可用，把记录清掉」。重试后第二趟 `dtls_skipped = true`，不会命中这句，记录能留到下次。
 
@@ -99,7 +99,7 @@ const DTLS_RETRY_AFTER: Duration = Duration::from_secs(2);
 
 ```
 [隧道] DTLS 握手在 680ms 内失败，2 秒内未配置隧道 → 改用 --no-dtls 重连一次
-[隧道] 上次 DTLS 拖慢了连接（UDP 多半被拦），本次跳过 DTLS 以加快连接；换网或 24 小时后会重新尝试
+[隧道] 上次 DTLS 拖慢了连接（UDP 多半被拦），本次跳过 DTLS 以加快连接；24 小时后会重新尝试
 ```
 
 第二行是已有日志，保持不变。
@@ -117,7 +117,7 @@ const DTLS_RETRY_AFTER: Duration = Duration::from_secs(2);
 | 首连接（删掉 `dtls.state` 后重连） | CSTP → 配置完成 ≤ 3s，总耗时 ≤ 5s（现在 14.2s） |
 | 第二趟连接 | ≈1.4s，不触发第二次重连 |
 | UDP 可用的网络 | 不重连，行为与现在一致 |
-| 换网重连 | 仍按新出口重连，且 DTLS 记录被清掉、下次重新尝试 |
+| 已连接时点「检查网络」且出口变化 | 记录被清掉，重拨时重新尝试 DTLS |
 | 回归 | `cargo test --lib` 绿；`pnpm build` 绿 |
 
 ## 测试
@@ -129,7 +129,7 @@ const DTLS_RETRY_AFTER: Duration = Duration::from_secs(2);
 
 ## 风险
 
-- **误判**：UDP 只是偶发抖动时，本次连接会白丢 UDP 通道（只影响吞吐，不影响可用）。兜底是 `dtls.state` 有 24 小时 TTL、换网会清空，不会长期锁死。
+- **误判**：UDP 只是偶发抖动时，本次连接会白丢 UDP 通道（只影响吞吐，不影响可用）。兜底是 24 小时 TTL 与「检查网络」的主动清理，不会长期锁死。
 - **多一次认证**：服务端会看到一次快速重登（第一趟在配置隧道前就被杀掉）。ocserv / AnyConnect 一般允许多会话，但这是新增的行为，验收时要看服务端是否踢线。
 - **不生效的网络形态**：只在「openconnect 报 DTLS 失败 / 空转」时才有用；如果某种网络 UDP 静默到连失败行都不打印，就退回到现有的「配置隧道前等 ≥5 秒」记忆路径，行为与今天一致（只是不会更快）。
 
