@@ -282,9 +282,18 @@ git commit -m "feat(vpn): netcheck 补 TCP 探活与决策，解析失败不触�
 ### Task 3: 命令 `vpn_check_network`
 
 **Files:**
-- Modify: `src-tauri/src/vpn/netcheck.rs`（新增 `current_exit`）
+- Modify: `src-tauri/src/vpn/netcheck.rs`（新增 `current_exit`；按上一步代码评审补两处小修）
 - Modify: `src-tauri/src/vpn/commands.rs`（在 `vpn_get_snapshot` 之后新增命令）
 - Modify: `src-tauri/src/lib.rs:1466`（注册命令）
+
+- [ ] **Step 0: 先补两处探活的小修（Task 2 代码评审结论）**
+
+1. `probe_server` 里每个地址最多只拿「剩余预算 / 待试地址数」（下限 250ms），避免第一个地址
+   黑洞化后吃满整个预算、后面的地址根本没机会试；若因为解析耗尽预算而一个地址都没试，
+   返回 `Unresolved`（`detail = "解析耗尽了探活预算"`），不要报成 `Unreachable`。
+2. `decide` 里 `Unresolved` 的文案改成「探活结果未知（地址或解析异常），不重拨」，与枚举
+   实际含义一致（地址非法 / 解析失败 / 解析超时都会走到这里）。
+3. 跑 `cd src-tauri && cargo test --lib netcheck`，全绿后再进入 Step 1。
 
 - [ ] **Step 1: 给 `netcheck` 增加当前出口采集**
 
@@ -371,12 +380,26 @@ pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, Str
             .as_deref()
             .map(|address| netcheck::probe_server(address, NETWORK_PROBE_TIMEOUT))
     };
-    let (should_redial, reason) = netcheck::decide(changed, probe);
+    let outcome = probe.as_ref().map(|report| report.outcome);
+    let (should_redial, reason) = netcheck::decide(changed, outcome);
+    // 探活的失败原因（解析超时 / 连接被拒 / 地址非法）要进日志，否则现场只看到
+    // 一句「隧道探活失败」，不知道该查 DNS 还是查服务器。
+    let detail = probe
+        .as_ref()
+        .map(|report| report.detail.as_str())
+        .unwrap_or("");
+    let reason = if detail.is_empty() {
+        reason.to_string()
+    } else {
+        format!("{reason}（{detail}）")
+    };
     Ok(NetworkCheck {
         changed,
-        healthy: probe.map(|outcome| outcome == netcheck::ProbeOutcome::Reachable),
+        healthy: probe
+            .as_ref()
+            .map(|report| report.outcome == netcheck::ProbeOutcome::Reachable),
         should_redial,
-        reason: reason.to_string(),
+        reason,
         before,
         after,
     })
