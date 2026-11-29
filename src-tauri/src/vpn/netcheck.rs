@@ -198,8 +198,9 @@ pub fn probe_server(server: &str, timeout: Duration) -> ProbeReport {
 
 /// 判定要不要拨号，并给一句用于日志的说明。
 ///
-/// `probe` 为 `None` 有两种含义：网络已经变了（不必探），或者拿不到服务端地址。
-/// 前者由 `changed` 区分，后者落到「缺少服务端地址」这条分支，不会误重拨。
+/// `probe` 为 `None` 只会在 `changed == true` 时出现（网络已经变了，不必再探）。
+/// `changed == false` 配上 `None` 是防御分支：命令层读不到服务端地址时已经直接
+/// 报错，保留这条是为了将来别处调用时不误重拨。
 pub fn decide(changed: bool, probe: Option<ProbeOutcome>) -> (bool, &'static str) {
     if changed {
         return (true, "网络出口已变化");
@@ -279,6 +280,12 @@ mod tests {
     #[test]
     fn decide_always_redials_when_network_changed() {
         assert_eq!(decide(true, None), (true, "网络出口已变化"));
+    }
+
+    /// 防御分支：没变化又没探活结果时不能重拨（命令层不会走到，但别处可能调）。
+    #[test]
+    fn decide_false_without_probe_is_not_a_redial() {
+        assert_eq!(decide(false, None).0, false, "没有探活结果不等于隧道挂了");
     }
 
     #[test]

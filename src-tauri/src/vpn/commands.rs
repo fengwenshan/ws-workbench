@@ -1200,7 +1200,8 @@ pub fn vpn_get_snapshot(state: State<'_, VpnState>) -> VpnSnapshotPayload {
 /// 「检查网络」的结果（见 docs/superpowers/specs/2026-11-29-vpn-manual-network-check-design.md）
 #[derive(serde::Serialize)]
 pub struct NetworkCheck {
-    /// 出口是否相对连接时的基线变了
+    /// 出口是否相对连接时的基线变了；没有连接基线时恒为 `false`，
+    /// 要区分「没变」和「没比对」得看 `before` 是否为空。
     pub changed: bool,
     /// 探活结果：`Some(true)` 通、`Some(false)` 不通。
     /// `None` 表示没探成：网络已变化（按约定不探），或探活结果未知（服务器地址
@@ -1259,11 +1260,16 @@ pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, Str
     };
     let outcome = probe.as_ref().map(|report| report.outcome);
     let (should_redial, reason) = netcheck::decide(changed, outcome);
-    // 没有基线就是根本没比对过，不能说成「网络未变化」：单独说明只做了探活。
-    let base = if before.is_none() {
-        "没有连接时的网络基线，跳过比对，仅探活"
+    // 没有基线就是根本没比对过，不能说成「网络未变化」。但探活失败要重拨时，
+    // decide 的结论和原因也必须留在日志里，不能被这句覆盖掉。
+    let mut reason = if before.is_none() {
+        if should_redial {
+            format!("没有连接时的网络基线，跳过比对；{reason}")
+        } else {
+            "没有连接时的网络基线，跳过比对，仅探活".to_string()
+        }
     } else {
-        reason
+        reason.to_string()
     };
     // 探活的失败原因（解析超时 / 连接被拒 / 地址非法）要进日志，否则现场只看到
     // 一句「隧道探活失败」，不知道该查 DNS 还是查服务器。`decide` 的文案本身带
@@ -1272,11 +1278,10 @@ pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, Str
         .as_ref()
         .map(|report| report.detail.as_str())
         .unwrap_or("");
-    let reason = if detail.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}；{detail}")
-    };
+    if !detail.is_empty() {
+        reason.push('；');
+        reason.push_str(detail);
+    }
     Ok(NetworkCheck {
         changed,
         // 未知（Unresolved）不能压成「不通」：界面会据此报隧道挂了。
