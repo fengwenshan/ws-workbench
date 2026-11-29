@@ -2047,6 +2047,41 @@ fn usable_tunnel_ip(ip: Ipv4Addr) -> bool {
         && !ip.is_broadcast()
 }
 
+/// 把 `Get-DnsClientCache` 的 JSON 解析成「名字 -> 可路由地址」。
+///
+/// 这里**不做规则过滤**：回退路径要先把缓存里看到的名字记进 [`DnsMemo`]
+/// （含直连例外的），再由调用方按 [`tunnels_domain`] 决定注不注入。过滤逻辑
+/// 只有一份，别在这里再抄一遍——两边不一致就会出现「例外在回退路径上失效」。
+///
+/// 放在共享层而不是 `windows.rs`：它只做 JSON 与地址解析，不碰任何 Windows API，
+/// 而它的单测要能在 macOS 的测试机上跑（`windows.rs` 整个文件只在 Windows 编译，
+/// 把它留在那儿等于 macOS 上 `cargo test` 直接编不过）。运行期只有 Windows 用它，
+/// 所以按 `windows | test` 门控，macOS 的 release 构建里不会留死代码。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_dns_cache(value: serde_json::Value) -> Vec<(String, Ipv4Addr)> {
+    let mut out: Vec<(String, Ipv4Addr)> = Vec::new();
+    for item in crate::winps::json_array(value) {
+        let Some(name) = item.get("Entry").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(data) = item.get("Data").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(ip) = data.trim().parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !usable_tunnel_ip(ip) {
+            continue;
+        }
+        let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        if out.iter().any(|(n, i)| *n == name && *i == ip) {
+            continue;
+        }
+        out.push((name, ip));
+    }
+    out
+}
+
 // ============================== Windows：主动解析 ==============================
 
 

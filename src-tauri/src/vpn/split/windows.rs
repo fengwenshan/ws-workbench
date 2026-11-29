@@ -315,36 +315,6 @@ pub(super) fn build_dns_cache_script() -> String {
         .to_string()
 }
 
-/// 把 `Get-DnsClientCache` 的 JSON 解析成「名字 -> 可路由地址」。
-///
-/// 这里**不做规则过滤**：回退路径要先把缓存里看到的名字记进 [`DnsMemo`]
-/// （含直连例外的），再由调用方按 [`tunnels_domain`] 决定注不注入。过滤逻辑
-/// 只有一份，别在这里再抄一遍——两边不一致就会出现「例外在回退路径上失效」。
-#[cfg(any(target_os = "windows", test))]
-pub(super) fn parse_dns_cache(value: serde_json::Value) -> Vec<(String, Ipv4Addr)> {
-    let mut out: Vec<(String, Ipv4Addr)> = Vec::new();
-    for item in crate::winps::json_array(value) {
-        let Some(name) = item.get("Entry").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(data) = item.get("Data").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Ok(ip) = data.trim().parse::<Ipv4Addr>() else {
-            continue;
-        };
-        if !usable_tunnel_ip(ip) {
-            continue;
-        }
-        let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
-        if out.iter().any(|(n, i)| *n == name && *i == ip) {
-            continue;
-        }
-        out.push((name, ip));
-    }
-    out
-}
-
 /// 并发解析所有域名，等一轮的结果（Windows）。
 #[cfg(target_os = "windows")]
 pub(super) fn resolve_all(domains: &[String], upstreams: &[SocketAddrV4]) -> Vec<Ipv4Addr> {
