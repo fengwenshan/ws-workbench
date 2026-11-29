@@ -11,7 +11,7 @@ use crate::vpn::guide;
 use crate::vpn::models::*;
 use crate::vpn::session::{LogCursor, VpnSession};
 use crate::vpn::models::ProxyMode;
-use crate::vpn::{elevate, notify, platform};
+use crate::vpn::{elevate, netcheck, notify, platform};
 
 /// 状态轮询间隔：既能让界面反应够快，也不会把磁盘打满
 const POLL_INTERVAL: Duration = Duration::from_millis(600);
@@ -1195,6 +1195,86 @@ pub fn vpn_get_snapshot(state: State<'_, VpnState>) -> VpnSnapshotPayload {
         policy_profile_id,
         owner: session_owner_view(&runtime.session),
     }
+}
+
+/// 「检查网络」的结果（见 docs/superpowers/specs/2026-11-29-vpn-manual-network-check-design.md）
+#[derive(serde::Serialize)]
+pub struct NetworkCheck {
+    /// 出口是否相对连接时的基线变了
+    pub changed: bool,
+    /// 探活结果；`changed` 为 true 时不探，给 None
+    pub healthy: Option<bool>,
+    /// 是否需要重新拨号
+    pub should_redial: bool,
+    /// 给日志的一句话（界面按 changed / healthy 自己挑文案）
+    pub reason: String,
+    /// 连接时的基线出口
+    pub before: Option<NetworkSnapshot>,
+    /// 当前出口
+    pub after: NetworkSnapshot,
+}
+
+/// 探活超时：VPN 服务器在同一网络内，2 秒足够区分「通」和「链路已死」。
+const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 检查当前网络相对连接时是否变化、隧道是否还活着。
+///
+/// 只做判定，重拨由前端用 `vpn_disconnect` + `vpn_connect` 完成：那条路径的
+/// 状态流转、提示、失败处理都已经测过，没必要在这里再走一遍 worker 的生命周期。
+#[tauri::command]
+pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, String> {
+    let (status, server) = {
+        let runtime = state.0.lock().map_err(|_| "内部状态锁定失败".to_string())?;
+        let status = status_after_liveness(&runtime.session);
+        let server = runtime
+            .session
+            .read_request()
+            .ok()
+            .map(|request| request.server);
+        (status, server)
+    };
+    if status.phase != VpnPhase::Connected {
+        return Err("VPN 未连接，没有可比对的基线".to_string());
+    }
+
+    let after = netcheck::current_exit();
+    let before = status.snapshot.clone();
+    let changed = before
+        .as_ref()
+        .map(|baseline| netcheck::baseline_changed(baseline, &after))
+        .unwrap_or(false);
+
+    // 网络变了就不必再探活：结论已经是「要重拨」，多一次连接只会拖慢响应。
+    let probe = if changed {
+        None
+    } else {
+        server
+            .as_deref()
+            .map(|address| netcheck::probe_server(address, NETWORK_PROBE_TIMEOUT))
+    };
+    let outcome = probe.as_ref().map(|report| report.outcome);
+    let (should_redial, reason) = netcheck::decide(changed, outcome);
+    // 探活的失败原因（解析超时 / 连接被拒 / 地址非法）要进日志，否则现场只看到
+    // 一句「隧道探活失败」，不知道该查 DNS 还是查服务器。
+    let detail = probe
+        .as_ref()
+        .map(|report| report.detail.as_str())
+        .unwrap_or("");
+    let reason = if detail.is_empty() {
+        reason.to_string()
+    } else {
+        format!("{reason}（{detail}）")
+    };
+    Ok(NetworkCheck {
+        changed,
+        healthy: probe
+            .as_ref()
+            .map(|report| report.outcome == netcheck::ProbeOutcome::Reachable),
+        should_redial,
+        reason,
+        before,
+        after,
+    })
 }
 
 /// 前端刚打开 VPN 页时，把已有的日志尾巴一次性拉回来

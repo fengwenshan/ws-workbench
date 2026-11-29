@@ -6,6 +6,7 @@
 //! 同步执行（`commands::vpn_check_network`），这里只放能单测的纯逻辑。
 
 use super::models::NetworkSnapshot;
+use super::route;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -120,6 +121,19 @@ fn parse_port(text: &str) -> Result<u16, String> {
         .map_err(|_| format!("端口不是合法数字：{text}"))
 }
 
+/// 当前物理默认出口。字段与连接时 `worker::take_snapshot` 写进 `status.snapshot`
+/// 的那份一致，比对才有意义（只要网关 / 索引 / 别名，不需要直连网段）。
+pub fn current_exit() -> NetworkSnapshot {
+    let (_interfaces, routes, metrics) = super::netquery::capture();
+    let mut snapshot = NetworkSnapshot::default();
+    if let Some(physical) = route::pick_physical_default(&routes, &metrics) {
+        snapshot.default_gateway = physical.next_hop.clone();
+        snapshot.default_if_index = physical.index;
+        snapshot.default_if_alias = physical.alias.clone();
+    }
+    snapshot
+}
+
 /// 对这次连接实际使用的 server（形如 `vpn.example.com:1218`）做一次 TCP 探活。
 ///
 /// `timeout` 是整次探活的预算：域名解析与逐个地址的连接都算在内。
@@ -157,20 +171,26 @@ pub fn probe_server(server: &str, timeout: Duration) -> ProbeReport {
         return ProbeReport::unresolved("域名没有解析出任何地址".to_string());
     }
 
+    let total = addrs.len();
     let mut last_err = String::new();
-    for addr in addrs {
+    for (index, addr) in addrs.into_iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(&addr, remaining) {
+        // 每个地址只拿「剩余预算 / 待试地址数」：第一个地址黑洞化（比如 v6 地址
+        // 被防火墙静默丢弃）时不能吃满整个预算，后面的地址才有机会试。
+        let pending = (total - index) as u32;
+        let share = (remaining / pending).max(Duration::from_millis(250));
+        match TcpStream::connect_timeout(&addr, share) {
             Ok(_) => return ProbeReport::reachable(),
             Err(err) => last_err = format!("{addr}: {err}"),
         }
     }
 
     if last_err.is_empty() {
-        last_err = "连接超时".to_string();
+        // 一个地址都没试上：预算全被解析吃掉，结论是「不知道」而不是「不通」。
+        return ProbeReport::unresolved("解析耗尽了探活预算".to_string());
     }
     ProbeReport::unreachable(last_err)
 }
@@ -185,7 +205,7 @@ pub fn decide(changed: bool, probe: Option<ProbeOutcome>) -> (bool, &'static str
     }
     match probe {
         Some(ProbeOutcome::Unreachable) => (true, "隧道探活失败"),
-        Some(ProbeOutcome::Unresolved) => (false, "服务端域名解析失败，结果未知，不重拨"),
+        Some(ProbeOutcome::Unresolved) => (false, "探活结果未知（地址或解析异常），不重拨"),
         Some(ProbeOutcome::Reachable) => (false, "网络未变化，隧道正常"),
         None => (false, "缺少服务端地址，跳过探活"),
     }
