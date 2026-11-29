@@ -53,6 +53,7 @@ pub mod fulltunnel;
 pub mod guide;
 pub mod local_dns;
 pub mod models;
+pub mod netcheck;
 pub mod netstate;
 pub mod netwatch;
 pub mod netquery;
