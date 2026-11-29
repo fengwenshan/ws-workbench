@@ -43,12 +43,15 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// 留给 worker 收尾的时间。
 ///
-/// 系统对终止流程的处理有超时限制（Windows 的 `WM_QUERYENDSESSION`、macOS 的
-/// loginwindow 都不会无限等一个应用退出），而一次完整清理要跑几次 PowerShell /
-/// `route`（单次 0.3~1s），2.5s 是能覆盖「撤路由 + 还原 DNS」又不至于被系统
-/// 判定为无响应的折中值。
+/// 系统对终止流程的处理有超时限制（Windows 默认给应用约 5 秒，macOS 的
+/// loginwindow 也不会无限等一个应用退出）。一次完整清理现在是「一次批量删路由 +
+/// 删 NRPT + 刷 DNS 缓存」共 3 次 PowerShell，实机 3~4 秒，所以给 4 秒，留 1 秒
+/// 余量给系统。
+///
+/// 定 4 秒的前提是断开路径已经批量化：批量化之前逐条删路由要 6~8 次进程，
+/// 2.5 秒预算几乎必然超时，等于关机时什么都没撤掉，全靠下次开机兜底。
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-const SHUTDOWN_BUDGET_MS: u64 = 2500;
+const SHUTDOWN_BUDGET_MS: u64 = 4000;
 
 /// 是否正在关机收尾（供状态轮询 / 前端提示使用）。
 pub fn is_shutting_down() -> bool {

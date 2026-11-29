@@ -621,10 +621,31 @@ impl SplitTunnel {
             }
         }
     }
+    /// 一条 PowerShell 删完本会话注入隧道的所有路由（动态 `/32` + 固定路由）。
+    ///
+    /// 逐条删是 6~8 次进程（每次 1 秒上下），而关机/重启前我们只买得到几秒预算
+    /// （Windows 给应用的终止时间默认 5 秒），实测那样几乎必然超时 —— 等于关机时
+    /// 一条路由都没撤掉，全靠下次开机兜底。这里按「先查存在再删」同一套幂等写法
+    /// 合并成一次调用。
+    ///
+    /// 只删挂在隧道网卡上的那几条：同样前缀在物理网卡上的路由不碰。
+    pub(super) fn teardown_tunnel_routes(&mut self) {
+        let mut cidrs: Vec<String> = Vec::new();
+        if let Ok(dynamic) = self.dynamic.lock() {
+            for ip in dynamic.iter() {
+                cidrs.push(format!("{}/32", ip));
+            }
+        }
+        cidrs.extend(self.static_routes.iter().cloned());
+        if cidrs.is_empty() {
+            return;
+        }
+        // 收工阶段：删不掉也不能把断开卡住，下次开机 `cleanup_stale` 还会再扫一遍。
+        let _ = crate::winps::run(&teardown_routes_script(&cidrs, self.tun_index()));
+    }
     /// 写 NRPT（命名空间与服务器都没变就跳过重写），写完校验，缺失时重写一次。
     ///
     /// 每次连接都「删光再写」会让 DNS 客户端在删除与新增之间读到半张策略表；
-    /// 现场系统日志出现过 `Name resolution policy table has been corrupted`。
     /// 这里只在规则真的变了时才重写，并把系统实际存下来的值记进日志。
     ///
     /// 判等必须带 `NameServers`：服务端换过 DNS、或上次写的是另一组服务器时，
@@ -757,5 +778,54 @@ impl SplitTunnel {
         };
         let names = process_names(&pids);
         bypass_report_lines(&fresh, &names)
+    }
+}
+
+    /// 生成「一条命令删完这批隧道路由」的脚本（纯函数，便于单测断言形态）。
+///
+/// 每条都先查存在再删：接口已经消失时 `Remove-NetRoute` 会以非 0 退出，
+/// 而收工阶段不该因为「本来就没了」报错。
+fn teardown_routes_script(cidrs: &[String], index: u32) -> String {
+    let list = cidrs
+        .iter()
+        .map(|cidr| format!("'{}'", cidr))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "foreach ($c in @({list})) {{ \
+           if (@(Get-NetRoute -DestinationPrefix $c -InterfaceIndex {index} \
+             -PolicyStore ActiveStore -ErrorAction SilentlyContinue).Count -gt 0) {{ \
+             Remove-NetRoute -DestinationPrefix $c -InterfaceIndex {index} -Confirm:$false \
+               -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null }} }}",
+        list = list,
+        index = index
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teardown_deletes_every_tunnel_route_in_one_process() {
+        let cidrs = vec![
+            "192.168.6.185/32".to_string(),
+            "192.168.18.41/32".to_string(),
+            "223.5.5.5/32".to_string(),
+            "10.0.0.0/8".to_string(),
+        ];
+        let script = teardown_routes_script(&cidrs, 8);
+        for cidr in &cidrs {
+            assert!(
+                script.contains(&format!("'{}'", cidr)),
+                "{} 没进删除列表",
+                cidr
+            );
+        }
+        // 只删隧道网卡上的，别把物理网卡上同前缀的路由一起删了
+        assert_eq!(script.matches("-InterfaceIndex 8").count(), 2);
+        // 一条脚本一次进程：循环写在外层，不是每个网段拼一条命令
+        assert_eq!(script.matches("foreach ($c in @(").count(), 1);
+        assert_eq!(script.matches("Remove-NetRoute").count(), 1);
     }
 }

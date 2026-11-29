@@ -1592,16 +1592,25 @@ impl SplitTunnel {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        #[cfg(not(target_os = "windows"))]
         let dynamic: Vec<Ipv4Addr> = self
             .dynamic
             .lock()
             .map(|set| set.iter().copied().collect())
             .unwrap_or_default();
-        for ip in dynamic {
-            let _ = del_tunnel_route(&format!("{}/32", ip), &self.tun_dev, self.tun_index());
-        }
-        for cidr in &self.static_routes {
-            let _ = del_tunnel_route(cidr, &self.tun_dev, self.tun_index());
+        // 隧道网卡上的路由：Windows 一条 PowerShell 删完（断开要赶在关机前收工，
+        // 逐条删是 6~8 次进程，实机必然超时）。macOS 的 `route delete` 是毫秒级，
+        // 逐条删没有代价。
+        #[cfg(target_os = "windows")]
+        self.teardown_tunnel_routes();
+        #[cfg(not(target_os = "windows"))]
+        {
+            for ip in dynamic {
+                let _ = del_tunnel_route(&format!("{}/32", ip), &self.tun_dev, self.tun_index());
+            }
+            for cidr in &self.static_routes {
+                let _ = del_tunnel_route(cidr, &self.tun_dev, self.tun_index());
+            }
         }
         for (cidr, target) in &self.direct_routes {
             let _ = route::delete_route(cidr, target);
