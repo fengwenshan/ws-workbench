@@ -351,6 +351,25 @@ async function handleConnect() {
   reconnectTarget.value = profile
 }
 
+/** 「检查网络」：只在连接成功后可见；查完需要重拨时由 composable 断开重连 */
+async function handleCheckNetwork() {
+  if (!vpn.isConnected || vpn.networkBusy) return
+  try {
+    const result = await vpn.checkNetwork()
+    if (!result.should_redial) {
+      // 没有连接基线时 changed 也是 false，不能一律说「网络未变化」
+      message.success(result.before ? '网络未变化，隧道正常' : '没有连接基线，探活通过')
+      return
+    }
+    // 检查期间用户可能自己点了断开：这时不做重拨，也不该提示「正在重新拨号」
+    if (!vpn.isConnected) return
+    message.info(result.changed ? '网络已切换，正在重新拨号' : '隧道已失效，正在重新拨号')
+  } catch (err: any) {
+    message.error(`检查网络失败：${err}`)
+    vpn.pushLog('error', `检查网络失败：${err}`)
+  }
+}
+
 async function confirmReconnect() {
   const profile = reconnectTarget.value
   if (!profile) return
@@ -614,12 +633,22 @@ watch(
                 <span v-if="vpn.rulesApplying" class="btn-spinner" aria-hidden="true" />
                 {{ vpn.rulesApplying ? '应用中…' : '规则' }}
               </button>
+              <!-- 只在连接成功后出现：未连接时没有基线可比，这里整颗按钮不渲染 -->
               <button
+                v-if="vpn.isConnected || vpn.networkBusy"
                 class="btn btn-secondary"
-                :disabled="vpn.detecting"
-                @click="vpn.refreshConnectors()"
+                :disabled="vpn.networkBusy !== null || !vpn.canControl"
+                :aria-busy="vpn.networkBusy !== null"
+                @click="handleCheckNetwork"
               >
-                {{ vpn.detecting ? '检测中…' : '检测' }}
+                <span v-if="vpn.networkBusy !== null" class="btn-spinner" aria-hidden="true" />
+                {{
+                  vpn.networkBusy === 'checking'
+                    ? '检查中…'
+                    : vpn.networkBusy === 'dialing'
+                      ? '重拨中…'
+                      : '检查网络'
+                }}
               </button>
               <button class="btn btn-secondary" @click="logDrawerOpen = true">日志</button>
               <button

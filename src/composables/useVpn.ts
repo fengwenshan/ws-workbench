@@ -426,10 +426,16 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
       pushLog('info', `[检查网络] ${result.reason}`)
       if (!result.should_redial) return result
       // 检查期间用户可能已经自己点了断开：用户的动作优先，别把刚断开的隧道又连回去
-      if (!isConnected.value || disconnecting.value) return result
+      if (!isConnected.value || disconnecting.value) {
+        pushLog('info', '连接已断开，跳过重拨')
+        return result
+      }
       // 拨「当前生效的配置」：检查比对的是隧道里的服务端，用户可能已经切了选中项
       const activeId = policyProfileId.value || status.value.profile_id
-      const target = profiles.value.find((p) => p.id === activeId) ?? selectedProfile.value
+      const target =
+        profiles.value.find((p) => p.id === activeId) ??
+        profiles.value.find((p) => p.id === status.value.profile_id) ??
+        selectedProfile.value
       networkDialing.value = true
       await disconnect()
       const ok = await connect(target)
