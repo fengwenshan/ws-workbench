@@ -9,6 +9,7 @@ import type {
   ConnectResult,
   ElevationInfo,
   InstallGuide,
+  NetworkCheck,
   NewVpnProfileInput,
   SessionDirInfo,
   VpnPolicy,
@@ -93,6 +94,10 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
   const sessionDir = ref<SessionDirInfo | null>(null)
   const selectedProfileId = ref<string>('')
   const detecting = ref(false)
+  /** 「检查网络」的比对阶段（含探活） */
+  const networkChecking = ref(false)
+  /** 已经判定要重拨、正在断开重连 */
+  const networkDialing = ref(false)
   const connecting = ref(false)
   /** 正在等 worker 收尾断开；按钮要有可见的 loading，不能点完没反应 */
   const disconnecting = ref(false)
@@ -171,6 +176,16 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
   })
   const phaseBusy = computed(() => BUSY_PHASES.includes(status.value.phase))
   const isConnected = computed(() => status.value.phase === 'connected')
+
+  /**
+   * 「检查网络」的两段 loading：检查中 → 重拨中。
+   * 按钮只在连接成功后出现，但这两个阶段要让它继续可见（用户点了要有进度）。
+   */
+  const networkBusy = computed<'checking' | 'dialing' | null>(() => {
+    if (networkDialing.value) return 'dialing'
+    if (networkChecking.value) return 'checking'
+    return null
+  })
 
   // ============================ 数据加载 ============================
 
@@ -386,6 +401,29 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
     } finally {
       await refreshSnapshot()
       disconnecting.value = false
+    }
+  }
+
+  /**
+   * 检查网络：与连接时的基线比对出口，没变化时再探活隧道。
+   * 需要重拨就直接走现有的断开 + 连接，返回判定结果给界面挑提示文案。
+   *
+   * 失败时抛错（界面负责提示），不在这里吞掉：按钮的 loading 由 finally 收尾。
+   */
+  async function checkNetwork(): Promise<NetworkCheck> {
+    if (!isConnected.value) throw new Error('VPN 未连接，没有可比对的基线')
+    networkChecking.value = true
+    try {
+      const result = await invoke<NetworkCheck>('vpn_check_network')
+      pushLog('info', `[检查网络] ${result.reason}`)
+      if (!result.should_redial) return result
+      networkDialing.value = true
+      await disconnect()
+      await connect()
+      return result
+    } finally {
+      networkDialing.value = false
+      networkChecking.value = false
     }
   }
 
@@ -745,6 +783,7 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
     guide,
     logs,
     detecting,
+    networkBusy,
     connecting,
     disconnecting,
     modeSwitching,
@@ -763,6 +802,7 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
     profiles,
     // 行为
     refreshConnectors,
+    checkNetwork,
     refreshElevation,
     refreshSnapshot,
     setupElevation,
