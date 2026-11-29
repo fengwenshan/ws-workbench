@@ -349,7 +349,7 @@ mod tests {
             triggers(&wiring, &Snapshot::new("disconnected", "rule", false)),
             vec![Trigger::Disconnected]
         );
-        // 就绪状态回到 connecting（换网重连）不算断开，也不重复报
+        // 就绪状态回到 connecting 不算断开，也不重复报
         assert_eq!(triggers(&ready, &connecting), vec![]);
     }
 

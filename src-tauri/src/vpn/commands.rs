@@ -1224,8 +1224,9 @@ const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// 必须 async：采集默认出口在 Windows 上要起一次 PowerShell（1~2 秒），探活最长
 /// 2 秒；同步命令跑在主线程上，这期间窗口事件、托盘、IPC 全停。
-/// 只做判定，重拨由前端用 `vpn_disconnect` + `vpn_connect` 完成：那条路径的
-/// 状态流转、提示、失败处理都已经测过，没必要在这里再走一遍 worker 的生命周期。
+/// 只做判定（外加在出口变化时清掉 `dtls.state`，让下次重拨重新尝试 DTLS），重拨由
+/// 前端用 `vpn_disconnect` + `vpn_connect` 完成：那条路径的状态流转、提示、失败处理
+/// 都已经测过，没必要在这里再走一遍 worker 的生命周期。
 #[tauri::command(async)]
 pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, String> {
     let session = {
@@ -1234,6 +1235,9 @@ pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, Str
     };
     // 锁外再读：归属判断会跑 ps / tasklist（秒级），request.json 是磁盘 IO，
     // 都不该占着内部状态的锁。
+    // 这个命令会改共享状态（出口变化时清 `dtls.state`），和断开 / 改规则一样先过归属
+    // 判断：只读窗口不能清掉正在连接那台的 DTLS 记录。
+    ensure_can_control(&session)?;
     let status = status_after_liveness(&session);
     if status.phase != VpnPhase::Connected {
         return Err("VPN 未连接，没有可比对的基线".to_string());
@@ -1256,6 +1260,9 @@ pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, Str
         // 出口变了：上次「DTLS 不通」的结论只对旧网络成立。换网重拨时应当重新尝试
         // DTLS，所以在这里把记录清掉（原来由已删除的后台换网检测负责）。
         session.clear_dtls_state();
+        // 已知缺口：断开状态下换网时这里没有机会清记录（按钮只在已连接时存在），
+        // 此时 `dtls.state` 会留到 24 小时 TTL。代价只是这段时间继续走 HTTPS、
+        // 少一点吞吐，不影响可用性。
     }
 
     // 网络变了就不必再探活：结论已经是「要重拨」，多一次连接只会拖慢响应。
