@@ -3,7 +3,10 @@
 //! 平台无关：比对只看快照字段，探活是一次带总超时的 TCP 连接（域名解析 + 逐个
 //! 地址尝试），两端实现一致。
 //! 判定放在这里而不是 `worker.rs`：worker 只负责跑隧道，判定由主进程在命令里
-//! 同步执行（`commands::vpn_check_network`），这里只放能单测的纯逻辑。
+//! 执行（`commands::vpn_check_network`，异步命令，不占界面线程）。
+//!
+//! 本模块以纯逻辑为主：`current_exit` 会读系统网络状态（不属于纯函数），仍放在
+//! 这里是因为它只服务这一个判定。
 
 use super::models::NetworkSnapshot;
 use super::route;
@@ -127,9 +130,7 @@ pub fn current_exit() -> NetworkSnapshot {
     let (_interfaces, routes, metrics) = super::netquery::capture();
     let mut snapshot = NetworkSnapshot::default();
     if let Some(physical) = route::pick_physical_default(&routes, &metrics) {
-        snapshot.default_gateway = physical.next_hop.clone();
-        snapshot.default_if_index = physical.index;
-        snapshot.default_if_alias = physical.alias.clone();
+        route::apply_physical_exit(&mut snapshot, &physical);
     }
     snapshot
 }

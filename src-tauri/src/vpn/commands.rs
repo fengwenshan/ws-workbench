@@ -1202,7 +1202,9 @@ pub fn vpn_get_snapshot(state: State<'_, VpnState>) -> VpnSnapshotPayload {
 pub struct NetworkCheck {
     /// 出口是否相对连接时的基线变了
     pub changed: bool,
-    /// 探活结果；`changed` 为 true 时不探，给 None
+    /// 探活结果：`Some(true)` 通、`Some(false)` 不通。
+    /// `None` 表示没探成：网络已变化（按约定不探），或探活结果未知（服务器地址
+    /// 为空、地址非法、解析失败 / 超时）。读不到连接参数会直接报错，不落到这里。
     pub healthy: Option<bool>,
     /// 是否需要重新拨号
     pub should_redial: bool,
@@ -1219,23 +1221,28 @@ const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 检查当前网络相对连接时是否变化、隧道是否还活着。
 ///
+/// 必须 async：采集默认出口在 Windows 上要起一次 PowerShell（1~2 秒），探活最长
+/// 2 秒；同步命令跑在主线程上，这期间窗口事件、托盘、IPC 全停。
 /// 只做判定，重拨由前端用 `vpn_disconnect` + `vpn_connect` 完成：那条路径的
 /// 状态流转、提示、失败处理都已经测过，没必要在这里再走一遍 worker 的生命周期。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, String> {
-    let (status, server) = {
+    let session = {
         let runtime = state.0.lock().map_err(|_| "内部状态锁定失败".to_string())?;
-        let status = status_after_liveness(&runtime.session);
-        let server = runtime
-            .session
-            .read_request()
-            .ok()
-            .map(|request| request.server);
-        (status, server)
+        runtime.session.clone()
     };
+    // 锁外再读：归属判断会跑 ps / tasklist（秒级），request.json 是磁盘 IO，
+    // 都不该占着内部状态的锁。
+    let status = status_after_liveness(&session);
     if status.phase != VpnPhase::Connected {
         return Err("VPN 未连接，没有可比对的基线".to_string());
     }
+    // 已连接却读不出连接参数时不能当成「缺少服务端地址」继续跑：那会静默得出
+    // 「不重拨、隧道正常」的结论，把真正的原因（文件缺失 / JSON 损坏）藏起来。
+    let server = session
+        .read_request()
+        .map_err(|e| format!("读取连接参数失败：{e}"))?
+        .server;
 
     let after = netcheck::current_exit();
     let before = status.snapshot.clone();
@@ -1248,28 +1255,36 @@ pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, Str
     let probe = if changed {
         None
     } else {
-        server
-            .as_deref()
-            .map(|address| netcheck::probe_server(address, NETWORK_PROBE_TIMEOUT))
+        Some(netcheck::probe_server(&server, NETWORK_PROBE_TIMEOUT))
     };
     let outcome = probe.as_ref().map(|report| report.outcome);
     let (should_redial, reason) = netcheck::decide(changed, outcome);
+    // 没有基线就是根本没比对过，不能说成「网络未变化」：单独说明只做了探活。
+    let base = if before.is_none() {
+        "没有连接时的网络基线，跳过比对，仅探活"
+    } else {
+        reason
+    };
     // 探活的失败原因（解析超时 / 连接被拒 / 地址非法）要进日志，否则现场只看到
-    // 一句「隧道探活失败」，不知道该查 DNS 还是查服务器。
+    // 一句「隧道探活失败」，不知道该查 DNS 还是查服务器。`decide` 的文案本身带
+    // 括号，这里用分号拼接，避免出现嵌套括号。
     let detail = probe
         .as_ref()
         .map(|report| report.detail.as_str())
         .unwrap_or("");
     let reason = if detail.is_empty() {
-        reason.to_string()
+        base.to_string()
     } else {
-        format!("{reason}（{detail}）")
+        format!("{base}；{detail}")
     };
     Ok(NetworkCheck {
         changed,
-        healthy: probe
-            .as_ref()
-            .map(|report| report.outcome == netcheck::ProbeOutcome::Reachable),
+        // 未知（Unresolved）不能压成「不通」：界面会据此报隧道挂了。
+        healthy: probe.as_ref().and_then(|report| match report.outcome {
+            netcheck::ProbeOutcome::Reachable => Some(true),
+            netcheck::ProbeOutcome::Unreachable => Some(false),
+            netcheck::ProbeOutcome::Unresolved => None,
+        }),
         should_redial,
         reason,
         before,

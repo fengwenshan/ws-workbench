@@ -1120,9 +1120,7 @@ impl Worker {
 
         let mut snapshot = NetworkSnapshot::default();
         if let Some(physical) = route::pick_physical_default(&routes, &metrics) {
-            snapshot.default_gateway = physical.next_hop.clone();
-            snapshot.default_if_index = physical.index;
-            snapshot.default_if_alias = physical.alias.clone();
+            route::apply_physical_exit(&mut snapshot, &physical);
             self.log(&format!(
                 "[快照] 本地出口: {} via {} (if#{})",
                 physical.alias, physical.next_hop, physical.index
