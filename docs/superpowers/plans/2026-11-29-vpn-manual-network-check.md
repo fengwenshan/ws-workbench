@@ -1,5 +1,14 @@
 # VPN「检查网络」实施计划
 
+> 实施记录（Task 3 完成后补）：命令的最终实现与本文件最初的草稿有四处差异，以代码为准（`src-tauri/src/vpn/commands.rs` 的 `vpn_check_network` / `NetworkCheck`）：
+> 1. 命令是 `#[tauri::command(async)]`（同步函数体，Tauri 丢到阻塞线程池），避免采集 + 2 秒探活卡住主线程；
+> 2. 锁里只 `runtime.session.clone()`，`status_after_liveness` 与 `read_request` 都在锁外执行；
+> 3. `read_request` 失败直接返回 `Err("读取连接参数失败：…")`，不再静默当成「没有服务端地址」；
+> 4. `healthy` 按设计三态映射：`Reachable → Some(true)`、`Unreachable → Some(false)`、`Unresolved → None`；没有基线时 `reason` 用单独一句，`should_redial` 时保留探活结论；
+> 5. 出口三件套映射抽到 `route::apply_physical_exit`，`worker::take_snapshot` 与 `netcheck::current_exit` 共用；`reason` 与 `detail` 用 `；` 拼接。
+>
+> 下面 Step 2 的代码块是最初草稿，已过时，不要照抄。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 把 VPN 详情页没用的「检测」按钮换成「检查网络」：只在连接成功后出现，点击后比对连接时的网络基线并探活隧道，需要时在新网络上重新拨号；同时删除 worker 的后台换网自动重连。
@@ -718,7 +727,8 @@ async function handleCheckNetwork() {
   try {
     const result = await vpn.checkNetwork()
     if (!result.should_redial) {
-      message.success('网络未变化，隧道正常')
+      // 没有连接基线时 changed 也是 false，不能一律说「网络未变化」
+      message.success(result.before ? '网络未变化，隧道正常' : '没有连接基线，探活通过')
       return
     }
     message.info(result.changed ? '网络已切换，正在重新拨号' : '隧道已失效，正在重新拨号')
