@@ -45,7 +45,8 @@ pub const OWNER_FILE: &str = "owner.json";
 ///
 /// 现场最常见的形态是 UDP 被拦、又没有 ICMP 回绝 —— openconnect 会干等 12~20 秒
 /// 才放弃 DTLS，而这段时间隧道根本不配置（要等它做 MTU 探测）。记一次结果，后续
-/// 连接直接加 `--no-dtls`；换网或超过 [`DTLS_STATE_TTL`] 再重新探测。
+/// 连接直接加 `--no-dtls`；出口变化（`commands::vpn_check_network` 清掉记录）或
+/// 超过 [`DTLS_STATE_TTL`] 再重新探测。
 pub const DTLS_FILE: &str = "dtls.state";
 /// 记住「DTLS 不通」的时长。太长会在网络恢复 UDP 之后一直不用 DTLS。
 pub const DTLS_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
@@ -353,7 +354,8 @@ impl VpnSession {
 
     /// 记下「这张网络里 DTLS 握手超时」，后续连接据此跳过 DTLS。
     ///
-    /// 只写时间戳：判断是否过期用记录时间，不依赖网关（换网会直接清掉记录）。
+    /// 只写时间戳：判断是否过期用记录时间，不依赖网关
+    /// （出口变化时由 `commands::vpn_check_network` 清掉记录）。
     pub fn mark_dtls_blocked(&self) -> Result<(), String> {
         self.ensure()?;
         Self::write_atomic(&self.dtls_path(), &format!("blocked {}\n", unix_now()))
@@ -367,7 +369,8 @@ impl VpnSession {
         }
     }
 
-    /// 换网 / DTLS 可用时清掉记录，下一次连接重新探测。
+    /// 出口变化（`commands::vpn_check_network` 判定后调用）或 DTLS 确认可用
+    /// （worker 连接成功且这一趟没跳过 DTLS）时清掉记录，下一次连接重新探测。
     pub fn clear_dtls_state(&self) {
         if self.dtls_path().exists() {
             let _ = fs::remove_file(self.dtls_path());
