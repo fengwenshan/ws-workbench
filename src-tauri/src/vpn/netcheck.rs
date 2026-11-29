@@ -102,7 +102,8 @@ mod tests {
     /// 隧道网卡自己上下线、DHCP 续租不改默认出口：别名与直连网段不参与比对。
     #[test]
     fn tunnel_churn_is_not_a_network_switch() {
-        let same = snapshot("WLAN", "192.168.1.1", 12);
+        let mut same = snapshot("WLAN", "192.168.1.1", 12);
+        same.local_subnets = vec!["192.168.1.0/24".to_string()];
         assert!(!baseline_changed(&same, &same));
 
         let mut churned = same.clone();
