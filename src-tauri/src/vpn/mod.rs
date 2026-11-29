@@ -30,7 +30,7 @@
 //! - `win_job`     Windows 专用：Job 对象，worker 被强杀时让 openconnect 一起退出
 //! - `elevate`     提权启动（Windows 计划任务免 UAC / macOS 系统授权框）
 //! - `notify`      系统通知（连接生效 / 规则热更新 / 代理模式切换）
-//! - `netwatch`    网络出口变更通知（Windows 地址变更回调 / macOS 2s 定时轮询，换网后触发重连）
+//! - `netcheck`    手动「检查网络」的判定（基线比对 + 探活，平台无关）
 //! - `shutdown`    退出 / 关机前收尾（Windows `WM_QUERYENDSESSION`、macOS `RunEvent::Exit`，
 //!                 先断开 VPN 再放行）
 //! - `worker`      提权进程入口，连接生命周期主体
@@ -55,7 +55,6 @@ pub mod local_dns;
 pub mod models;
 pub mod netcheck;
 pub mod netstate;
-pub mod netwatch;
 pub mod netquery;
 pub mod notify;
 pub mod platform;

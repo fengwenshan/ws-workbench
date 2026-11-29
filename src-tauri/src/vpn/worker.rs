@@ -26,9 +26,6 @@ const GUARD_INTERVAL: Duration = Duration::from_secs(15);
 const POLL_INTERVAL_MS: u64 = 200;
 /// 等待隧道就绪的最长时间
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
-/// 两次全量网络快照之间的最小间隔。一次快照在 Windows 上要起 3 次 PowerShell
-/// （现场实测 5~6 秒），换网比对不能连着拍。
-const SNAPSHOT_MIN_GAP: Duration = Duration::from_secs(2);
 /// 「就绪」的兜底等待：布线完成后最多等这么久，仍没有可注入的内网地址就先按
 /// 已连接处理（VPN DNS 不可达、域名没有 A 记录时不能让通知一直不来）。
 ///
@@ -48,15 +45,19 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_NO_REQUEST: i32 = 2;
 pub const EXIT_FAILED: i32 = 3;
 
-/// 换网后最多自动重连几次。换 Wi-Fi 时地址会连着变好几次（断开旧地址、
-/// 拿到新地址、DHCP 续约），次数留够覆盖抖动，但不至于无限重连。
+/// 同一进程内最多自动重连几次。次数留够覆盖抖动，但不至于无限重连。
 const MAX_NETWORK_RESTARTS: u32 = 3;
 
 /// 一趟隧道运行的结局。
 enum TunnelRun {
     /// 正常收尾：退出码原样交给进程
     Exited(i32),
-    /// 换网导致这趟隧道不成立：布线已回收，外层按新出口重连
+    /// 换网导致这趟隧道不成立：布线已回收，外层按新出口重连。
+    ///
+    /// 后台换网检测已经移除（见 2026-11-29-vpn-manual-network-check-design.md），
+    /// 目前没有生产者；紧接着的 DTLS 首连接重试会用它，见
+    /// 2026-11-29-vpn-dtls-first-connect-design.md。
+    #[allow(dead_code)]
     Restart,
 }
 
@@ -135,17 +136,8 @@ struct Worker {
     stale_alive_checks: u32,
     /// 心跳过期：主进程已经不在了，循环里看到就把隧道收掉
     parent_lost: bool,
-    /// 网络出口变更通知（Windows 地址回调 / macOS 2s 轮询；没有时保持原来的 15s 路由守护）
-    netwatch: Option<crate::vpn::netwatch::Watcher>,
-    /// 上次处理过的变更代号
-    net_generation: u64,
-    /// 换网后需要重连：主循环看到就撤布线、重新拉起 openconnect
-    restart_requested: bool,
     /// 进程启动时刻：`[耗时]` 行用它算分段耗时（T0）
     t0: Instant,
-    /// 上次拍网络快照的时刻。快照要起好几次 PowerShell（实测 5~6 秒），
-    /// 换网比对不能连着拍。
-    last_snapshot_at: Instant,
     /// 这一趟主动加上了 `--no-dtls`（上次在同一张网络里 DTLS 拖慢过连接）
     dtls_skipped: bool,
     /// 这一趟确认 DTLS 不可用/拖慢：隧道能建，但 UDP 通道要么被拦要么超时，记下来省下次的时间
@@ -172,11 +164,6 @@ impl Worker {
             updated_at: stamp,
             ..VpnStatus::default()
         };
-        let netwatch = crate::vpn::netwatch::spawn();
-        let net_generation = netwatch
-            .as_ref()
-            .map(|watcher| watcher.generation())
-            .unwrap_or(0);
         Worker {
             session,
             request,
@@ -200,11 +187,7 @@ impl Worker {
             last_alive_check: Instant::now(),
             stale_alive_checks: 0,
             parent_lost: false,
-            netwatch,
-            net_generation,
-            restart_requested: false,
             t0: Instant::now(),
-            last_snapshot_at: Instant::now(),
             dtls_skipped: false,
             dtls_slow: false,
             cstp_at: None,
@@ -646,67 +629,6 @@ impl Worker {
             "[worker] 主进程心跳已停止（{}s 未刷新），自动收尾并退出",
             age
         ));
-    }
-
-    /// 换网检测：系统报告有网卡地址变更后，比对物理默认出口是否真的变了。
-    ///
-    /// 只比「网关 + 接口索引」：换 Wi-Fi 时这两样一定变（新网段的新网关），
-    /// 而隧道网卡自己上下线、DHCP 续租不会改变物理默认出口 —— 那些事件
-    /// 不该触发重连，否则一连上就会自己把自己踢掉。
-    ///
-    /// 这里还有一条硬约束：**比对一次要拍全量网络快照**（Windows 上 3 次 PowerShell，
-    /// 现场实测 5~6 秒）。所以连接过程中一律不比对：隧道网卡上线、脚本给网卡配地址
-    /// 都会触发系统回调，那时拍快照会把主循环卡住，脚本回报与布线全被推迟，
-    /// 连接时间凭空多出十几秒。连接期间的换网交给 openconnect 的失败/超时兜底。
-    fn poll_network_change(&mut self) {
-        let Some(watcher) = self.netwatch.as_ref() else {
-            return;
-        };
-        let generation = watcher.generation();
-        if generation == self.net_generation {
-            return;
-        }
-        let changed_if = watcher.last_if_index();
-
-        // 前两种情况不比对，但代号要吃掉：否则同一个事件每轮都会进来。
-        if self.status.phase != VpnPhase::Connected {
-            self.net_generation = generation;
-            return;
-        }
-        // 已连接：隧道网卡自己的地址抖动（rekey、续租）不算换网
-        if changed_if != 0 && changed_if == self.status.tun_index {
-            self.net_generation = generation;
-            return;
-        }
-        // 刚拍过快照：这一轮先不比，代号不吃掉，下一轮再看
-        if self.last_snapshot_at.elapsed() < SNAPSHOT_MIN_GAP {
-            return;
-        }
-        self.net_generation = generation;
-
-        // 换网时地址事件会连着来好几条（旧地址删除、新地址加入），先等系统稳定，
-        // 顺便把这段窗口里堆积的事件一起吃掉。
-        thread::sleep(Duration::from_millis(1200));
-        if let Some(watcher) = self.netwatch.as_ref() {
-            self.net_generation = watcher.generation();
-        }
-
-        let before = self.snapshot.clone();
-        self.take_snapshot();
-        if !network_exit_changed(&before, &self.snapshot) {
-            // 隧道网卡上下线、DHCP 续租都会走到这里，不用重连
-            return;
-        }
-        self.log(&format!(
-            "[网络] 物理出口变化：{} via {} (if#{}) -> {} via {} (if#{})",
-            before.default_if_alias,
-            before.default_gateway,
-            before.default_if_index,
-            self.snapshot.default_if_alias,
-            self.snapshot.default_gateway,
-            self.snapshot.default_if_index
-        ));
-        self.restart_requested = true;
     }
 
     /// 轮询 mode 文件：变化时只改判定开关，已建立的连接不受影响
@@ -1159,7 +1081,6 @@ impl Worker {
 
         self.snapshot = snapshot.clone();
         self.status.snapshot = Some(snapshot);
-        self.last_snapshot_at = Instant::now();
         let _ = self.session.write_status(&self.status);
     }
 
@@ -1229,7 +1150,7 @@ impl Worker {
             self.dtls_skipped = true;
             self.log(
                 "[隧道] 上次 DTLS 拖慢了连接（UDP 多半被拦），本次跳过 DTLS 以加快连接；\
-                 换网或 24 小时后会重新尝试",
+                 24 小时后会重新尝试",
             );
         }
         // 认证失败时最该先排除的是密码本身有没有问题，但密码又不能落进日志。
@@ -1257,12 +1178,12 @@ impl Worker {
 
     /// 跑一趟隧道：拉起 openconnect，守到它退出或收到停止请求。
     ///
-    /// 返回 [`TunnelRun::Restart`] 表示「换网了，这趟不算数」：布线已经回收，
-    /// 外层循环会按新出口重新拉起一次（见 [`Worker::run_openconnect`]）。
+    /// 返回 [`TunnelRun::Restart`] 表示「这趟不算数」：布线已经回收，
+    /// 外层循环会重新拉起一次（见 [`Worker::run_openconnect`]）。
     fn run_tunnel(&mut self) -> TunnelRun {
         self.take_snapshot();
         self.mark("网络快照完成");
-        // 连接超时按「这一趟」算，不看 status.started_at：换网重连时 started_at
+        // 连接超时按「这一趟」算，不看 status.started_at：重连时 started_at
         // 还是第一次连接的时间，用它会让第二趟一进循环就判超时。
         let attempt_started = Instant::now();
 
@@ -1305,29 +1226,12 @@ impl Worker {
             self.poll_mode_change();
             self.poll_rules_change();
             self.check_parent_alive();
-            self.poll_network_change();
 
             if self.parent_lost || self.session.is_stop_requested() {
                 if !self.parent_lost {
                     self.log("[worker] 收到停止请求");
                 }
                 break;
-            }
-
-            // 换网后原隧道已经不成立：先把这趟的布线收干净，再交给外层按新出口重连。
-            // 不能只重装路由就算完 —— openconnect 的 TCP 连接绑在旧地址上，
-            // 它自己空闲时根本察觉不到链路已断（现场：状态一直「已连接」，内网全不通）。
-            if self.restart_requested {
-                self.restart_requested = false;
-                self.log("[网络] 换网后原隧道已失效，断开并按新出口重连");
-                let _ = child.kill();
-                let _ = child.wait();
-                self.drain_output(&rx);
-                self.cleanup_routes();
-                // 换网了：新网络可能放行 UDP，DTLS 记录要清掉，让下一趟重新探测
-                self.session.clear_dtls_state();
-                self.set_phase(VpnPhase::Connecting, "网络已切换，正在按新出口重连");
-                return TunnelRun::Restart;
             }
 
             // 脚本没跑起来 -> 网卡参数永远拿不到 -> 没必要白等到 120s 超时。
@@ -1499,12 +1403,12 @@ impl Worker {
         TunnelRun::Exited(EXIT_OK)
     }
 
-    /// 外层：跑隧道，换网就在同一进程里按新出口重连，其它结局直接交退出码。
+    /// 外层：跑隧道，一趟不成立就在同一进程里重连，其它结局直接交退出码。
     ///
     /// 为什么在 worker 内部重连，而不是让界面「断开 -> 再连一次」：
     /// 重连需要的密码就在 worker 手里的请求里，界面那边还要考虑用户有没有改配置、
     /// 规则是否已经热更新过；而且界面看到的是「连接中」而不是一次断开再连接，
-    /// 不会闪出一条「已断开」通知。重连次数有上限，避免换网抖动时无限重连。
+    /// 不会闪出一条「已断开」通知。重连次数有上限，避免抖动时无限重连。
     fn run_openconnect(&mut self) -> i32 {
         let mut attempt = 0u32;
         loop {
@@ -1518,12 +1422,12 @@ impl Worker {
                     attempt += 1;
                     if attempt > MAX_NETWORK_RESTARTS {
                         return self.fail(&format!(
-                            "换网后连续 {} 次重连都没能连上，请检查网络后手动重新连接",
+                            "连续 {} 次重连都没能连上，请检查网络后手动重新连接",
                             MAX_NETWORK_RESTARTS
                         ));
                     }
                     self.log(&format!(
-                        "[网络] 第 {} 次按新出口重连（最多 {} 次）",
+                        "[网络] 第 {} 次重连（最多 {} 次）",
                         attempt, MAX_NETWORK_RESTARTS
                     ));
                     // 给系统一点时间把新网卡的路由/DNS 稳定下来，否则刚拉起就失败
@@ -1609,27 +1513,6 @@ pub fn tunnel_next_hop(vpn_ip: &str, netmask: &str) -> String {
 
 fn now() -> String {
     crate::util::time::now_local_rfc3339()
-}
-
-/// 物理出口是否换了。
-///
-/// Windows 比接口索引 + 网关：换 Wi-Fi 时两者都会变。macOS 拿不到接口索引
-/// （恒为 0），只剩网关和接口名可比 —— 同一台机器换 Wi-Fi 时接口名都是 en0、
-/// 网关却几乎一定不同；DHCP 续租把网关改掉的情况也该重连，方向是对的。
-fn network_exit_changed(before: &NetworkSnapshot, after: &NetworkSnapshot) -> bool {
-    if before.default_gateway.is_empty() && after.default_gateway.is_empty() {
-        return false;
-    }
-    if before.default_gateway != after.default_gateway {
-        return true;
-    }
-    if before.default_if_index != 0
-        && after.default_if_index != 0
-        && before.default_if_index != after.default_if_index
-    {
-        return true;
-    }
-    false
 }
 
 /// 两个 exe 路径是否指同一个程序文件。
@@ -2580,54 +2463,5 @@ mod tests {
             "隧道还没就绪，不能把阶段写成已连接"
         );
         assert!(worker.full.is_none(), "还没就绪时不应安装全局路由");
-    }
-
-    fn snapshot(alias: &str, gateway: &str, index: u32) -> NetworkSnapshot {
-        NetworkSnapshot {
-            default_gateway: gateway.to_string(),
-            default_if_index: index,
-            default_if_alias: alias.to_string(),
-            local_subnets: vec![],
-        }
-    }
-
-    /// 换 Wi-Fi：新网段对应新网关，必须判定为「出口变了」并触发重连。
-    #[test]
-    fn switching_wifi_network_is_detected() {
-        let before = snapshot("WLAN", "192.168.1.1", 12);
-        let after = snapshot("WLAN", "10.0.0.1", 12);
-        assert!(
-            network_exit_changed(&before, &after),
-            "网关变了就是换网，哪怕还是同一块网卡"
-        );
-    }
-
-    /// 同一网关换到了另一块网卡（有线插上、Wi-Fi 退居备用）也算换网。
-    #[test]
-    fn switching_interface_with_same_gateway_is_detected() {
-        let before = snapshot("WLAN", "192.168.1.1", 12);
-        let after = snapshot("以太网", "192.168.1.1", 7);
-        assert!(network_exit_changed(&before, &after));
-    }
-
-    /// 隧道网卡自己上下线、DHCP 续租不改默认出口：不能重连，
-    /// 否则一连上就会被自己的地址变更事件踢掉，陷入「连上-重连」循环。
-    #[test]
-    fn tunnel_churn_does_not_look_like_a_network_switch() {
-        let same = snapshot("WLAN", "192.168.1.1", 12);
-        assert!(!network_exit_changed(&same, &same));
-        // macOS 没有接口索引（恒为 0），网关没变就不算换网
-        let mac_before = snapshot("en0", "192.168.1.1", 0);
-        let mac_after = snapshot("en0", "192.168.1.1", 0);
-        assert!(!network_exit_changed(&mac_before, &mac_after));
-    }
-
-    /// 两份快照都没拿到物理默认出口（例如全部流量已被 VPN 接管）时，
-    /// 空网关不应被当成「变了」。
-    #[test]
-    fn missing_gateway_on_both_sides_is_not_a_change() {
-        let before = NetworkSnapshot::default();
-        let after = NetworkSnapshot::default();
-        assert!(!network_exit_changed(&before, &after));
     }
 }
