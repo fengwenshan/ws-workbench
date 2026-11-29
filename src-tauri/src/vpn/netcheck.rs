@@ -1,12 +1,14 @@
 //! 「检查网络」的判定：连接时基线 vs 当前出口、隧道探活、要不要重拨。
 //!
-//! 平台无关：比对只看快照字段，探活是一次普通 TCP 连接，两端实现一致。
+//! 平台无关：比对只看快照字段，探活是一次带总超时的 TCP 连接（域名解析 + 逐个
+//! 地址尝试），两端实现一致。
 //! 判定放在这里而不是 `worker.rs`：worker 只负责跑隧道，判定由主进程在命令里
 //! 同步执行（`commands::vpn_check_network`），这里只放能单测的纯逻辑。
 
 use super::models::NetworkSnapshot;
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// 出口是否相对基线发生了变化。
 ///
@@ -36,22 +38,141 @@ pub enum ProbeOutcome {
     Reachable,
     /// 连不上或超时：隧道多半已经死了
     Unreachable,
-    /// 域名解析不出来：结果未知，不据此重拨
+    /// 地址非法、解析不出来或解析超时：结果未知，不据此重拨
     Unresolved,
 }
 
-/// 对这次连接实际使用的 server（形如 `vpn.example.com:1218`）做一次 TCP 探活。
-pub fn probe_server(server: &str, timeout: Duration) -> ProbeOutcome {
-    let Ok(mut addrs) = server.to_socket_addrs() else {
-        return ProbeOutcome::Unresolved;
-    };
-    let Some(addr) = addrs.next() else {
-        return ProbeOutcome::Unresolved;
-    };
-    match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(_) => ProbeOutcome::Reachable,
-        Err(_) => ProbeOutcome::Unreachable,
+/// 一次探活的完整结果：结论 + 失败 / 未知时的上下文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeReport {
+    pub outcome: ProbeOutcome,
+    /// 失败 / 未知时的上下文（写进日志）；成功时为空串
+    pub detail: String,
+}
+
+impl ProbeReport {
+    fn reachable() -> Self {
+        Self {
+            outcome: ProbeOutcome::Reachable,
+            detail: String::new(),
+        }
     }
+
+    fn unreachable(detail: String) -> Self {
+        Self {
+            outcome: ProbeOutcome::Unreachable,
+            detail,
+        }
+    }
+
+    fn unresolved(detail: String) -> Self {
+        Self {
+            outcome: ProbeOutcome::Unresolved,
+            detail,
+        }
+    }
+}
+
+/// 没写端口时用的默认端口，与 openconnect 一致。
+const DEFAULT_PORT: u16 = 443;
+
+/// 把配置里的服务器地址拆成 host + port：没写端口时按 443 处理（与 openconnect 一致）。
+///
+/// 不带方括号的裸 IPv6 整串当 host，避免 `rsplit_once(':')` 把地址尾巴误认成端口。
+fn split_host_port(server: &str) -> Result<(String, u16), String> {
+    let server = server.trim();
+    if server.is_empty() {
+        return Err("服务器地址为空".to_string());
+    }
+    if let Some(rest) = server.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(format!("服务器地址缺少右方括号：{server}"));
+        };
+        let host = host.trim();
+        if host.is_empty() {
+            return Err(format!("服务器地址缺少主机名：{server}"));
+        }
+        let port = match tail.strip_prefix(':') {
+            Some(port) => parse_port(port.trim())?,
+            None if tail.is_empty() => DEFAULT_PORT,
+            None => return Err(format!("服务器地址格式非法：{server}")),
+        };
+        return Ok((host.to_string(), port));
+    }
+    // 裸 IPv6：出现多个冒号时不能按最后一个冒号切，整串当 host。
+    if server.matches(':').count() > 1 {
+        return Ok((server.to_string(), DEFAULT_PORT));
+    }
+    match server.split_once(':') {
+        Some((host, port)) => {
+            let host = host.trim();
+            if host.is_empty() {
+                return Err(format!("服务器地址缺少主机名：{server}"));
+            }
+            Ok((host.to_string(), parse_port(port.trim())?))
+        }
+        None => Ok((server.to_string(), DEFAULT_PORT)),
+    }
+}
+
+fn parse_port(text: &str) -> Result<u16, String> {
+    text.parse::<u16>()
+        .map_err(|_| format!("端口不是合法数字：{text}"))
+}
+
+/// 对这次连接实际使用的 server（形如 `vpn.example.com:1218`）做一次 TCP 探活。
+///
+/// `timeout` 是整次探活的预算：域名解析与逐个地址的连接都算在内。
+/// 解析出多个地址时逐个尝试，任意一个连上即可用：v6-first 的机器上第一个地址
+/// 可能只是本机没有 v6 出口，不能因此把健康的 v4 隧道判死。
+pub fn probe_server(server: &str, timeout: Duration) -> ProbeReport {
+    let (host, port) = match split_host_port(server) {
+        Ok(pair) => pair,
+        Err(detail) => return ProbeReport::unresolved(detail),
+    };
+    let deadline = Instant::now() + timeout;
+
+    // 域名解析可能卡在坏掉的 resolver 上（睡醒后恢复网络正是这种时候），
+    // 放到独立线程里等，保证整次探活不超出 timeout。
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let resolved = (host.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.collect::<Vec<SocketAddr>>());
+        let _ = tx.send(resolved);
+    });
+
+    let budget = deadline.saturating_duration_since(Instant::now());
+    let addrs = match rx.recv_timeout(budget) {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(err)) => return ProbeReport::unresolved(format!("域名解析失败：{err}")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return ProbeReport::unresolved("解析超时".to_string())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return ProbeReport::unresolved("解析线程异常退出".to_string())
+        }
+    };
+    if addrs.is_empty() {
+        return ProbeReport::unresolved("域名没有解析出任何地址".to_string());
+    }
+
+    let mut last_err = String::new();
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(_) => return ProbeReport::reachable(),
+            Err(err) => last_err = format!("{addr}: {err}"),
+        }
+    }
+
+    if last_err.is_empty() {
+        last_err = "连接超时".to_string();
+    }
+    ProbeReport::unreachable(last_err)
 }
 
 /// 判定要不要拨号，并给一句用于日志的说明。
@@ -158,28 +279,63 @@ mod tests {
         );
     }
 
+    /// 服务器地址拆分真值表：无端口补 443，裸 IPv6 不按冒号误切。
+    #[test]
+    fn split_host_port_handles_all_forms() {
+        assert_eq!(split_host_port("[::1]:9").unwrap(), ("::1".to_string(), 9));
+        assert_eq!(
+            split_host_port("vpn.example.com:1218").unwrap(),
+            ("vpn.example.com".to_string(), 1218)
+        );
+        assert_eq!(
+            split_host_port("vpn.example.com").unwrap(),
+            ("vpn.example.com".to_string(), 443)
+        );
+        assert!(split_host_port("127.0.0.1:99999").is_err(), "端口越界应报错");
+        assert!(split_host_port("").is_err(), "空串应报错");
+        assert!(split_host_port("   ").is_err(), "只有空白应报错");
+        assert_eq!(
+            split_host_port("::1").unwrap(),
+            ("::1".to_string(), 443),
+            "裸 IPv6 整串当 host"
+        );
+    }
+
     /// 探活：本地起一个监听就算通；关掉之后同一个端口必然连不上。
     #[test]
     fn probe_reports_reachable_and_unreachable() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         assert_eq!(
-            probe_server(&addr, Duration::from_millis(500)),
+            probe_server(&addr, Duration::from_millis(500)).outcome,
             ProbeOutcome::Reachable
         );
         drop(listener);
-        assert_eq!(
-            probe_server(&addr, Duration::from_millis(500)),
-            ProbeOutcome::Unreachable
-        );
+        let report = probe_server(&addr, Duration::from_millis(500));
+        assert_eq!(report.outcome, ProbeOutcome::Unreachable);
+        assert!(!report.detail.is_empty(), "连不上要带原因");
     }
 
-    /// 域名解析不出来时不能报「不通」，否则 DNS 抖动会触发无谓重拨。
+    /// 地址不合法 / 解析不出来时不能报「不通」，否则 DNS 抖动会触发无谓重拨。
+    /// 用非法端口造失败：不碰真实解析，结果稳定。
     #[test]
     fn probe_reports_unresolved_for_bad_host() {
+        let report = probe_server("127.0.0.1:99999", Duration::from_millis(300));
+        assert_eq!(report.outcome, ProbeOutcome::Unresolved);
+        assert!(!report.detail.is_empty(), "解析失败要带原因");
+    }
+
+    /// 解析出多个地址时要逐个尝试：localhost 在 v6-first 的机器上第一个地址可能连不上。
+    #[test]
+    fn probe_tries_every_resolved_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let report = probe_server(&format!("localhost:{port}"), Duration::from_millis(500));
         assert_eq!(
-            probe_server("nonexistent.invalid:443", Duration::from_millis(300)),
-            ProbeOutcome::Unresolved
+            report.outcome,
+            ProbeOutcome::Reachable,
+            "detail: {}",
+            report.detail
         );
     }
 }
