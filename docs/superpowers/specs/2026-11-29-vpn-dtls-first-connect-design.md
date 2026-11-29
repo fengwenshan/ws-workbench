@@ -43,8 +43,10 @@ Configured as 192.168.136.98, with SSL connected and DTLS in progress
 缺口有三种场景，每种都要再等满 13 秒：
 
 - 全新机器第一次连接；
-- 已连接时点「检查网络」发现出口变化（`clear_dtls_state`，因为新网络可能放行 UDP）；断开状态下换网时按钮不存在、没有清理机会，记录会留到 TTL；
+- 已连接时点「检查网络」发现出口变化（`clear_dtls_state`，因为新网络可能放行 UDP）；
 - 距上次记录超过 24 小时（`DTLS_STATE_TTL`）。
+
+（断开状态下换网时按钮不存在、没有清理机会，记录会留到 TTL；那趟沿用跳过 DTLS 的路径，不会多等 13 秒，代价是继续走 HTTPS。）
 
 ## 目标
 
@@ -80,7 +82,7 @@ fn should_retry_without_dtls(
 3. 判据成立时：
    - `mark_dtls_slow("首次 DTLS 握手失败")` → 写 `dtls.state`；
    - 杀掉 openconnect、`cleanup_routes()`、阶段回到「连接中」；
-   - 返回 `TunnelRun::Restart`，由外层循环重新拉起一趟（这个出口目前没有生产者——后台换网检测 netwatch 已删除，本单是它的第一个使用者；重试路径不清 DTLS 记录）。
+   - 返回 `TunnelRun::Restart`，由外层循环重新拉起一趟（与换网重连同一个返回分支，但那条路径已经没有生产者——netwatch 已删除，本单是它的第一个使用者；重试路径不清 DTLS 记录）。
 4. 第二趟 `connect_openconnect` 读到 `dtls_blocked()` → 追加 `--no-dtls`、`dtls_skipped = true`；判据里的 `already_skipped` 短路，天然防循环。
 5. 每趟连接最多重试 1 次（计数器随「开始连接」重置）。
 
@@ -102,7 +104,7 @@ const DTLS_RETRY_AFTER: Duration = Duration::from_secs(2);
 [隧道] 上次 DTLS 拖慢了连接（UDP 多半被拦），本次跳过 DTLS 以加快连接；24 小时后会重新尝试
 ```
 
-第二行是已有日志，保持不变。
+第二行与现有代码一致，本轮不改代码。
 
 ## 平台边界（AGENTS.md §7）
 
@@ -129,7 +131,7 @@ const DTLS_RETRY_AFTER: Duration = Duration::from_secs(2);
 
 ## 风险
 
-- **误判**：UDP 只是偶发抖动时，本次连接会白丢 UDP 通道（只影响吞吐，不影响可用）。兜底是 24 小时 TTL 与「检查网络」的主动清理，不会长期锁死。
+- **误判**：UDP 只是偶发抖动时，本次连接会白丢 UDP 通道（只影响吞吐，不影响可用）。兜底是 24 小时 TTL 与「检查网络」在出口变化时的主动清理，不会长期锁死。
 - **多一次认证**：服务端会看到一次快速重登（第一趟在配置隧道前就被杀掉）。ocserv / AnyConnect 一般允许多会话，但这是新增的行为，验收时要看服务端是否踢线。
 - **不生效的网络形态**：只在「openconnect 报 DTLS 失败 / 空转」时才有用；如果某种网络 UDP 静默到连失败行都不打印，就退回到现有的「配置隧道前等 ≥5 秒」记忆路径，行为与今天一致（只是不会更快）。
 

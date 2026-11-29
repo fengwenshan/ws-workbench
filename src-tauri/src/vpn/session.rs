@@ -375,7 +375,7 @@ impl VpnSession {
     }
 
     /// 用户在「检查网络」里发现出口变化（`commands::vpn_check_network`）或 DTLS 确认可用
-    /// （worker 连接成功且这一趟没跳过 DTLS）时清掉记录，下一次连接重新探测。
+    /// （worker 连接成功且这一趟既没跳过 DTLS、也没被拖慢）时清掉记录，下一次连接重新探测。
     pub fn clear_dtls_state(&self) {
         if self.dtls_path().exists() {
             let _ = fs::remove_file(self.dtls_path());
