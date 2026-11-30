@@ -66,7 +66,9 @@ pub struct NetworkCheck {
    「无法比对」，跳过比对直接探活。
 3. 当前出口用 `netquery::capture()` + `route::pick_physical_default()` 取，与基线比
    （比较逻辑从 `worker.rs::network_exit_changed` 搬过来：网关 + 非零接口索引）。
-4. `changed == true` → 不探活，`should_redial = true`。
+4. `changed == true` → 不探活，`should_redial = true`；**不改** `dtls.state`，
+   重拨直接沿用 `--no-dtls`（新网络同样多半拦 UDP，试探一次要等 12 秒，用户点按钮
+   要的是立刻恢复）。
 5. `changed == false` → 探活：从会话目录 `request.json` 读**实际在用的** server，
    对它做 TCP 连接，超时 2 秒。
    - 连上 → `healthy = true`，`should_redial = false`

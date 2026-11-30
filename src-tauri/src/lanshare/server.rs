@@ -195,10 +195,17 @@ fn handle_connection(
             head.method, head.path, source.ip()
         )),
         Err((status, message)) => {
-            logs::warn(format!(
+            // 4xx 是对方请求有问题（配置 / 版本不一致），5xx 是我们自己的毛病：
+            // 分开级别，排障时先看 error 那几行。
+            let line = format!(
                 "{} {} ← {} 失败 {}：{}",
                 head.method, head.path, source.ip(), status, message
-            ));
+            );
+            if *status >= 500 {
+                logs::error(line);
+            } else {
+                logs::warn(line);
+            }
             let _ = write_json(reader.get_mut(), *status, &ErrorResponse::new(message.clone()));
         }
     }

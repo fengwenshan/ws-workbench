@@ -1272,14 +1272,16 @@ pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, Str
         .map(|baseline| netcheck::baseline_changed(baseline, &after))
         .unwrap_or(false);
 
-    if changed {
-        // 出口变了：上次「DTLS 不通」的结论只对旧网络成立。换网重拨时应当重新尝试
-        // DTLS，所以在这里把记录清掉（原来由已删除的后台换网检测负责）。
-        session.clear_dtls_state();
-        // 已知缺口：断开状态下换网时这里没有机会清记录（按钮只在已连接时存在），
-        // 此时 `dtls.state` 会留到 24 小时 TTL。代价只是这段时间继续走 HTTPS、
-        // 少一点吞吐，不影响可用性。
-    }
+    // 出口变了就不再探活，也不再为了「新网络也许放行 UDP」去试探一次 DTLS。
+    //
+    // 原来的做法是换网时清掉 `dtls.state`，让重拨重新尝试 DTLS。代价是：新网络同样
+    // 拦 UDP 时（很常见），openconnect 要等满握手超时才配置隧道——实测 12.2 秒。
+    // 用户点「检查网络」的时候要的是立刻恢复，不是一次 UDP 探测。
+    //
+    // 因此这里**保留**记录，重拨直接带 `--no-dtls`。记录不是永久的：
+    // - 超过 24 小时 TTL 自动失效（`parse_dtls_state`）；
+    // - 某次连接既没跳过 DTLS 也没被拖慢时，worker 会自己清掉它。
+    // 代价是这段时间继续走 HTTPS、少一点吞吐，不影响可用性。
 
     // 网络变了就不必再探活：结论已经是「要重拨」，多一次连接只会拖慢响应。
     //
