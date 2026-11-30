@@ -179,11 +179,22 @@ pub fn current_state() -> NetworkState {
 
 // ============================ 平台信号 ============================
 //
-// 两个平台都只做一件事：把 [`GENERATION`] +1。真正的判定在主循环里做，
+// 平台实现只做一件事：把代号 +1。真正的判定在主循环里做，
 // 这样回调 / 轮询线程永远不做重活。
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// 平台实现（回调 / 轮询线程）用它标记「地址表变了一次」。
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn generation() -> u64 {
@@ -195,101 +206,22 @@ fn generation() -> u64 {
     0
 }
 
-/// 注册平台变更信号；这个平台没有实现时返回 `false`（订阅方退化成手动检查）。
-#[cfg(target_os = "windows")]
+/// 注册平台变更信号；没有实现的平台返回 `false`（订阅方退化成手动检查）。
 fn spawn_signal() -> bool {
-    use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
-    use windows::Win32::NetworkManagement::IpHelper::{
-        MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW, MibInitialNotification,
-        NotifyUnicastIpAddressChange,
-    };
-    use windows::Win32::Networking::WinSock::AF_UNSPEC;
-
-    /// 注册时的第一次回调（`MibInitialNotification`）不是真变化，要跳过。
-    unsafe extern "system" fn on_address_change(
-        _context: *const core::ffi::c_void,
-        _row: *const MIB_UNICASTIPADDRESS_ROW,
-        kind: MIB_NOTIFICATION_TYPE,
-    ) {
-        if kind == MibInitialNotification {
-            return;
-        }
-        GENERATION.fetch_add(1, Ordering::Relaxed);
+    #[cfg(target_os = "windows")]
+    {
+        return windows::spawn_signal();
     }
-
-    let mut handle = HANDLE::default();
-    let status = unsafe {
-        NotifyUnicastIpAddressChange(AF_UNSPEC, Some(on_address_change), None, false, &mut handle)
-    };
-    if status != ERROR_SUCCESS {
-        eprintln!("[网络] 注册地址变更通知失败: {:?}", status);
-        return false;
+    #[cfg(target_os = "macos")]
+    {
+        return macos::spawn_signal();
     }
-    true
-}
-
-/// macOS 的变更信号：后台线程轮询 `getifaddrs` 的「接口名 + IPv4」指纹。
-#[cfg(target_os = "macos")]
-fn spawn_signal() -> bool {
-    std::thread::Builder::new()
-        .name("netwatch-signal".to_string())
-        .spawn(|| {
-            let mut last = macos_interface_fingerprint();
-            loop {
-                std::thread::sleep(Duration::from_secs(2));
-                let current = macos_interface_fingerprint();
-                if current != last {
-                    last = current;
-                    GENERATION.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        })
-        .is_ok()
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn spawn_signal() -> bool {
-    false
-}
-
-/// 当前所有网卡的「接口名|IPv4」指纹（排序后拼接）。
-///
-/// 这里**不排除隧道网卡**：它的上下线确实是一次「地址表变化」，让代号 +1 后
-/// 由主循环用 [`current_state`]（只收物理网卡）判断要不要真的通知订阅方。
-/// 回调线程里做这种过滤等于做重活，得不偿失。
-#[cfg(target_os = "macos")]
-fn macos_interface_fingerprint() -> String {
-    use std::ffi::CStr;
-    use std::net::Ipv4Addr;
-
-    let mut entries: Vec<String> = Vec::new();
-    unsafe {
-        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut list) != 0 {
-            return String::new();
-        }
-        let mut cursor = list;
-        while !cursor.is_null() {
-            let item = &*cursor;
-            if !item.ifa_addr.is_null() && (*item.ifa_addr).sa_family as i32 == libc::AF_INET {
-                let addr = &*(item.ifa_addr as *const libc::sockaddr_in);
-                let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
-                let name = if item.ifa_name.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(item.ifa_name).to_string_lossy().into_owned()
-                };
-                entries.push(format!("{name}|{ip}"));
-            }
-            cursor = item.ifa_next;
-        }
-        libc::freeifaddrs(list);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
     }
-    entries.sort();
-    entries.join(",")
 }
 
-// ============================ 对外入口 ============================
 
 /// 启动网络变化监听：变化时发 [`EVENT_CHANGED`]，并调用 `on_change`。
 ///
@@ -439,6 +371,22 @@ mod tests {
         assert!(!offline.online);
         assert!(offline.differs_from(&online));
         assert!(online.differs_from(&offline));
+    }
+
+    /// 真机冒烟：连续采样两次应当一致（稳定网络下不该自己触发「已变化」）。
+    ///
+    /// 不进 CI：它依赖本机真实网络，跑在无网 / 正在切换的机器上会失败。
+    /// 手动跑：`cargo test --lib netwatch::tests::current_state_is_stable -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn current_state_is_stable() {
+        let first = current_state();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let second = current_state();
+        println!("state: {:?}", first);
+        assert!(!first.differs_from(&second), "稳定网络下不该判定为变化");
+        assert!(!first.interface.is_empty(), "应当能识别出物理出口网卡");
+        assert!(!first.addresses.is_empty(), "应当能拿到物理网卡地址");
     }
 
     /// 只有网关没有地址（或反过来）都不算出网。
