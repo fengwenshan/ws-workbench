@@ -93,7 +93,13 @@ pub fn is_virtual_link(name: &str) -> bool {
         "vmware",     // 虚拟机网卡
         "virtualbox", // 虚拟机网卡
     ];
-    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+    if PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    // 再走一遍 VPN 模块的判定：`pick_physical_default` 用它排除 VPN 路由，
+    // 这里必须用同一套规则。两边不一致会出现「网关算物理的、地址算隧道的」
+    // 撕裂状态——VPN 一连上就误判「网络已变化」，然后自动重拨死循环。
+    crate::vpn::route::looks_like_vpn_interface(name)
 }
 
 /// 驱动描述看起来像虚拟网卡吗。
@@ -118,6 +124,7 @@ fn is_virtual_description(description: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        || crate::vpn::route::looks_like_vpn_interface(description)
 }
 
 /// 从「网卡名 + 驱动描述 + 地址列表」里挑出物理网卡上的 IPv4。
@@ -308,6 +315,13 @@ mod tests {
             "utun4", "tun0", "tap1", "ipsec0", "ppp0", "bridge0", "awdl0", "llw0", "anpi1",
             "ap1", "lo0", "vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter",
             "Tailscale", "WireGuard", "docker0",
+        ] {
+            assert!(is_virtual_link(name), "{name} 应判为虚拟网卡");
+        }
+        for name in [
+            "OpenConnect Virtual Adapter",
+            "Wintun Userspace Tunnel",
+            "Cisco AnyConnect Secure Mobility Client",
         ] {
             assert!(is_virtual_link(name), "{name} 应判为虚拟网卡");
         }
