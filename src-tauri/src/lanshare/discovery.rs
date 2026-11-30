@@ -5,6 +5,9 @@
 //! - 收到别人的 announce 时更新 peer 表；新设备 / 信息变化时立即回一次，
 //!   让双方都能在一两秒内看到对方（回包按 fingerprint 限速 1 秒）。
 //!
+//! 换网（换 Wi-Fi / 拔插网线）后本机 IPv4 集合会变：组播成员关系绑在旧网卡地址上，
+//! 必须重新 join，否则只发不收、别人看得见我们而我看不见别人。
+//!
 //! 读超时 500ms + `AtomicBool` 停止标记，停止时最多等半秒就能退出。
 
 use std::collections::HashMap;
@@ -21,6 +24,10 @@ use super::{
     emit_snapshot, local_ipv4_addresses, lock_inner, unix_millis, InnerRef, ANNOUNCE_INTERVAL,
     DISCOVERY_PORT, MULTICAST_GROUP,
 };
+
+/// 多久检查一次本机 IPv4 集合。与 announce 同节拍即可：
+/// `getifaddrs` 是纯系统调用，3 秒一次的成本可以忽略。
+const NET_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 /// 发现线程的句柄：Drop 时置停止标记并 join。
 pub(crate) struct DiscoveryHandle {
@@ -85,9 +92,19 @@ fn bind_socket() -> Result<UdpSocket, String> {
     let _ = socket.set_multicast_loop_v4(true);
     let _ = socket.set_multicast_ttl_v4(1);
 
+    join_multicast_on(&socket, &local_ipv4_addresses());
+    Ok(socket)
+}
+
+/// 在这些地址对应的网卡上加入发现组播组。
+///
+/// 启动时调一次，**网络变化后还要再调**：组播成员关系是绑在网卡地址上的，
+/// 换了 Wi-Fi / 拔插网线之后旧成员关系不再收包，不重新 join 就会出现
+/// 「别人看得见我、我看不见别人」（`git` 上现场排查过的真实症状）。
+fn join_multicast_on(socket: &UdpSocket, addresses: &[String]) {
     let group = Ipv4Addr::from(MULTICAST_GROUP);
     let mut joined = false;
-    for address in local_ipv4_addresses() {
+    for address in addresses {
         if let Ok(ip) = address.parse::<Ipv4Addr>() {
             if socket.join_multicast_v4(&group, &ip).is_ok() {
                 joined = true;
@@ -99,7 +116,20 @@ fn bind_socket() -> Result<UdpSocket, String> {
         // 单机（无网卡）场景下仍允许启动，只是发现不到别人。
         let _ = socket.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED);
     }
-    Ok(socket)
+}
+
+/// 本机 IPv4 集合是否发生了变化（顺序无关）。
+///
+/// 发现线程用它在换网后决定要不要重新 join 组播、重建发送 socket。
+fn address_set_changed(old: &[String], new: &[String]) -> bool {
+    if old.len() != new.len() {
+        return true;
+    }
+    let mut old_sorted: Vec<&String> = old.iter().collect();
+    let mut new_sorted: Vec<&String> = new.iter().collect();
+    old_sorted.sort();
+    new_sorted.sort();
+    old_sorted != new_sorted
 }
 
 fn run(
@@ -122,12 +152,26 @@ fn run(
     let mut senders = announce_senders();
     let mut addresses = local_ipv4_addresses();
     let mut senders_at = Instant::now();
+    let mut addresses_at = Instant::now();
     // 单播回包 / 心跳用的 socket：不绑网卡，让系统按目的地址选出口
     // （组播在 VPN、防火墙场景下经常只有一个方向通，单播能补上另一个方向）
     let unicast = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
 
     while !stop.load(Ordering::Relaxed) {
-        // 网络切换（拔网线、连 / 断 VPN）后重新枚举一次发送网卡
+        // 换网检测：本机 IPv4 集合变了就重建发送网卡并**重新 join 组播**。
+        // 只重建发送端是不够的——接收 socket 的成员关系还绑在旧地址上，
+        // 现场表现就是「别人看得见我、我看不见别人」。
+        if addresses_at.elapsed() >= NET_CHECK_INTERVAL {
+            addresses_at = Instant::now();
+            let current = local_ipv4_addresses();
+            if address_set_changed(&addresses, &current) {
+                join_multicast_on(&socket, &current);
+                senders = announce_senders();
+                addresses = current;
+                senders_at = Instant::now();
+            }
+        }
+        // 兜底：即使地址没变也定期重建发送 socket（网卡抖动、VPN 抢组播路由）
         if senders_at.elapsed() >= Duration::from_secs(60) {
             senders = announce_senders();
             addresses = local_ipv4_addresses();
@@ -330,6 +374,37 @@ fn send_announce_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn addrs(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 顺序不同不算换网：枚举网卡顺序本来就可能变。
+    #[test]
+    fn address_set_ignores_order() {
+        assert!(!address_set_changed(
+            &addrs(&["10.0.0.2", "192.168.1.5"]),
+            &addrs(&["192.168.1.5", "10.0.0.2"]),
+        ));
+    }
+
+    /// 换 Wi-Fi：地址变了，必须重新 join，否则只发不收。
+    #[test]
+    fn address_set_detects_network_switch() {
+        assert!(address_set_changed(
+            &addrs(&["192.168.1.120"]),
+            &addrs(&["10.51.32.231"]),
+        ));
+    }
+
+    /// 插上 VPN / 拔网线：集合数量变化也算换网。
+    #[test]
+    fn address_set_detects_added_and_removed() {
+        assert!(address_set_changed(&addrs(&["192.168.1.120"]), &addrs(&["192.168.1.120", "10.8.0.2"])));
+        assert!(address_set_changed(&addrs(&["192.168.1.120", "10.8.0.2"]), &addrs(&["192.168.1.120"])));
+        assert!(address_set_changed(&[], &addrs(&["192.168.1.120"])));
+        assert!(!address_set_changed(&[], &[]));
+    }
 
     #[test]
     fn multicast_group_is_lan_only() {
