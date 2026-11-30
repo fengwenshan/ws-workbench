@@ -1197,6 +1197,79 @@ pub fn vpn_get_snapshot(state: State<'_, VpnState>) -> VpnSnapshotPayload {
     }
 }
 
+/// 两次「自动重拨」之间至少隔这么久。
+///
+/// 换网时 DHCP 拿地址、隧道重建会让流程本身持续几秒，期间再有事件很容易叠成
+/// 连续重拨。15 秒足够熬过一次换网，又不会耽误用户真的换第二张网。
+const AUTO_REDIAL_MIN_GAP: Duration = Duration::from_secs(15);
+
+/// 上一次自动重拨的时间（Unix 毫秒），用于节流。
+static LAST_AUTO_REDIAL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unix_millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 网络真的变了（`netwatch` 发来的通知）：连着的 VPN 自动重新拨号。
+///
+/// 这里是「自动接收通知」的落点。判定顺序很重要：
+/// 1. **没网就不动**——拨了也必然失败，还会把状态刷成「连接中」误导用户；
+///    等网络恢复后会有下一次通知，那时再拨。
+/// 2. 只有**已连接**才重拨：正在连接 / 已断开时，各自有别的入口在管。
+/// 3. 节流：`AUTO_REDIAL_MIN_GAP` 内不重复拨。
+///
+/// 重拨走 `restart.flag`（worker 在原地重连），不重新提权，所以不会弹密码框。
+pub fn on_network_changed(app: &AppHandle, state: &crate::netwatch::NetworkState) {
+    let Some(vpn_state) = app.try_state::<VpnState>() else {
+        return;
+    };
+    let session = match vpn_state.0.lock() {
+        Ok(runtime) => runtime.session.clone(),
+        Err(_) => return,
+    };
+
+    if !state.online {
+        // 断网：什么都不做。日志留一行，免得事后看到「已连接」却不通时无从下手。
+        session.append_log(&format!(
+            "[网络] 物理出口已断开（{}），等待网络恢复后再重拨",
+            if state.interface.is_empty() {
+                "无默认网关"
+            } else {
+                &state.interface
+            }
+        ));
+        return;
+    }
+
+    if status_after_liveness(&session).phase != VpnPhase::Connected {
+        return;
+    }
+
+    let now = unix_millis_now();
+    let last = LAST_AUTO_REDIAL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < AUTO_REDIAL_MIN_GAP.as_millis() as u64 {
+        session.append_log("[网络] 刚重拨过，这次变化先跳过（节流 15 秒）");
+        return;
+    }
+    LAST_AUTO_REDIAL_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+
+    session.append_log(&format!(
+        "[网络] 出口变化（{} via {}）→ 自动重新拨号",
+        if state.interface.is_empty() {
+            "未知网卡"
+        } else {
+            &state.interface
+        },
+        state.gateway
+    ));
+    if let Err(err) = session.request_restart() {
+        session.append_log(&format!("[网络] 自动重拨请求写入失败：{err}"));
+    }
+}
+
 /// 让 worker 在同一个提权进程里重新拨号（不重新拉起 worker，也就不会二次要密码）。
 ///
 /// 「检查网络」判定需要重拨时调它；比「断开 + 连接」少一次提权，状态也不闪成断开。

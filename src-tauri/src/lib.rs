@@ -16,6 +16,7 @@ mod clipboard;
 mod hosts;
 /// 局域网分享：UDP 组播发现 + 明文 HTTP 文件收发
 mod lanshare;
+mod netwatch;
 mod packer;
 pub mod apps;
 mod platform;
@@ -1614,6 +1615,15 @@ pub fn run() {
                 eprintln!("VPN 会话目录初始化失败: {}", err);
             }
             app.manage(vpn::commands::VpnState::new(session));
+
+            // 网络变化通知：换 Wi-Fi / 拔网线 / 断网恢复时通知订阅方。
+            // VPN 是第一个订阅者——连着的隧道在换网后必然不通，收到就自动重拨。
+            {
+                let notify_handle = app.handle().clone();
+                netwatch::start(app.handle().clone(), move |state| {
+                    vpn::commands::on_network_changed(&notify_handle, state);
+                });
+            }
 
             // 系统清理的列表缓存与扫描标记（设计 3.3）：只有进程内状态，无需落盘
             app.manage(cleaner::CleanerState::new());
