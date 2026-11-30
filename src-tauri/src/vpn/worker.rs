@@ -40,6 +40,12 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// temporarily unavailable`（实测 Windows 上是 EAGAIN）。
 const DTLS_SLOW_AFTER: Duration = Duration::from_secs(5);
 
+/// 收到 DTLS 失败信号后，再给 openconnect 这么多时间把隧道配好；仍没配好就重连一次。
+///
+/// 为什么不是「见到失败就重连」：单次丢包重传能恢复的网络会被误判，白丢一次 UDP
+/// 通道。2 秒足够让正常的重传完成，而实测这条网络上 2 秒时隧道必然还没配置。
+const DTLS_RETRY_AFTER: Duration = Duration::from_secs(2);
+
 /// worker 退出码
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_NO_REQUEST: i32 = 2;
@@ -140,6 +146,8 @@ struct Worker {
     dtls_skipped: bool,
     /// 这一趟确认 DTLS 不可用/拖慢：隧道能建，但 UDP 通道要么被拦要么超时，记下来省下次的时间
     dtls_slow: bool,
+    /// 这一趟见过 openconnect 的 DTLS 失败行（还没决定要不要重连）
+    dtls_failed_seen: bool,
     /// 认证完成（`CSTP connected`）的时刻，用来量「等 DTLS 等了多久」
     cstp_at: Option<Instant>,
 }
@@ -188,6 +196,7 @@ impl Worker {
             t0: Instant::now(),
             dtls_skipped: false,
             dtls_slow: false,
+            dtls_failed_seen: false,
             cstp_at: None,
         }
     }
@@ -305,7 +314,16 @@ impl Worker {
 
         // DTLS 握手超时（UDP 端口被拦，又没有 ICMP 回绝）：隧道照样会建，但
         // openconnect 在放弃 DTLS 之前**不会配置隧道**——这就是「认证早就完成却还要
-        // 干等十几秒」的根因。记一次，下次连接直接跳过这段。
+        // 干等十几秒」的根因。
+        //
+        // 两种文案都要认：有的网络报 `DTLS handshake timed out`，有的报
+        // `DTLS handshake failed: Resource temporarily unavailable`（实测 macOS/Windows
+        // 都是 EAGAIN）。只记「见过失败」，具体要不要重连交给主循环按耐心窗口判断。
+        if trimmed.starts_with("DTLS handshake timed out")
+            || trimmed.starts_with("DTLS handshake failed")
+        {
+            self.dtls_failed_seen = true;
+        }
         if trimmed.starts_with("DTLS handshake timed out") && !self.dtls_slow {
             self.mark_dtls_slow("握手超时");
         }
@@ -1163,6 +1181,7 @@ impl Worker {
         request.script_path = script_path.to_string_lossy().to_string();
         self.dtls_skipped = false;
         self.dtls_slow = false;
+        self.dtls_failed_seen = false;
         self.cstp_at = None;
         // 上一次在同一张网络里等 DTLS 等到超时过：这次直接关掉。
         // 现场实测这段空转要 12~20 秒，而 UDP 被拦时它永远不会成功。
@@ -1264,11 +1283,38 @@ impl Worker {
             // 不重新拉起 worker，所以不会再弹一次管理员密码（macOS osascript）。
             if self.session.take_restart_request() {
                 self.log("[隧道] 收到重新拨号请求：拆掉当前隧道后重连（沿用这个提权进程）");
+                self.mark("收到重新拨号请求");
                 let _ = child.kill();
                 let _ = child.wait();
                 self.drain_output(&rx);
                 self.cleanup_routes();
+                self.mark("旧隧道清理完成");
                 self.set_phase(VpnPhase::Connecting, "正在重新拨号");
+                return TunnelRun::Restart;
+            }
+
+            // DTLS 已经明确失败、2 秒内隧道仍没配好：不再干等十几秒，直接带
+            // `--no-dtls` 重连一次。这一趟隧道还没配置，杀掉重连几乎不花时间；
+            // 第二趟因为 `dtls_skipped` 会短路，不会形成重连死循环。
+            //
+            // 注意这里**不能**清 `dtls.state`：mark_dtls_slow 刚把它写上，正是要靠它
+            // 让下一趟加 `--no-dtls`；清了就会来回重试。
+            if should_retry_without_dtls(
+                self.dtls_failed_seen,
+                self.dtls_skipped,
+                routes_applied,
+                self.cstp_at.map(|at| at.elapsed()),
+            ) {
+                self.log(&format!(
+                    "[隧道] DTLS 握手失败，{} 秒内未配置隧道 → 改用 --no-dtls 重连一次",
+                    DTLS_RETRY_AFTER.as_secs()
+                ));
+                self.mark_dtls_slow("首次 DTLS 握手失败");
+                let _ = child.kill();
+                let _ = child.wait();
+                self.drain_output(&rx);
+                self.cleanup_routes();
+                self.set_phase(VpnPhase::Connecting, "正在改用更稳的连接方式重连");
                 return TunnelRun::Restart;
             }
 
@@ -1468,8 +1514,10 @@ impl Worker {
                         "[隧道] 第 {} 次重连（最多 {} 次）",
                         attempt, MAX_NETWORK_RESTARTS
                     ));
-                    // 给系统一点时间把新网卡的路由/DNS 稳定下来，否则刚拉起就失败
-                    thread::sleep(Duration::from_millis(800));
+                    self.mark(&format!("开始第 {} 次重连", attempt));
+                    // 换网后新网卡的路由/DNS 可能还在收敛，给一点时间；但不能等太久：
+                    // 「检查网络」是在网络已经稳定之后才点的，这 800ms 过去全白等。
+                    thread::sleep(Duration::from_millis(300));
                 }
             }
         }
@@ -1486,6 +1534,22 @@ impl Worker {
         // 脚本的 stdout 接不到管道，参数只能从 script.log 里捞
         self.ingest_script_log();
     }
+}
+
+/// 要不要在隧道配好之前放弃这一趟、改用 `--no-dtls` 重连。
+///
+/// 四个条件缺一不可：见过失败、这一趟还没跳过 DTLS、隧道还没配置完、
+/// 且距认证完成已经超过耐心窗口。
+fn should_retry_without_dtls(
+    seen_dtls_failure: bool,
+    already_skipped: bool,
+    tunnel_configured: bool,
+    since_cstp: Option<Duration>,
+) -> bool {
+    seen_dtls_failure
+        && !already_skipped
+        && !tunnel_configured
+        && since_cstp.map(|elapsed| elapsed >= DTLS_RETRY_AFTER).unwrap_or(false)
 }
 
 /// 把子进程的 stdout / stderr 变成一串行，通过 channel 交给主循环
@@ -2161,6 +2225,28 @@ mod tests {
         assert!(worker.status.tun_dev.is_empty());
         assert!(worker.status.vpn_ip.is_empty());
         assert!(!worker.script_done);
+    }
+
+    #[test]
+    fn dtls_retry_needs_failure_patience_and_unconfigured_tunnel() {
+        let waited = Some(DTLS_RETRY_AFTER);
+        // 条件齐备：见过失败、这一趟没跳过、隧道还没配好、耐心窗口已过
+        assert!(should_retry_without_dtls(true, false, false, waited));
+        // 没见过失败：不重连
+        assert!(!should_retry_without_dtls(false, false, false, waited));
+        // 这一趟已经跳过 DTLS：再重连就是死循环
+        assert!(!should_retry_without_dtls(true, true, false, waited));
+        // 隧道已经配置好了：说明 DTLS 只是慢，不该白丢
+        assert!(!should_retry_without_dtls(true, false, true, waited));
+        // 还没到耐心窗口：可能只是抖动，再等等
+        assert!(!should_retry_without_dtls(
+            true,
+            false,
+            false,
+            Some(Duration::from_millis(500))
+        ));
+        // 还没认证完成：没有可比较的时间点
+        assert!(!should_retry_without_dtls(true, false, false, None));
     }
 
     #[test]
