@@ -2,6 +2,7 @@ import { ref, computed, onMounted, onUnmounted, reactive, watch, type Ref } from
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { AppConfig, LogEntry, LogLevel } from '@/types'
+import { isDevBuild } from '@/api/app'
 import { pickDirectory } from '@/utils/dialog'
 import { nowIso, timeLabel } from '@/utils/time'
 import type {
@@ -24,6 +25,9 @@ import type { SessionOwnerView } from '@/types/vpn'
 import { BUSY_PHASES, RETIRED_RULE_KINDS } from '@/types/vpn'
 
 const RETIRED_KINDS: readonly string[] = RETIRED_RULE_KINDS
+
+/** 开发构建：日志不清空（调试时经常要回看上一次连接的输出） */
+const devBuildReady: Promise<boolean> = isDevBuild().catch(() => false)
 
 /**
  * 已下线的规则类型不参与数据面（路由注入模式没有对应的匹配能力），
@@ -334,8 +338,11 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
     if (connecting.value || phaseBusy.value) return false
     // 每次点连接都从空日志开始：上一次连接的输出只对上一次有意义，
     // 留着会让人以为这次连接也跑了那些步骤（后端 prepare() 已经删了 worker.log）。
-    logs.value = []
-    logId = 0
+    // 开发构建例外：调试时经常要对比上一次连接的输出，别把它清掉。
+    if (!(await devBuildReady)) {
+      logs.value = []
+      logId = 0
+    }
 
     connecting.value = true
     try {

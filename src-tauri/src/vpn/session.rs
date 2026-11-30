@@ -210,6 +210,12 @@ impl VpnSession {
 
     /// 准备一次新会话：换一个运行标识，并清掉上一轮的残留文件
     pub fn prepare(&self) -> Result<(), String> {
+        // 开发构建保留日志：调试时点连接还能回看上一次的输出
+        self.prepare_keeping_log(crate::is_dev_build())
+    }
+
+    /// [`Self::prepare`] 的可测版本：`keep_log` 决定是否保留 `worker.log`。
+    fn prepare_keeping_log(&self, keep_log: bool) -> Result<(), String> {
         self.ensure()?;
         self.clear_stop();
         let _ = fs::write(
@@ -221,7 +227,8 @@ impl VpnSession {
             // 连接请求里有明文密码（整块配置的加密信封不覆盖会话文件）。
             // 上一轮若在失败/强杀路径上没收干净，新会话开始前必须清掉。
             self.request_path(),
-            self.log_path(),
+            // 开发构建保留 worker.log：调试时点连接还能回看上一次的输出；
+            // 发布版仍然清掉，免得用户看到「这次连接也跑了那些步骤」的错觉。
             self.script_log_path(),
             self.mode_path(),
             self.rules_path(),
@@ -242,6 +249,9 @@ impl VpnSession {
             if path.exists() {
                 let _ = fs::remove_file(path);
             }
+        }
+        if !keep_log {
+            let _ = fs::remove_file(self.log_path());
         }
         Ok(())
     }
@@ -715,18 +725,31 @@ mod tests {
     #[test]
     fn read_log_restarts_when_session_is_recreated() {
         let session = temp_session("rerun");
-        session.prepare().unwrap();
+        session.prepare_keeping_log(false).unwrap();
         session.append_log("旧的");
         let (_, cursor) = session.read_log(&LogCursor::default());
 
         // 新会话：运行标识换掉、日志重开，而且两份文件刚好一样长，
         // 只看长度是发现不了的，必须靠运行标识
-        session.prepare().unwrap();
+        session.prepare_keeping_log(false).unwrap();
         session.append_log("新的");
         assert_eq!(session.log_path().metadata().unwrap().len(), cursor.offset);
 
         let (lines, _) = session.read_log(&cursor);
         assert_eq!(lines, vec!["新的".to_string()]);
+    }
+
+    /// 开发构建保留日志：新会话不删 worker.log，上一次的输出还在。
+    #[test]
+    fn prepare_can_keep_the_previous_log() {
+        let session = temp_session("keep-log");
+        session.prepare_keeping_log(true).unwrap();
+        session.append_log("上一次连接");
+        session.prepare_keeping_log(true).unwrap();
+        session.append_log("这一次连接");
+        let text = fs::read_to_string(session.log_path()).unwrap();
+        assert!(text.contains("上一次连接"));
+        assert!(text.contains("这一次连接"));
     }
 
     #[test]
