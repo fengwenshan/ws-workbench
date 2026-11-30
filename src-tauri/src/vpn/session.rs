@@ -64,6 +64,17 @@ pub const DTLS_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(2
 /// 管理员密码框（osascript）。重新拨号只是换一张网络，没必要重新授权。
 pub const RESTART_FILE: &str = "restart.flag";
 
+/// 「当前这个提权 worker 是谁」：`pid` + 可执行文件路径，一行两个字段。
+///
+/// 用途是**复用已经起来的 worker**：macOS 每次重新 osascript 提权都要输管理员密码，
+/// 而复用的前提是主进程能判断「还活着、是同一个程序、当前空闲」。
+pub const WORKER_INFO_FILE: &str = "worker.info";
+
+/// 让空闲的 worker 主动退出（主进程决定重新提权、或要换一份程序时）。
+///
+/// 不能靠 pid 直接杀：worker 是 root，主进程没有权限。写个标记，空闲循环自己看到就走。
+pub const WORKER_RETIRE_FILE: &str = "worker.retire";
+
 /// 见过的内网子域名（跨连接复用，见 [`VpnSession::known_subs`]）。
 pub const SUBS_FILE: &str = "dns-subs.txt";
 /// 记多少个。一个人常用的内网服务远到不了这个数；连接时每多一个就是一次 DNS 查询。
@@ -255,6 +266,7 @@ impl VpnSession {
             self.mode_path(),
             self.rules_path(),
             self.dir.join(RESTART_FILE),
+            self.dir.join(WORKER_RETIRE_FILE),
             self.alive_path(),
             self.gui_pid_path(),
             // 上一轮的归属信息必须清掉：留着会让新连接看起来还归那个实例
@@ -477,6 +489,7 @@ impl VpnSession {
             self.mode_path(),
             self.rules_path(),
             self.dir.join(RESTART_FILE),
+            self.dir.join(WORKER_RETIRE_FILE),
             self.alive_path(),
             self.owner_path(),
         ] {
@@ -567,6 +580,37 @@ impl VpnSession {
 
     pub fn clear_stop(&self) {
         let _ = fs::remove_file(self.stop_path());
+    }
+
+    /// 记下当前 worker 的 pid 与程序路径（worker 启动时写，退出时删）。
+    pub fn write_worker_info(&self, pid: u32, exe: &str) -> Result<(), String> {
+        self.ensure()?;
+        fs::write(self.dir.join(WORKER_INFO_FILE), format!("{pid}\t{exe}"))
+            .map_err(|err| format!("写 worker 信息失败：{err}"))
+    }
+
+    pub fn read_worker_info(&self) -> Option<(u32, String)> {
+        let text = fs::read_to_string(self.dir.join(WORKER_INFO_FILE)).ok()?;
+        let (pid, exe) = text.split_once('\t')?;
+        Some((pid.trim().parse().ok()?, exe.trim().to_string()))
+    }
+
+    pub fn remove_worker_info(&self) {
+        let _ = fs::remove_file(self.dir.join(WORKER_INFO_FILE));
+    }
+
+    /// 请空闲 worker 退出（不等待，调用方自己看 pid）。
+    pub fn request_worker_retire(&self) {
+        let _ = self.ensure();
+        let _ = fs::write(self.dir.join(WORKER_RETIRE_FILE), b"retire");
+    }
+
+    pub fn worker_retire_requested(&self) -> bool {
+        self.dir.join(WORKER_RETIRE_FILE).exists()
+    }
+
+    pub fn clear_worker_retire(&self) {
+        let _ = fs::remove_file(self.dir.join(WORKER_RETIRE_FILE));
     }
 
     /// 请求 worker 在同一个提权进程里重新拨号（不需要重新输密码）。
@@ -1019,6 +1063,33 @@ mod tests {
         assert!(session.dtls_blocked());
         session.clear_dtls_state();
         assert!(!session.dtls_blocked(), "清掉记录后要重新探测 DTLS");
+    }
+
+    /// worker 信息（pid + 程序路径）要能原样读回：主进程靠它判断能否复用提权进程。
+    #[test]
+    fn worker_info_round_trip() {
+        let session = temp_session("worker-info");
+        assert!(session.read_worker_info().is_none(), "初始没有记录");
+        session
+            .write_worker_info(4242, "/Applications/ws-workbench.app/Contents/MacOS/ws-workbench")
+            .unwrap();
+        let (pid, exe) = session.read_worker_info().unwrap();
+        assert_eq!(pid, 4242);
+        assert!(exe.ends_with("ws-workbench"));
+        session.remove_worker_info();
+        assert!(session.read_worker_info().is_none());
+    }
+
+    /// 「请空闲 worker 退出」是一次性标记：prepare（新会话）要清掉它，
+    /// 否则新起来的 worker 一看到就立刻退出。
+    #[test]
+    fn retire_flag_is_cleared_by_prepare() {
+        let session = temp_session("retire");
+        assert!(!session.worker_retire_requested());
+        session.request_worker_retire();
+        assert!(session.worker_retire_requested());
+        session.prepare().unwrap();
+        assert!(!session.worker_retire_requested(), "新会话不该继承退休标记");
     }
 
     /// 重新拨号请求是「一次性」的：worker 读到即删，同一请求不能触发两趟重连。

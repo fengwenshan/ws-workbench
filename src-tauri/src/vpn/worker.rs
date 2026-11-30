@@ -1621,7 +1621,7 @@ fn now() -> String {
 ///
 /// 只用于启动时的一致性告警：Windows 盘符/路径大小写不敏感，斜杠方向也可能
 /// 因来源不同而不一致；macOS/Linux 的路径大小写敏感，不能一律小写比较。
-fn same_program(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_program(a: &Path, b: &Path) -> bool {
     if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
         return false;
     }
@@ -1683,6 +1683,32 @@ pub fn run(session_dir: &Path) -> i32 {
         ));
     }
 
+    // 记下「我是谁」：主进程下次连接靠它判断能不能直接复用这个提权进程。
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = session.write_worker_info(std::process::id(), &exe.to_string_lossy());
+    }
+
+    // macOS 每次重新 osascript 提权都要输一遍管理员密码。让 worker 在两次连接之间
+    // 保持存活，主进程下次直接复用这个提权进程，就只有第一次连接会弹授权框。
+    // Windows 走计划任务，本来就不弹 UAC，多留一个 root 进程没有收益。
+    let reuse = cfg!(target_os = "macos");
+    let mut last_run = session.run_id();
+    loop {
+        let code = run_session(&session, t0);
+        if !reuse {
+            session.remove_worker_info();
+            return code;
+        }
+        if !wait_for_next_session(&session, &last_run) {
+            session.remove_worker_info();
+            return code;
+        }
+        last_run = session.run_id();
+    }
+}
+
+/// 跑一趟连接（原来的 worker 主体）。
+fn run_session(session: &VpnSession, t0: Instant) -> i32 {
     let request = match session.read_request() {
         Ok(request) => request,
         Err(e) => {
@@ -1698,7 +1724,7 @@ pub fn run(session_dir: &Path) -> i32 {
     // 全局模式崩溃现场：macOS 的 DNS 被改到 VPN DNS、标记文件还在；Windows 的
     // 半默认路由还挂在 VPN 网卡上。先还原再连，否则会把残留状态当成「用户自己配的」。
     crate::vpn::fulltunnel::restore_stale(&session);
-    let mut worker = Worker::new(session, request);
+    let mut worker = Worker::new(session.clone(), request);
     worker.t0 = t0;
     worker.mark("worker 就绪");
 
@@ -1759,6 +1785,66 @@ pub fn run(session_dir: &Path) -> i32 {
     // 同上：连接请求里有明文密码，无论从哪条分支退出都不要留盘。
     worker.session.scrub_request();
     code
+}
+
+
+/// 两次连接之间等一个新的会话请求。
+///
+/// 返回 `false` 表示该退出了：主进程没了（不能留一个 root 进程在后台干等），
+/// 或者等待本身失败。
+///
+/// 判定「有新请求」用 `run.id` 而不是 `request.json` 是否存在：主进程 `prepare()`
+/// 先换 run.id、随后才写请求，两个条件都满足才是完整的一次新会话。
+fn wait_for_next_session(session: &VpnSession, last_run: &str) -> bool {
+    // 空闲期间也占着 root，主进程一退出就必须跟着走。
+    let mut idle_ticks: u32 = 0;
+    let self_exe = std::env::current_exe().ok();
+    let mut foreign_logged = false;
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        idle_ticks += 1;
+        // 主进程要求退休（决定重新提权，或者要换一份程序）：立刻退出。
+        if session.worker_retire_requested() {
+            session.append_log("[worker] 收到退出请求，空闲 worker 结束");
+            return false;
+        }
+        if let Some(pid) = session.read_gui_pid() {
+            if !process_running(pid) {
+                session.append_log("[worker] 主进程已退出，空闲的 worker 一起退出");
+                return false;
+            }
+        }
+        // 心跳兜底：每 5 秒看一次「主进程还在续命吗」，防止 PID 复用导致误判。
+        if idle_ticks % 25 == 0 {
+            if let Some(age) = session.alive_age() {
+                if age > Duration::from_secs(10) {
+                    session.append_log("[worker] 主进程心跳已过期，空闲的 worker 一起退出");
+                    return false;
+                }
+            }
+        }
+        if session.run_id() != last_run && session.request_path().exists() {
+            // 开发版与安装版共用同一个会话目录。请求里写着发起方自己的 exe 路径，
+            // 不是我的活就不能接——否则会把另一个构建的连接跑成我这份程序的行为。
+            if let Ok(request) = session.read_request() {
+                let same = self_exe
+                    .as_deref()
+                    .map(|exe| same_program(Path::new(&request.hook_exe), exe))
+                    .unwrap_or(false);
+                if !same {
+                    if !foreign_logged {
+                        foreign_logged = true;
+                        session.append_log(
+                            "[worker] 新的会话请求来自另一个构建的程序，跳过（不接别人的活）",
+                        );
+                    }
+                    continue;
+                }
+            }
+            session.append_log("[worker] 收到新的会话请求，复用当前提权进程");
+            return true;
+        }
+    }
 }
 
 /// 把 `host:port` 形式的服务器地址解析成 IPv4 列表。

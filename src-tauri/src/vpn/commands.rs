@@ -849,7 +849,28 @@ pub async fn vpn_connect(
         exe.display(),
         session.dir.display()
     ));
-    let elevation = if elevate::is_elevated() {
+    // 先看能不能复用已经在跑的空闲 worker：macOS 上这能省掉一次管理员密码。
+    // 判定全在锁外做（要读文件、查进程表），失败就照常走提权。
+    let mut reused = false;
+    if !elevate::is_elevated() && idle_worker_reusable(&session, &exe) {
+        reused = wait_worker_picked_up(&session, Duration::from_secs(5));
+        if !reused {
+            // 同一个程序却没能接手：让它退出再重新提权，绝不留下两个 root worker
+            // 抢同一份 request.json（那会一个连接两个隧道）。
+            session.append_log("[启动] 空闲 worker 没接手这次请求，先让它退出再重新提权");
+            session.request_worker_retire();
+            std::thread::sleep(Duration::from_millis(600));
+        }
+    }
+    if reused {
+        session.append_log(
+            "[启动] 复用已在运行的提权 worker：本次不再弹出管理员授权框",
+        );
+    }
+
+    let elevation = if reused {
+        "复用已运行的 worker（未重新提权）".to_string()
+    } else if elevate::is_elevated() {
         match spawn_worker_directly(&exe, &session) {
             Ok(()) => "直接启动（当前已是管理员）".to_string(),
             Err(e) => {
@@ -1195,6 +1216,45 @@ pub fn vpn_get_snapshot(state: State<'_, VpnState>) -> VpnSnapshotPayload {
         policy_profile_id,
         owner: session_owner_view(&runtime.session),
     }
+}
+
+/// 已经有一个空闲的提权 worker 在等活干吗。
+///
+/// macOS 每次重新 `osascript` 提权都要输一遍管理员密码。worker 在两次连接之间会
+/// 保持存活（见 `worker::wait_for_next_session`），主进程这时只要把新的 request.json
+/// 写进去就会自动开始，完全不用再提权。
+///
+/// 三道校验缺一不可：pid 还活着、记下的程序路径和本次要跑的是同一个文件
+/// （开发版与安装版共用会话目录，绝不能互相复用）、且不是「已经退出但 pid 被复用」。
+fn idle_worker_reusable(session: &VpnSession, exe: &std::path::Path) -> bool {
+    let Some((pid, worker_exe)) = session.read_worker_info() else {
+        return false;
+    };
+    if !is_process_alive(pid) {
+        return false;
+    }
+    // 再和 status.json 里的 worker pid 对一次：进程表里 pid 会被复用，
+    // 但「上一次会话记录的 worker」不会莫名其妙变成别的 pid。
+    if session.read_status().map(|status| status.pid).unwrap_or(0) != pid {
+        return false;
+    }
+    crate::vpn::worker::same_program(std::path::Path::new(&worker_exe), exe)
+}
+
+/// 等空闲 worker 真正接手这次请求（阶段离开「未连接」）。
+///
+/// 复用是「写文件 + 另一个进程轮询」的异步过程，没有返回值可等。这里给 5 秒窗口：
+/// 接不上就退回原来的「重新提权」路径，宁可多输一次密码，也不能卡着连不上。
+fn wait_worker_picked_up(session: &VpnSession, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let status = session.read_status().unwrap_or_default();
+        if !matches!(status.phase, VpnPhase::Disconnected) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 /// 两次「自动重拨」之间至少隔这么久。
