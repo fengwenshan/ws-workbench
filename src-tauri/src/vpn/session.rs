@@ -112,6 +112,20 @@ pub struct VpnSession {
     pub dir: PathBuf,
 }
 
+/// 程序文件的修改时间（Unix 秒）。取不到时返回 `None`。
+///
+/// 用途：判断「复用到的 worker 是不是当前这个版本的 exe」。自动更新不改路径、
+/// 只改内容，光比路径会把旧版本还在内存里的 worker 当成可复用。
+fn exe_modified_secs(path: &std::path::Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+}
+
 impl VpnSession {
     pub fn new(dir: PathBuf) -> Self {
         VpnSession { dir }
@@ -582,17 +596,24 @@ impl VpnSession {
         let _ = fs::remove_file(self.stop_path());
     }
 
-    /// 记下当前 worker 的 pid 与程序路径（worker 启动时写，退出时删）。
+    /// 记下当前 worker 的 pid、程序路径与程序文件的修改时间。
+    ///
+    /// 修改时间不是拿来算命：自动更新之后 exe 路径不变、内容变了，只比路径会把
+    /// 旧版本还跑在内存里的 worker 当成「可复用」，于是新版本接着用旧逻辑拨号。
     pub fn write_worker_info(&self, pid: u32, exe: &str) -> Result<(), String> {
         self.ensure()?;
-        fs::write(self.dir.join(WORKER_INFO_FILE), format!("{pid}\t{exe}"))
+        let stamp = exe_modified_secs(std::path::Path::new(exe)).unwrap_or(0);
+        fs::write(self.dir.join(WORKER_INFO_FILE), format!("{pid}\t{stamp}\t{exe}"))
             .map_err(|err| format!("写 worker 信息失败：{err}"))
     }
 
-    pub fn read_worker_info(&self) -> Option<(u32, String)> {
+    pub fn read_worker_info(&self) -> Option<(u32, u64, String)> {
         let text = fs::read_to_string(self.dir.join(WORKER_INFO_FILE)).ok()?;
-        let (pid, exe) = text.split_once('\t')?;
-        Some((pid.trim().parse().ok()?, exe.trim().to_string()))
+        let mut parts = text.split('\t');
+        let pid = parts.next()?.trim().parse().ok()?;
+        let stamp = parts.next()?.trim().parse().ok()?;
+        let exe = parts.next()?.trim().to_string();
+        Some((pid, stamp, exe))
     }
 
     pub fn remove_worker_info(&self) {
@@ -1070,11 +1091,16 @@ mod tests {
     fn worker_info_round_trip() {
         let session = temp_session("worker-info");
         assert!(session.read_worker_info().is_none(), "初始没有记录");
+        // 用一个真实存在的文件当「程序文件」：修改时间要被记下来
+        let fake_exe = session.dir.join("ws-workbench");
+        fs::write(&fake_exe, b"stub").unwrap();
         session
-            .write_worker_info(4242, "/Applications/ws-workbench.app/Contents/MacOS/ws-workbench")
+            .write_worker_info(4242, &fake_exe.to_string_lossy())
             .unwrap();
-        let (pid, exe) = session.read_worker_info().unwrap();
+        let (pid, stamp, exe) = session.read_worker_info().unwrap();
         assert_eq!(pid, 4242);
+        assert!(stamp > 0, "存在的程序文件要记下修改时间");
+        assert_eq!(stamp, exe_modified_secs(&fake_exe).unwrap());
         assert!(exe.ends_with("ws-workbench"));
         session.remove_worker_info();
         assert!(session.read_worker_info().is_none());

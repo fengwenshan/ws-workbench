@@ -1227,7 +1227,7 @@ pub fn vpn_get_snapshot(state: State<'_, VpnState>) -> VpnSnapshotPayload {
 /// 三道校验缺一不可：pid 还活着、记下的程序路径和本次要跑的是同一个文件
 /// （开发版与安装版共用会话目录，绝不能互相复用）、且不是「已经退出但 pid 被复用」。
 fn idle_worker_reusable(session: &VpnSession, exe: &std::path::Path) -> bool {
-    let Some((pid, worker_exe)) = session.read_worker_info() else {
+    let Some((pid, stamp, worker_exe)) = session.read_worker_info() else {
         return false;
     };
     if !is_process_alive(pid) {
@@ -1238,7 +1238,18 @@ fn idle_worker_reusable(session: &VpnSession, exe: &std::path::Path) -> bool {
     if session.read_status().map(|status| status.pid).unwrap_or(0) != pid {
         return false;
     }
-    crate::vpn::worker::same_program(std::path::Path::new(&worker_exe), exe)
+    if !crate::vpn::worker::same_program(std::path::Path::new(&worker_exe), exe) {
+        return false;
+    }
+    // 自动更新后 exe 路径不变、内容变了：修改时间对不上就不要复用，
+    // 否则新版本会接着用旧版本还在内存里的 worker。
+    let current = std::fs::metadata(exe)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    stamp == current
 }
 
 /// 等空闲 worker 真正接手这次请求（阶段离开「未连接」）。
