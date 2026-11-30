@@ -556,11 +556,11 @@ function formatBytes(bytes: number): string {
               <span class="info-value">{{ platform.vpn_needs_admin ? '是' : '否' }}</span>
             </div>
           </div>
-          <div class="info-row">
+          <div v-if="devBuild" class="info-row">
             <span class="info-label">数据库</span>
             <span class="info-value mono">{{ storageInfo?.db_path || configPath || '—' }}</span>
           </div>
-          <div class="info-row">
+          <div v-if="devBuild" class="info-row">
             <span class="info-label">设置文件</span>
             <span class="info-value mono">{{ storageInfo?.settings_path || '—' }}</span>
           </div>

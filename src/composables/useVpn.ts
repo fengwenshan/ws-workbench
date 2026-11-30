@@ -332,6 +332,10 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
       return false
     }
     if (connecting.value || phaseBusy.value) return false
+    // 每次点连接都从空日志开始：上一次连接的输出只对上一次有意义，
+    // 留着会让人以为这次连接也跑了那些步骤（后端 prepare() 已经删了 worker.log）。
+    logs.value = []
+    logId = 0
 
     connecting.value = true
     try {

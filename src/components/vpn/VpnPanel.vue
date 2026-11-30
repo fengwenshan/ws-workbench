@@ -636,16 +636,6 @@ watch(
                 <span v-if="connectionBusy" class="btn-spinner" aria-hidden="true" />
                 {{ connectLabel }}
               </button>
-              <button
-                class="btn btn-secondary"
-                :disabled="!vpn.selectedProfile || vpn.rulesApplying || !vpn.canControl"
-                :title="readonlyOwner ? `VPN 正由「${readonlyOwner.name}」连接，只有那个窗口能改规则` : ''"
-                :aria-busy="vpn.rulesApplying"
-                @click="ruleDialogOpen = true"
-              >
-                <span v-if="vpn.rulesApplying" class="btn-spinner" aria-hidden="true" />
-                {{ vpn.rulesApplying ? '应用中…' : '规则' }}
-              </button>
               <!-- 只在连接成功后出现：未连接时没有基线可比，这里整颗按钮不渲染 -->
               <button
                 v-if="vpn.isConnected || vpn.networkBusy"
@@ -663,6 +653,16 @@ watch(
                       ? '重拨中…'
                       : '检查网络'
                 }}
+              </button>
+              <button
+                class="btn btn-secondary"
+                :disabled="!vpn.selectedProfile || vpn.rulesApplying || !vpn.canControl"
+                :title="readonlyOwner ? `VPN 正由「${readonlyOwner.name}」连接，只有那个窗口能改规则` : ''"
+                :aria-busy="vpn.rulesApplying"
+                @click="ruleDialogOpen = true"
+              >
+                <span v-if="vpn.rulesApplying" class="btn-spinner" aria-hidden="true" />
+                {{ vpn.rulesApplying ? '应用中…' : '规则' }}
               </button>
               <button class="btn btn-secondary" @click="logDrawerOpen = true">日志</button>
               <button
