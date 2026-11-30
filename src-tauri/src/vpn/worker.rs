@@ -392,8 +392,6 @@ impl Worker {
     /// 清掉「这一趟隧道」的临时状态。每次 `run_tunnel` 开头调用。
     fn reset_tunnel_state(&mut self) {
         self.script_done = false;
-        self.script_log_lines = 0;
-        self.script_log_error_logged = false;
         self.status.vpn_ip.clear();
         self.status.vpn_gateway.clear();
         self.status.tun_dev.clear();
@@ -1126,6 +1124,11 @@ impl Worker {
     }
 
     fn connect_openconnect(&mut self) -> Result<(Child, Vec<String>), String> {
+        // 上一趟的脚本回报先归档，并让增量游标归零：否则这一趟会重放上一趟的
+        // `tundev=utunN`（网卡已随隧道销毁），把路由装到不存在的设备上。
+        self.session.rotate_script_log();
+        self.script_log_lines = 0;
+        self.script_log_error_logged = false;
         self.clear_stale_server_routes();
         if !self.request.connector_path.is_empty() {
             let (version_text, version_ok) = crate::process::run_with_timeout(

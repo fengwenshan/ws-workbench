@@ -26,6 +26,8 @@ pub const REQUEST_FILE: &str = "request.json";
 pub const STATUS_FILE: &str = "status.json";
 pub const LOG_FILE: &str = "worker.log";
 pub const SCRIPT_LOG_FILE: &str = "script.log";
+/// 上一趟的脚本回报：每趟连接开始前把 `script.log` 改名到这里，供事后排查。
+pub const SCRIPT_PREV_LOG_FILE: &str = "script.prev.log";
 pub const STOP_FILE: &str = "stop.flag";
 /// 生成的 vpnc-script 与脚本日志目录
 pub const SCRIPT_DIR: &str = "script";
@@ -126,6 +128,26 @@ impl VpnSession {
 
     pub fn script_log_path(&self) -> PathBuf {
         self.dir.join(SCRIPT_LOG_FILE)
+    }
+
+    pub fn script_prev_log_path(&self) -> PathBuf {
+        self.dir.join(SCRIPT_PREV_LOG_FILE)
+    }
+
+    /// 每趟连接开始前把 `script.log` 轮转成 `script.prev.log`。
+    ///
+    /// 为什么必须轮转：worker 按行数增量读这份文件，而 macOS 的 vpnc-script 是
+    /// 一直 `>>` 追加、自己不会清。不轮转的话，重连时要么从上一次的末尾继续读
+    /// （新回报来得晚，界面一直卡在连接中），要么从头重放上一趟的 `tundev=utunN`
+    /// —— 那个网卡已经随隧道销毁，路由会装到不存在的设备上，表现为「重拨后
+    /// 显示已连接、内网全不通」。Windows 脚本自己会改名，这里统一由 worker 做，
+    /// 两个平台行为一致。
+    pub fn rotate_script_log(&self) {
+        let prev = self.script_prev_log_path();
+        let _ = fs::remove_file(&prev);
+        if self.script_log_path().exists() {
+            let _ = fs::rename(self.script_log_path(), &prev);
+        }
     }
 
     pub fn stop_path(&self) -> PathBuf {
@@ -740,6 +762,29 @@ mod tests {
 
         let (lines, _) = session.read_log(&cursor);
         assert_eq!(lines, vec!["新的".to_string()]);
+    }
+
+    /// 重连前轮转脚本日志：旧内容进 prev，本次从空文件开始。
+    #[test]
+    fn script_log_rotation_keeps_previous_run() {
+        let session = temp_session("script-rotate");
+        session.ensure().unwrap();
+        // 上一趟的回报
+        fs::write(session.script_log_path(), "WS-WORKBENCH tundev=utun4\n").unwrap();
+        session.rotate_script_log();
+        assert!(!session.script_log_path().exists(), "本次必须从空文件开始");
+        let prev = fs::read_to_string(session.script_prev_log_path()).unwrap();
+        assert!(prev.contains("utun4"));
+
+        // 本次的回报不会混进上一趟
+        fs::write(session.script_log_path(), "WS-WORKBENCH tundev=utun7\n").unwrap();
+        let prev = fs::read_to_string(session.script_prev_log_path()).unwrap();
+        assert!(prev.contains("utun4") && !prev.contains("utun7"));
+
+        // 再轮转一次：prev 只保留最近一次，旧 prev 被覆盖
+        session.rotate_script_log();
+        let prev = fs::read_to_string(session.script_prev_log_path()).unwrap();
+        assert!(prev.contains("utun7") && !prev.contains("utun4"));
     }
 
     /// 开发构建保留日志：新会话不删 worker.log，上一次的输出还在。
