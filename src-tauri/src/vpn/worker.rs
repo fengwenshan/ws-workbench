@@ -1709,13 +1709,25 @@ pub fn run(session_dir: &Path) -> i32 {
 
 /// 跑一趟连接（原来的 worker 主体）。
 fn run_session(session: &VpnSession, t0: Instant) -> i32 {
-    let request = match session.read_request() {
+    let mut request = match session.read_request() {
         Ok(request) => request,
         Err(e) => {
             session.append_log(&format!("[worker] 读取连接请求失败: {}", e));
             return EXIT_NO_REQUEST;
         }
     };
+    // 请求文件在用户可写目录里，提权 worker 不能盲信（详见 sanitize_request）
+    let dropped = sanitize_request(&mut request);
+    if !dropped.is_empty() {
+        session.append_log(&format!(
+            "[worker] 已丢弃不允许的额外参数：{}",
+            dropped.join(" ")
+        ));
+    }
+    if request.server.is_empty() {
+        session.append_log("[worker] 连接请求里的服务器地址不合法，拒绝执行");
+        return EXIT_NO_REQUEST;
+    }
 
     // 上一轮被 SIGKILL 时留下的解析器配置先清掉：macOS 是 `/etc/resolver` 文件
     // （会把内网域名指向一个没人监听的 127.0.0.1:53），Windows 是 NRPT 规则
@@ -1845,6 +1857,119 @@ fn wait_for_next_session(session: &VpnSession, last_run: &str) -> bool {
             return true;
         }
     }
+}
+
+/// 提权 worker 会从**用户可写**的会话目录读连接请求，所以必须自己再校验一遍。
+///
+/// 装了免密码助手之后，这台机器上任何能写 `request.json` 的进程都能让 root 跑一次
+/// 我们的 worker；如果请求里的参数不做限制，`--script=/tmp/evil` 就是一条现成的
+/// root 提权路径。这里只放行「连 VPN 需要的东西」：
+/// - 连接器必须是 openconnect 本体（不是任意可执行文件）；
+/// - server 必须是 `主机:端口`；
+/// - `--script` / `--config` / 证书私钥这类能执行代码或读敏感文件的参数一律丢弃。
+///
+/// 返回被丢弃的参数，调用方写进日志。
+fn sanitize_request(request: &mut VpnRequest) -> Vec<String> {
+    // 1) 连接器只能是 openconnect：路径存在、文件名对得上
+    if !request.connector_path.is_empty() {
+        let path = Path::new(&request.connector_path);
+        let ok = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            // Windows 上是 openconnect.exe
+            .map(|name| name == "openconnect" || name == "openconnect.exe")
+            .unwrap_or(false)
+            && path.is_file();
+        if !ok {
+            request.connector_path.clear();
+        }
+    }
+
+    // 2) server 形如 host:port（允许 IPv6 方括号）
+    if !server_looks_safe(&request.server) {
+        request.server.clear();
+    }
+
+    // 3) 丢掉能执行代码 / 读敏感文件的额外参数
+    let mut dropped: Vec<String> = Vec::new();
+    let kept: Vec<String> = request
+        .extra_args
+        .drain(..)
+        .filter(|arg| {
+            if extra_arg_allowed(arg) {
+                true
+            } else {
+                dropped.push(arg.clone());
+                false
+            }
+        })
+        .collect();
+    request.extra_args = kept;
+    dropped
+}
+
+/// `主机:端口` 或只有主机（openconnect 允许省略端口，默认 443）。
+/// 主机允许字母数字、点、连字符、下划线，也允许 `[IPv6]`。
+fn server_looks_safe(server: &str) -> bool {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // [IPv6] 或 [IPv6]:port
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let host_ok = !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+        if !host_ok {
+            return false;
+        }
+        return match tail.strip_prefix(':') {
+            None => tail.is_empty(),
+            Some(port) => !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()),
+        };
+    }
+    // 裸 IPv6（含多个冒号）没有端口，整串当主机
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            !host.is_empty()
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && host_chars_safe(host)
+        }
+        _ => host_chars_safe(trimmed),
+    }
+}
+
+fn host_chars_safe(host: &str) -> bool {
+    !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+}
+
+/// 额外参数白名单：只挡「能执行代码 / 读敏感文件」的开关，其余保持原样
+/// （用户可能为了兼容性加 `--no-dtls`、`--disable-ipv6` 之类）。
+fn extra_arg_allowed(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    let name = lower.split('=').next().unwrap_or("");
+    const BLOCKED: [&str; 14] = [
+        "--script",
+        "--script-tun",
+        "-s",
+        "--config",
+        "--csd-wrapper",
+        "--external-browser",
+        "--key",
+        "--certificate",
+        "--key-password",
+        "--servercert",
+        "--cafile",
+        "--pid-file",
+        "--setuid",
+        "-c",
+    ];
+    !BLOCKED.contains(&name)
 }
 
 /// 把 `host:port` 形式的服务器地址解析成 IPv4 列表。
@@ -2334,6 +2459,58 @@ mod tests {
                 .map(|path| path.to_string_lossy().to_string())
                 .unwrap_or_default(),
             created_at: String::new(),
+        }
+    }
+
+    /// 提权 worker 只能按白名单执行请求里的参数：能执行代码的开关必须被丢掉。
+    #[test]
+    fn sanitize_request_drops_code_execution_flags() {
+        let mut request = idle_request();
+        request.extra_args = vec![
+            "--no-dtls".to_string(),
+            "--script=/tmp/evil.sh".to_string(),
+            "--config=/tmp/x".to_string(),
+            "--csd-wrapper=/tmp/y".to_string(),
+            "--cafile=/tmp/z".to_string(),
+            "--disable-ipv6".to_string(),
+        ];
+        let dropped = sanitize_request(&mut request);
+        assert_eq!(
+            request.extra_args,
+            vec!["--no-dtls".to_string(), "--disable-ipv6".to_string()],
+            "只保留无害开关"
+        );
+        assert_eq!(dropped.len(), 4);
+    }
+
+    /// 连接器必须是 openconnect 本体：随便一个可执行文件不能被 root 启动。
+    #[test]
+    fn sanitize_request_rejects_foreign_connector() {
+        let mut request = idle_request();
+        request.connector_path = "/bin/sh".to_string();
+        sanitize_request(&mut request);
+        assert!(request.connector_path.is_empty(), "非 openconnect 一律清掉");
+    }
+
+    /// server 只接受 `主机:端口`，挡住带引号 / 空格 / 选项的注入。
+    #[test]
+    fn sanitize_request_validates_server() {
+        for ok in [
+            "vpn.example.com:1218",
+            "vpn.example.com",
+            "10.0.0.1:443",
+            "[::1]:1218",
+        ] {
+            assert!(server_looks_safe(ok), "{ok} 应当被接受");
+        }
+        for bad in [
+            "",
+            "vpn.example.com:",
+            "vpn.example.com:abc",
+            "--script=/tmp/x:1218",
+            "a b:1218",
+        ] {
+            assert!(!server_looks_safe(bad), "{bad} 应当被拒绝");
         }
     }
 

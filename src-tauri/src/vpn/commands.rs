@@ -517,6 +517,16 @@ pub fn vpn_setup_elevation(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 pub fn vpn_remove_elevation(app: AppHandle) -> Result<String, String> {
+    // macOS：移掉免密码助手（用一次授权框，删掉 sudoers 与脚本）
+    #[cfg(target_os = "macos")]
+    {
+        elevate::remove_helper_elevated()?;
+        if let Ok(session) = session_of(&app) {
+            session.append_log("[elevate] 已移除免密码助手，下次连接会重新询问密码");
+        }
+        return Ok("已移除免密码助手".to_string());
+    }
+    #[allow(unreachable_code)]
     if elevate::worker_task_exists() {
         if let Err(first) = elevate::delete_worker_task() {
             // 任务以 HIGHEST 权限注册，普通权限删除可能被拒绝。以前这里直接
