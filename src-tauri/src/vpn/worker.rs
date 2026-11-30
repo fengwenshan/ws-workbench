@@ -392,6 +392,11 @@ impl Worker {
     /// 清掉「这一趟隧道」的临时状态。每次 `run_tunnel` 开头调用。
     fn reset_tunnel_state(&mut self) {
         self.script_done = false;
+        // 上一趟的 openconnect 输出不能带进这一趟：`script_failure()` 会扫 tail，
+        // 残留的 "returned error" 会让下一次尝试刚起步就被判成脚本失败。
+        self.tail.clear();
+        // 上一趟的降级原因同理，否则这一趟成功接管了还会显示「未接管系统流量」。
+        self.degraded_reason = None;
         self.status.vpn_ip.clear();
         self.status.vpn_gateway.clear();
         self.status.tun_dev.clear();
