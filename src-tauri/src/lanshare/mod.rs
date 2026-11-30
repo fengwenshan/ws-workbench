@@ -861,6 +861,10 @@ impl LanShareState {
     /// 启动发现 + HTTP 服务；重复调用会先停掉旧运行时（幂等）。
     pub fn start(&self, app: &AppHandle) -> Result<(), String> {
         self.stop_runtime();
+        // 日志落到应用数据目录：退出再打开还能看到上一次的记录（面板上排障用）
+        if let Ok(dir) = app.path().app_data_dir() {
+            logs::init(&dir);
+        }
         {
             let inner = lock_inner(&self.inner);
             // 启动前把目录准备好：失败不阻断启动，接收时还会再建一次

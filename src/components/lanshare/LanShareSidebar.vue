@@ -71,6 +71,7 @@ function onKeydown(event: KeyboardEvent, item: MergedPeer) {
         </svg>
       </span>
       <h3 class="brand-name">LANLink</h3>
+      <div class="header-actions">
       <button
         class="settings-btn"
         type="button"
@@ -113,6 +114,7 @@ function onKeydown(event: KeyboardEvent, item: MergedPeer) {
           />
         </svg>
       </button>
+      </div>
     </header>
 
     <div class="list-wrap">
@@ -217,8 +219,14 @@ function onKeydown(event: KeyboardEvent, item: MergedPeer) {
   letter-spacing: 0.12em;
   color: var(--text-primary);
 }
-.settings-btn {
+.header-actions {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.settings-btn {
+  margin-left: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;

@@ -203,7 +203,7 @@ function toggleSettings() {
     <!-- LANLink 运行日志：和 VPN 共用抽屉组件，打开时每秒刷新 -->
     <LogDrawer
       v-if="logDrawerOpen"
-      title="LANLink 日志"
+      title="日志"
       :logs="lanLogs"
       empty-text="还没有日志：启动服务、发现设备、收发文件都会记在这里"
       @close="closeLogDrawer"

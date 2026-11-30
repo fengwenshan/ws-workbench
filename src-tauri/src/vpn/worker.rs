@@ -389,6 +389,21 @@ impl Worker {
         }
     }
 
+    /// 清掉「这一趟隧道」的临时状态。每次 `run_tunnel` 开头调用。
+    fn reset_tunnel_state(&mut self) {
+        self.script_done = false;
+        self.script_log_lines = 0;
+        self.script_log_error_logged = false;
+        self.status.vpn_ip.clear();
+        self.status.vpn_gateway.clear();
+        self.status.tun_dev.clear();
+        self.status.tun_index = 0;
+        self.status.mtu = 0;
+        self.status.dns.clear();
+        self.status.routes.clear();
+        self.status.ready = false;
+    }
+
     fn tunnel_ready(&self) -> bool {
         self.script_done
             && !self.status.vpn_ip.is_empty()
@@ -1179,6 +1194,11 @@ impl Worker {
     /// 返回 [`TunnelRun::Restart`] 表示「这趟不算数」：布线已经回收，
     /// 外层循环会重新拉起一次（见 [`Worker::run_openconnect`]）。
     fn run_tunnel(&mut self) -> TunnelRun {
+        // 重连（重新拨号 / 换网 / DTLS 重试）时，上一趟的隧道参数必须全部作废：
+        // `script_done` 还是 true、`tun_dev` 还是旧的 utunN，会让这一趟刚拉起
+        // openconnect 就判「隧道就绪」，拿**已经消失的旧网卡**去装路由和解析器，
+        // 结果就是重拨后看着像连上了、内网却全不通。
+        self.reset_tunnel_state();
         self.take_snapshot();
         self.mark("网络快照完成");
         // 连接超时按「这一趟」算，不看 status.started_at：重连时 started_at
@@ -2126,6 +2146,13 @@ mod tests {
         assert!(!worker.tunnel_ready());
         worker.script_done = true;
         assert!(worker.tunnel_ready());
+
+        // 重连时上一趟的参数必须作废，否则会拿已经消失的旧 utun 去装路由
+        worker.reset_tunnel_state();
+        assert!(!worker.tunnel_ready());
+        assert!(worker.status.tun_dev.is_empty());
+        assert!(worker.status.vpn_ip.is_empty());
+        assert!(!worker.script_done);
     }
 
     #[test]

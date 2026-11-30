@@ -8,10 +8,21 @@
 //! 锁里只做 push/pop，不会和业务锁交叉（调用点都在业务锁之外）。
 
 use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// 最多保留多少行；超过就丢最旧的。
 const MAX_LINES: usize = 500;
+
+/// 落盘文件：`<app_data>/lan_share.log`。重启后要能接着看上一次的日志，
+/// 纯内存做不到（用户退出再打开就空白了）。
+const LOG_FILE_NAME: &str = "lan_share.log";
+
+/// 文件超过这么大就截断重来，只保留最近一段。日志只用于现场排障，不需要长期留存。
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+
+static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 
 /// 一条日志。字段与前端 `LogEntry` 对齐，抽屉组件可以直接复用。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -40,6 +51,9 @@ fn store() -> &'static Mutex<Store> {
 }
 
 fn push(level: &'static str, message: String) {
+    let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+    append_to_file(&timestamp, level, &message);
+
     let Ok(mut guard) = store().lock() else {
         return;
     };
@@ -50,10 +64,70 @@ fn push(level: &'static str, message: String) {
     }
     guard.lines.push_back(LanLogLine {
         id,
-        timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+        timestamp,
         level,
         message,
     });
+}
+
+/// 一行写成一个制表符分隔的记录；正文里的换行压成空格，读回来才不会串行。
+fn append_to_file(timestamp: &str, level: &str, message: &str) {
+    let Some(path) = LOG_FILE.get() else {
+        return;
+    };
+    if std::fs::metadata(path)
+        .map(|meta| meta.len() >= MAX_FILE_BYTES)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::write(path, b"");
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let line = format!(
+        "{timestamp}\t{level}\t{}\n",
+        message.replace(['\r', '\n'], " ")
+    );
+    let _ = file.write_all(line.as_bytes());
+}
+
+/// 打开日志文件并把上一次的尾部读进内存。重复调用只生效一次。
+pub fn init(dir: &Path) {
+    let path = dir.join(LOG_FILE_NAME);
+    if LOG_FILE.set(path.clone()).is_err() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut guard) = store().lock() else {
+        return;
+    };
+    for line in text.lines().rev().take(MAX_LINES).collect::<Vec<_>>().into_iter().rev() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(timestamp), Some(level), Some(message)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let id = guard.next_id;
+        guard.next_id += 1;
+        guard.lines.push_back(LanLogLine {
+            id,
+            timestamp: timestamp.to_string(),
+            level: match level {
+                "warn" => "warn",
+                "error" => "error",
+                _ => "info",
+            },
+            message: message.to_string(),
+        });
+    }
 }
 
 pub fn info(message: impl Into<String>) {
@@ -72,6 +146,9 @@ pub fn error(message: impl Into<String>) {
 pub fn clear() {
     if let Ok(mut guard) = store().lock() {
         guard.lines.clear();
+    }
+    if let Some(path) = LOG_FILE.get() {
+        let _ = std::fs::write(path, b"");
     }
 }
 
