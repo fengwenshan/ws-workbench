@@ -2313,6 +2313,75 @@ mod tests {
         assert!(!worker.script_done);
     }
 
+    /// 构造一份最小请求：只用来测试「空闲 worker 怎么判断要不要接活」。
+    fn idle_request() -> VpnRequest {
+        VpnRequest {
+            conn_identity: String::new(),
+            proxy_mode: "rule".to_string(),
+            profile_id: "p".into(),
+            profile_name: "n".into(),
+            server: "127.0.0.1:1".into(),
+            username: "u".into(),
+            password: "p".into(),
+            protocol: "anyconnect".into(),
+            connector: crate::vpn::models::ConnectorKind::Auto,
+            connector_path: "x".into(),
+            rules: vec![],
+            default_policy: "DIRECT".into(),
+            extra_args: vec![],
+            script_path: "s".into(),
+            hook_exe: std::env::current_exe()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            created_at: String::new(),
+        }
+    }
+
+    /// 空闲 worker 必须能接住「主进程写了新会话」这件事（macOS 复用提权进程的核心）。
+    #[test]
+    fn idle_worker_picks_up_a_new_session() {
+        let dir = crate::test_support::TempDir::new("worker-idle-pickup");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        session.write_gui_pid(std::process::id()).unwrap();
+        session.prepare().unwrap();
+        let first_run = session.run_id();
+
+        let writer = session.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            writer.prepare().unwrap();
+            writer.write_request(&idle_request()).unwrap();
+        });
+        assert!(wait_for_next_session(&session, &first_run), "应当接住新会话");
+        handle.join().unwrap();
+    }
+
+    /// 主进程要求退休时必须退出：否则重新提权后会有两个 root worker 抢同一份请求。
+    #[test]
+    fn idle_worker_exits_when_retired() {
+        let dir = crate::test_support::TempDir::new("worker-idle-retire");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        session.write_gui_pid(std::process::id()).unwrap();
+        session.request_worker_retire();
+        assert!(!wait_for_next_session(&session, "whatever"), "收到退休请求要退出");
+    }
+
+    /// 主进程没了就不能继续占着 root。
+    #[test]
+    fn idle_worker_exits_when_main_process_is_gone() {
+        let dir = crate::test_support::TempDir::new("worker-idle-orphan");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        // 一个几乎不可能存在的 pid
+        session.write_gui_pid(4_000_000).unwrap();
+        assert!(
+            !wait_for_next_session(&session, "whatever"),
+            "主进程已退出，空闲 worker 必须一起退出"
+        );
+    }
+
     #[test]
     fn dtls_retry_needs_failure_patience_and_unconfigured_tunnel() {
         let waited = Some(DTLS_RETRY_AFTER);
