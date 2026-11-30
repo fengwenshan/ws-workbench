@@ -56,6 +56,12 @@ pub const DTLS_FILE: &str = "dtls.state";
 /// 记住「DTLS 不通」的时长。太长会在网络恢复 UDP 之后一直不用 DTLS。
 pub const DTLS_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// 「在同一个提权进程里重新拨号」请求：主进程写，worker 读到就拆掉当前隧道重连。
+///
+/// 为什么不复用断开 + 连接：那会重新拉起一个提权 worker，macOS 上等于再弹一次
+/// 管理员密码框（osascript）。重新拨号只是换一张网络，没必要重新授权。
+pub const RESTART_FILE: &str = "restart.flag";
+
 /// 见过的内网子域名（跨连接复用，见 [`VpnSession::known_subs`]）。
 pub const SUBS_FILE: &str = "dns-subs.txt";
 /// 记多少个。一个人常用的内网服务远到不了这个数；连接时每多一个就是一次 DNS 查询。
@@ -219,6 +225,7 @@ impl VpnSession {
             self.script_log_path(),
             self.mode_path(),
             self.rules_path(),
+            self.dir.join(RESTART_FILE),
             self.alive_path(),
             self.gui_pid_path(),
             // 上一轮的归属信息必须清掉：留着会让新连接看起来还归那个实例
@@ -434,6 +441,7 @@ impl VpnSession {
         for path in [
             self.mode_path(),
             self.rules_path(),
+            self.dir.join(RESTART_FILE),
             self.alive_path(),
             self.owner_path(),
         ] {
@@ -524,6 +532,23 @@ impl VpnSession {
 
     pub fn clear_stop(&self) {
         let _ = fs::remove_file(self.stop_path());
+    }
+
+    /// 请求 worker 在同一个提权进程里重新拨号（不需要重新输密码）。
+    pub fn request_restart(&self) -> Result<(), String> {
+        self.ensure()?;
+        fs::write(self.dir.join(RESTART_FILE), b"restart")
+            .map_err(|err| format!("写重新拨号请求失败：{err}"))
+    }
+
+    /// 取走一次重新拨号请求（读到即删，避免同一请求触发两趟重连）。
+    pub fn take_restart_request(&self) -> bool {
+        let path = self.dir.join(RESTART_FILE);
+        if !path.exists() {
+            return false;
+        }
+        let _ = fs::remove_file(&path);
+        true
     }
 
     /// 连接结束后清掉明文密码
@@ -923,6 +948,16 @@ mod tests {
         assert!(session.dtls_blocked());
         session.clear_dtls_state();
         assert!(!session.dtls_blocked(), "清掉记录后要重新探测 DTLS");
+    }
+
+    /// 重新拨号请求是「一次性」的：worker 读到即删，同一请求不能触发两趟重连。
+    #[test]
+    fn restart_request_is_one_shot() {
+        let session = temp_session("restart");
+        assert!(!session.take_restart_request(), "初始没有请求");
+        session.request_restart().unwrap();
+        assert!(session.take_restart_request(), "第一次要读到");
+        assert!(!session.take_restart_request(), "读到即删，不能重复触发");
     }
 
     #[test]

@@ -52,12 +52,10 @@ const MAX_NETWORK_RESTARTS: u32 = 3;
 enum TunnelRun {
     /// 正常收尾：退出码原样交给进程
     Exited(i32),
-    /// 换网导致这趟隧道不成立：布线已回收，外层按新出口重连。
+    /// 这趟隧道不成立（重新拨号请求 / DTLS 首连接重试）：布线已回收，外层重连一趟。
     ///
-    /// 后台换网检测已经移除（见 2026-11-29-vpn-manual-network-check-design.md），
-    /// 目前没有生产者；紧接着的 DTLS 首连接重试会用它，见
-    /// 2026-11-29-vpn-dtls-first-connect-design.md。
-    #[allow(dead_code)]
+    /// 生产者：`run_tunnel` 里读取 `restart.flag` 的分支（「检查网络」判定要重拨时）；
+    /// DTLS 首连接重试会复用同一条路径，见 2026-11-29-vpn-dtls-first-connect-design.md。
     Restart,
 }
 
@@ -1234,6 +1232,18 @@ impl Worker {
                 break;
             }
 
+            // 「检查网络」判定要重拨时，主进程写这个标记。在同一个提权进程里重连，
+            // 不重新拉起 worker，所以不会再弹一次管理员密码（macOS osascript）。
+            if self.session.take_restart_request() {
+                self.log("[隧道] 收到重新拨号请求：拆掉当前隧道后重连（沿用这个提权进程）");
+                let _ = child.kill();
+                let _ = child.wait();
+                self.drain_output(&rx);
+                self.cleanup_routes();
+                self.set_phase(VpnPhase::Connecting, "正在重新拨号");
+                return TunnelRun::Restart;
+            }
+
             // 脚本没跑起来 -> 网卡参数永远拿不到 -> 没必要白等到 120s 超时。
             // 这条分支是界面上「点了连接后一直转圈、过一分钟才失败」的根治办法。
             if !routes_applied {
@@ -1427,7 +1437,7 @@ impl Worker {
                         ));
                     }
                     self.log(&format!(
-                        "[网络] 第 {} 次重连（最多 {} 次）",
+                        "[隧道] 第 {} 次重连（最多 {} 次）",
                         attempt, MAX_NETWORK_RESTARTS
                     ));
                     // 给系统一点时间把新网卡的路由/DNS 稳定下来，否则刚拉起就失败

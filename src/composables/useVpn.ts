@@ -434,16 +434,12 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
         pushLog('info', '连接已断开，跳过重拨')
         return result
       }
-      // 拨「当前生效的配置」：检查比对的是隧道里的服务端，用户可能已经切了选中项
-      const activeId = policyProfileId.value || status.value.profile_id
-      const target =
-        profiles.value.find((p) => p.id === activeId) ??
-        profiles.value.find((p) => p.id === status.value.profile_id) ??
-        selectedProfile.value
+      // 交给 worker 在同一个提权进程里重连：不需要重新授权（macOS 不会再弹密码框），
+      // 也避免「断开 + 连接」把状态闪成断开、或拨到用户刚切换的另一个配置。
       networkDialing.value = true
-      await disconnect()
-      const ok = await connect(target)
-      if (!ok) throw new Error('重拨失败，请查看日志后手动重试')
+      await invoke('vpn_request_reconnect')
+      await waitForConnectOutcome()
+      if (!isConnected.value) throw new Error('重拨失败，请查看日志后手动重试')
       return result
     } finally {
       networkDialing.value = false

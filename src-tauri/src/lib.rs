@@ -1465,6 +1465,7 @@ pub fn run() {
             vpn::commands::vpn_disconnect,
             vpn::commands::vpn_get_snapshot,
             vpn::commands::vpn_check_network,
+            vpn::commands::vpn_request_reconnect,
             vpn::commands::vpn_read_logs,
             vpn::commands::vpn_clear_logs,
             vpn::commands::vpn_open_session_dir,

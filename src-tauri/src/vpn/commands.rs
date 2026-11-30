@@ -1197,6 +1197,22 @@ pub fn vpn_get_snapshot(state: State<'_, VpnState>) -> VpnSnapshotPayload {
     }
 }
 
+/// 让 worker 在同一个提权进程里重新拨号（不重新拉起 worker，也就不会二次要密码）。
+///
+/// 「检查网络」判定需要重拨时调它；比「断开 + 连接」少一次提权，状态也不闪成断开。
+#[tauri::command]
+pub fn vpn_request_reconnect(state: State<'_, VpnState>) -> Result<(), String> {
+    let session = {
+        let runtime = state.0.lock().map_err(|_| "内部状态锁定失败".to_string())?;
+        runtime.session.clone()
+    };
+    ensure_can_control(&session)?;
+    if status_after_liveness(&session).phase != VpnPhase::Connected {
+        return Err("VPN 未连接，无法重新拨号".to_string());
+    }
+    session.request_restart()
+}
+
 /// 「检查网络」的结果（见 docs/superpowers/specs/2026-11-29-vpn-manual-network-check-design.md）
 #[derive(serde::Serialize)]
 pub struct NetworkCheck {
