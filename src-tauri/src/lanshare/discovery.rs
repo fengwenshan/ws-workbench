@@ -218,6 +218,10 @@ fn run(
                     .map(|at| at.elapsed() >= Duration::from_secs(1))
                     .unwrap_or(true);
                 if update.changed {
+                    super::logs::info(format!(
+                        "发现设备 {}（{}）",
+                        announce.alias, announce.addresses.join(", ")
+                    ));
                     // 挨个探测它的地址，把连得上的那个写进 peer 表（开 VPN 时来源地址常常连不上）
                     let resolved =
                         resolve_peer_address(&inner, app.as_ref(), &announce.fingerprint);

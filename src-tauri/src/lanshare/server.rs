@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::AppHandle;
 
+use super::logs;
 use super::protocol::{
     self, read_json_body, read_request_head, ChatRequest, ChatResponse, ErrorResponse, FileToken,
     InfoResponse, PrepareUploadRequest, PrepareUploadResponse, RequestHead, SenderInfo,
@@ -93,6 +94,7 @@ impl HttpServer {
                 }
             }
         });
+        logs::info(format!("HTTP 服务已启动：0.0.0.0:{port}"));
         Ok(Self {
             port,
             stop,
@@ -103,6 +105,7 @@ impl HttpServer {
 
 impl Drop for HttpServer {
     fn drop(&mut self) {
+        logs::info("HTTP 服务已停止");
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -186,8 +189,18 @@ fn handle_connection(
         _ => Err((404, "接口不存在".to_string())),
     };
 
-    if let Err((status, message)) = result {
-        let _ = write_json(reader.get_mut(), status, &ErrorResponse::new(message));
+    match &result {
+        Ok(()) => logs::info(format!(
+            "{} {} ← {}",
+            head.method, head.path, source.ip()
+        )),
+        Err((status, message)) => {
+            logs::warn(format!(
+                "{} {} ← {} 失败 {}：{}",
+                head.method, head.path, source.ip(), status, message
+            ));
+            let _ = write_json(reader.get_mut(), *status, &ErrorResponse::new(message.clone()));
+        }
     }
 }
 

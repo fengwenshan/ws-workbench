@@ -15,6 +15,7 @@
 pub(crate) mod chat_store;
 pub(crate) mod client;
 pub(crate) mod discovery;
+pub(crate) mod logs;
 pub(crate) mod identity;
 pub(crate) mod outbox;
 pub(crate) mod protocol;
@@ -1057,6 +1058,12 @@ impl LanShareState {
                 .ok_or_else(|| "设备不在线或已离线".to_string())?
         };
         let transfer_id = uuid::Uuid::new_v4().to_string();
+        logs::info(format!(
+            "发送 {} 个文件给 {}（{}）",
+            files.len(),
+            peer.alias,
+            peer.ip
+        ));
         let now = unix_millis();
         let message_ids: Vec<String> = files
             .iter()

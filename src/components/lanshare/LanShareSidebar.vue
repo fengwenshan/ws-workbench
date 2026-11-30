@@ -26,6 +26,8 @@ const emit = defineEmits<{
   /** 右键列表项：打开会话管理菜单（x/y 是鼠标位置，菜单用 fixed 定位跟随） */
   'context-menu': [item: MergedPeer, x: number, y: number]
   'open-settings': []
+  /** 页头「日志」：打开 LANLink 运行日志抽屉 */
+  'open-logs': []
 }>()
 
 /** 显示名：本机备注优先于设备名（设计 §2.3），备注只在本机显示 */
@@ -69,6 +71,25 @@ function onKeydown(event: KeyboardEvent, item: MergedPeer) {
         </svg>
       </span>
       <h3 class="brand-name">LANLink</h3>
+      <button
+        class="settings-btn"
+        type="button"
+        title="日志"
+        aria-label="日志"
+        @click="emit('open-logs')"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.7"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M4 6h16M4 12h16M4 18h10" />
+        </svg>
+      </button>
       <button
         class="settings-btn"
         :class="{ active: settingsActive }"
