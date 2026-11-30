@@ -339,6 +339,10 @@ pub struct VpnStatus {
     /// 隧道内网网关
     #[serde(default)]
     pub vpn_gateway: String,
+    /// 服务端下发的隧道掩码（`255.255.252.0`）。用来算「VPN 地址池」网段：
+    /// 池里的对端要靠它才能被回包（见 `split::pool_cidr`）。
+    #[serde(default)]
+    pub vpn_mask: String,
     /// 服务端下发的 DNS
     #[serde(default)]
     pub dns: Vec<String>,
@@ -390,6 +394,7 @@ impl Default for VpnStatus {
             applied_mode: String::new(),
             vpn_ip: String::new(),
             vpn_gateway: String::new(),
+            vpn_mask: String::new(),
             dns: Vec::new(),
             mtu: 0,
             routes: Vec::new(),

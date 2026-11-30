@@ -781,6 +781,7 @@ impl SplitTunnel {
         snapshot: &super::models::NetworkSnapshot,
         memo: DnsMemo,
         plan: SplitPlan,
+        pool_cidr: Option<String>,
     ) -> Result<Self, String> {
         if plan.domains.is_empty() && plan.ip_rules.is_empty() {
             return Err(
@@ -810,7 +811,19 @@ impl SplitTunnel {
         if needs_dns && vpn_dns.is_empty() {
             return Err("服务端没有下发 DNS 地址，内网域名无法解析".to_string());
         }
-        let ip_plan = ip_route_plan(&plan, snapshot, server_ips, vpn_dns);
+        let mut ip_plan = ip_route_plan(&plan, snapshot, server_ips, vpn_dns);
+        // VPN 地址池（隧道自己的网段）必须整体走隧道：同一隧道里的对端要能 ping 通
+        // 我们，回包就得从隧道出去。漏了这条时，请求进得来、回包走物理网卡丢掉，
+        // 现场表现就是「同事 ping 不通我，换 Cisco 客户端就行」。
+        if let Some(pool) = pool_cidr {
+            if !ip_plan.tunnel.iter().any(|cidr| cidr == &pool) {
+                session.append_log(&format!(
+                    "[分流] VPN 地址池 {} → 隧道 {}（同隧道对端要能回包）",
+                    pool, tun_dev
+                ));
+                ip_plan.tunnel.push(pool);
+            }
+        }
         for note in &ip_plan.notes {
             session.append_log(&format!("[分流] {}", note));
         }
@@ -2029,6 +2042,28 @@ fn inject_ips(
     }
 }
 
+/// 由隧道地址 + 掩码算出「VPN 地址池」网段（CIDR）。
+///
+/// 服务端下发 `ip4=192.168.137.39 mask=255.255.252.0` 时，池子是
+/// `192.168.136.0/22`：同一隧道里的其他客户端都落在这个网段里。
+/// 掩码不合法、不是连续掩码、或算出来是 0.0.0.0/0 时返回 `None`——
+/// 宁可少一条路由，也不能把默认路由抢进隧道。
+pub(crate) fn pool_cidr(ip: &str, mask: &str) -> Option<String> {
+    let ip: Ipv4Addr = ip.trim().parse().ok()?;
+    let mask: Ipv4Addr = mask.trim().parse().ok()?;
+    let bits = u32::from(mask);
+    let prefix = bits.leading_ones();
+    // 必须是连续掩码：0b111..1100..0
+    if bits << prefix != 0 || prefix == 0 {
+        return None;
+    }
+    let network = Ipv4Addr::from(u32::from(ip) & bits);
+    if network.is_unspecified() {
+        return None;
+    }
+    Some(format!("{network}/{prefix}"))
+}
+
 /// 解析出来的地址能不能装 `/32` 隧道路由。
 ///
 /// 除了不可路由的地址，还要排掉 VPN 服务器自己的公网 IP：给服务器 IP 装上隧道
@@ -2792,6 +2827,25 @@ mod tests {
         assert!(covered_by_rules(&rules, "hlwapi.example.com"));
         assert!(!covered_by_rules(&rules, "www.baidu.com"));
         assert!(!covered_by_rules(&rules, "notexample.com"));
+    }
+
+    /// 地址池：由 ip + mask 算出网段，非法掩码一律不注入。
+    #[test]
+    fn pool_cidr_from_ip_and_mask() {
+        assert_eq!(
+            pool_cidr("192.168.137.39", "255.255.252.0").as_deref(),
+            Some("192.168.136.0/22")
+        );
+        assert_eq!(
+            pool_cidr("10.8.0.6", "255.255.255.0").as_deref(),
+            Some("10.8.0.0/24")
+        );
+        // 非连续掩码 / 全零掩码 / 非法输入：不注入，绝不抢默认路由
+        assert_eq!(pool_cidr("192.168.1.5", "255.0.255.0"), None);
+        assert_eq!(pool_cidr("192.168.1.5", "0.0.0.0"), None);
+        assert_eq!(pool_cidr("", "255.255.255.0"), None);
+        assert_eq!(pool_cidr("192.168.1.5", ""), None);
+        assert_eq!(pool_cidr("not-an-ip", "255.255.255.0"), None);
     }
 
     #[test]

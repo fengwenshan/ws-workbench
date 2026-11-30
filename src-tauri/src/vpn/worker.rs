@@ -347,7 +347,11 @@ impl Worker {
                 "tundev" => self.status.tun_dev = value,
                 "ip4" => self.status.vpn_ip = value,
                 "mask" => {
-                    self.status.vpn_gateway = tunnel_next_hop(&self.status.vpn_ip, &value)
+                    // 网关按掩码算；掩码本身也要留着——VPN 地址池（同隧道对端）
+                    // 要靠它算成一个网段整体注入隧道，否则同事 ping 得到请求、
+                    // 回包却从物理网卡出去（现场：Cisco 能通、我们不通）。
+                    self.status.vpn_gateway = tunnel_next_hop(&self.status.vpn_ip, &value);
+                    self.status.vpn_mask = value;
                 }
                 "mtu" => self.status.mtu = value.parse().unwrap_or(0),
                 "dns" => {
@@ -850,6 +854,9 @@ impl Worker {
             .iter()
             .filter_map(|ip| ip.trim().parse().ok())
             .collect();
+        // VPN 地址池：同隧道里的其他客户端都落在这个网段，必须整体走隧道，
+        // 否则它们 ping 我们的回包会从物理网卡出去（Cisco 客户端会自动装这条）。
+        let pool = crate::vpn::split::pool_cidr(&self.status.vpn_ip, &self.status.vpn_mask);
         match crate::vpn::split::SplitTunnel::apply(
             &self.session,
             &tun_dev,
@@ -859,6 +866,7 @@ impl Worker {
             &self.snapshot,
             self.memo.clone(),
             plan,
+            pool,
         ) {
             Ok(split) => {
                 self.log(&format!(
