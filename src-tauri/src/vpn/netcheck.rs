@@ -10,7 +10,7 @@
 
 use super::models::NetworkSnapshot;
 use super::route;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -133,6 +133,47 @@ pub fn current_exit() -> NetworkSnapshot {
         route::apply_physical_exit(&mut snapshot, &physical);
     }
     snapshot
+}
+
+/// 通过隧道向 VPN DNS 发一条 A 查询，验证「隧道真的能把包送出去」。
+///
+/// 为什么不能只探服务器端口：`vpn.risencn.com:1218` 从物理网络也能连上，
+/// 合盖唤醒 / 同名 AP / 服务端静默踢线时隧道已经半死，TCP 探活照样通，
+/// 结果就是「判正常、不重拨」，而这恰恰是最需要重拨的场景。
+/// VPN DNS 的 `/32` 是装进隧道的，查询走隧道；隧道死了就收不到应答。
+pub fn probe_tunnel_dns(server: &str, timeout: Duration) -> ProbeOutcome {
+    use std::net::UdpSocket;
+
+    let Ok(ip) = server.trim().parse::<Ipv4Addr>() else {
+        return ProbeOutcome::Unresolved;
+    };
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return ProbeOutcome::Unresolved;
+    };
+    let _ = socket.set_read_timeout(Some(timeout));
+    let id = std::process::id() as u16 ^ 0x5A5A;
+    let Some(query) = super::dns_client::build_query("www.example.com", id) else {
+        return ProbeOutcome::Unresolved;
+    };
+    if socket.send_to(&query, (ip, 53)).is_err() {
+        return ProbeOutcome::Unreachable;
+    }
+    let mut buf = [0u8; 1500];
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return ProbeOutcome::Unreachable;
+        }
+        let _ = socket.set_read_timeout(Some(remaining));
+        match socket.recv_from(&mut buf) {
+            Ok((len, _)) if super::dns_client::is_response_to(&buf[..len], id) => {
+                return ProbeOutcome::Reachable;
+            }
+            Ok(_) => continue,
+            Err(_) => return ProbeOutcome::Unreachable,
+        }
+    }
 }
 
 /// 对这次连接实际使用的 server（形如 `vpn.example.com:1218`）做一次 TCP 探活。

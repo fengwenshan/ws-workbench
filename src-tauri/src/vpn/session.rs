@@ -251,7 +251,10 @@ impl VpnSession {
             }
         }
         if !keep_log {
-            let _ = fs::remove_file(self.log_path());
+            // 轮转而不是删除：现场经常是「重拨坏了 → 用户手动断开重连 → 证据被下一次
+            // prepare 抹掉」。留一份 worker.prev.log，事后还能查到那次重拨发生了什么。
+            let prev = self.dir.join("worker.prev.log");
+            let _ = fs::rename(self.log_path(), &prev);
         }
         Ok(())
     }
@@ -729,11 +732,11 @@ mod tests {
         session.append_log("旧的");
         let (_, cursor) = session.read_log(&LogCursor::default());
 
-        // 新会话：运行标识换掉、日志重开，而且两份文件刚好一样长，
-        // 只看长度是发现不了的，必须靠运行标识
+        // 新会话：运行标识换掉、旧日志轮转到 worker.prev.log（保留排障证据）
         session.prepare_keeping_log(false).unwrap();
+        let prev = fs::read_to_string(session.dir.join("worker.prev.log")).unwrap();
+        assert!(prev.contains("旧的"));
         session.append_log("新的");
-        assert_eq!(session.log_path().metadata().unwrap().len(), cursor.offset);
 
         let (lines, _) = session.read_log(&cursor);
         assert_eq!(lines, vec!["新的".to_string()]);

@@ -1282,13 +1282,29 @@ pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, Str
     }
 
     // 网络变了就不必再探活：结论已经是「要重拨」，多一次连接只会拖慢响应。
-    let probe = if changed {
+    //
+    // 探活优先走隧道：对 VPN DNS 发一条查询（它的 /32 装在隧道里）。只探服务器端口
+    // 是不够的——服务器从物理网络永远连得上，合盖唤醒 / 同名 AP / 服务端踢线时
+    // 隧道已经半死，TCP 探活照样通，于是「判正常、不重拨」，正好漏掉最该重拨的场景。
+    let mut detail = String::new();
+    let probe_outcome = if changed {
         None
+    } else if status.applied_mode == "direct" {
+        detail = "直连模式，不做隧道探活".to_string();
+        None
+    } else if let Some(dns) = status.dns.first() {
+        let outcome = netcheck::probe_tunnel_dns(dns, NETWORK_PROBE_TIMEOUT);
+        if outcome != netcheck::ProbeOutcome::Reachable {
+            detail = format!("隧道内 DNS {dns} 无应答");
+        }
+        Some(outcome)
     } else {
-        Some(netcheck::probe_server(&server, NETWORK_PROBE_TIMEOUT))
+        // 没有 VPN DNS（服务端没下发）：退回探服务器端口，聊胜于无。
+        let report = netcheck::probe_server(&server, NETWORK_PROBE_TIMEOUT);
+        detail = report.detail;
+        Some(report.outcome)
     };
-    let outcome = probe.as_ref().map(|report| report.outcome);
-    let (should_redial, reason) = netcheck::decide(changed, outcome);
+    let (should_redial, reason) = netcheck::decide(changed, probe_outcome);
     // 没有基线就是根本没比对过，不能说成「网络未变化」。但探活失败要重拨时，
     // decide 的结论和原因也必须留在日志里，不能被这句覆盖掉。
     let mut reason = if before.is_none() {
@@ -1303,21 +1319,26 @@ pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, Str
     } else {
         reason.to_string()
     };
-    // 探活的失败原因（解析超时 / 连接被拒 / 地址非法）要进日志，否则现场只看到
-    // 一句「隧道探活失败」，不知道该查 DNS 还是查服务器。`decide` 的文案本身带
-    // 括号，这里用分号拼接，避免出现嵌套括号。
-    let detail = probe
-        .as_ref()
-        .map(|report| report.detail.as_str())
-        .unwrap_or("");
+    // 探活的失败原因（隧道内无应答 / 解析超时 / 连接被拒 / 地址非法）要进日志，
+    // 否则现场只看到一句「隧道探活失败」，不知道该查 DNS 还是查服务器。
+    // `decide` 的文案本身带括号，这里用分号拼接，避免出现嵌套括号。
     if !detail.is_empty() {
         reason.push('；');
-        reason.push_str(detail);
+        reason.push_str(&detail);
     }
+    // 判定结果写进 worker.log：出问题时用户往往会「断开再连」，
+    // 那次连接会把日志轮转成 worker.prev.log，但至少这次判定留在了历史里。
+    session.append_log(&format!(
+        "[检查网络] {}（出口 {} via {}，拨号={}）",
+        reason,
+        after.default_if_alias,
+        after.default_gateway,
+        if should_redial { "是" } else { "否" }
+    ));
     Ok(NetworkCheck {
         changed,
         // 未知（Unresolved）不能压成「不通」：界面会据此报隧道挂了。
-        healthy: probe.as_ref().and_then(|report| match report.outcome {
+        healthy: probe_outcome.and_then(|outcome| match outcome {
             netcheck::ProbeOutcome::Reachable => Some(true),
             netcheck::ProbeOutcome::Unreachable => Some(false),
             netcheck::ProbeOutcome::Unresolved => None,
