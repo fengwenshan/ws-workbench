@@ -9,11 +9,11 @@
     },
     "darwin-aarch64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVE0rL3NzZVMwbkNXc1hDaHMwUFBObDk1Rm4zUlZCQlpjVXV0QjgwR2dTNDZYOWMxSzJmQVRoR0UyNGthMmlIYjBYc05vRTJlZDdCalZINjdJVEdObldHK2xHYjhVUkF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDk3ODgwCWZpbGU6d3Mtd29ya2JlbmNoLmFwcC50YXIuZ3oJdmVyc2lvbjoxLjAuMjcKeWVySVh0SWpSYlBxc0dtcnlMNkVWd09ZaFRPanY5L3dmc0ZTa3RiUldTSThPUjVmUm9GMXR1SWM2TGJYcHViUVhiUnJjWkcvR1VjaFhsRnNMVk1zRFE9PQo=",
-      "url": "https://github.com/fengwenshan/ws-workbench/releases/download/v1.0.27/ws-workbench_aarch64.app.tar.gz"
+      "url": "https://gitee.com/feng_wenshan/ws-workbench/releases/download/v1.0.27/ws-workbench_aarch64.app.tar.gz"
     },
     "darwin-x86_64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSVE0rL3NzZVMwbkZ4ejJ0aFQrS0ZlVk1tcHFmZzh4djU4Q1ZEc2FBaExZTFlvdjVNdXNCWEpZVHdjVDJOZkdDTFpVYTF0NzFrYWRuNGljUUx3YzdobmhJM0pZRzdZVGdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDk3NzUxCWZpbGU6d3Mtd29ya2JlbmNoLmFwcC50YXIuZ3oJdmVyc2lvbjoxLjAuMjcKaXhMdXdyTnJjdWg2TDZjMmpnblZpaFljZU5CWk92U0N2bjBuVk1teUNDeEFkUm1FWFJ3NHhjaCsyS0J6eWdFa0pIVDYvMks0S1BENDZFNy9ZK3MxQ0E9PQo=",
-      "url": "https://github.com/fengwenshan/ws-workbench/releases/download/v1.0.27/ws-workbench_x86_64.app.tar.gz"
+      "url": "https://gitee.com/feng_wenshan/ws-workbench/releases/download/v1.0.27/ws-workbench_x86_64.app.tar.gz"
     }
   }
 }
