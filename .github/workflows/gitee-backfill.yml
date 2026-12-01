@@ -1,8 +1,9 @@
 name: Gitee Backfill
 
 # 手动补镜像：把「当前 main 清单对应的那个版本」从 GitHub 发行版再走一遍 Gitee 镜像，
-# 并把两份清单里这些平台的下载地址改成 Gitee。补的是 Windows 的 setup.exe 与手工
-# 安装包（dmg / msi）；macOS 的 .app.tar.gz 正式版不上传 Gitee，这里同样不补。
+# 并把两份清单里这些平台的下载地址改成 Gitee。补的是三个平台的更新载荷（setup.exe、
+# 两个 .app.tar.gz）和手工安装包（dmg / msi）：清单里只要还留一条 GitHub 地址，
+# 国内用户就可能卡在下载更新这一步。
 #
 # 用途：某个版本已经发布、但当时还没接 Gitee（或者 gitee-sync 失败过）时，
 # 用它在 Actions 页面点一下补传，已经在用旧版本的老客户端下次检查更新
@@ -41,6 +42,7 @@ jobs:
           mkdir -p release-assets
           gh release download "$TAG" \
             --pattern "ws-workbench-setup.exe" \
+            --pattern "*.app.tar.gz" \
             --pattern "*.dmg" \
             --pattern "*.msi" \
             --dir release-assets --clobber

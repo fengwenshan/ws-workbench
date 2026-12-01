@@ -112,10 +112,11 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=
 没有同名发行版才构建，构建时通过 `tauri build --config` 注入，不改源文件。发布流程：
 push `main` → preflight 判断 → 构建（含更新签名）→ 上传安装包到 GitHub 发行版并打
 `v<version>` tag → 合并生成本平台的 `updates/latest.json` 条目并提交回 `main`（带
-`[skip ci]`）→ 串行跑一次 Gitee 镜像（`gitee-sync` job），把 Windows 的更新载荷和手工安装包
+`[skip ci]`）→ 串行跑一次 Gitee 镜像（`gitee-sync` job），把三个平台的更新载荷和手工安装包
 传到 Gitee 发行版，并把清单里这些平台的下载地址换成 Gitee。客户端先从 Gitee 读清单，
-读不到再用 GitHub 清单兜底。macOS 的两个 `.app.tar.gz` 不上传 Gitee，清单里 darwin
-两条仍是 GitHub 地址（见下面「Gitee 镜像」）。
+读不到再用 GitHub 清单兜底。三个平台的更新载荷都走 Gitee——GitHub 的
+`releases/download` 在国内经常连不上，清单里留一条 GitHub 地址，相应平台的客户端就会卡在
+下载更新这一步（见下面「Gitee 镜像」）。
 
 ```bash
 # 改 src-tauri/tauri.conf.json 的 version，提交后：
@@ -140,7 +141,7 @@ macOS 两个架构都在 `macos-latest`（arm64）上跑，Intel 版用 `--targe
 
 两个构建 job 会同时改 `updates/latest.json`，脚本用「快进到远端最新 → 以远端为基线合并本平台条目 → 推送被拒就撤销重试」来避免互相覆盖。CI 自己推回 `main` 的清单提交带 `[skip ci]`，且 preflight 判断该版本已发布就跳过构建，不会自触发。
 
-三个构建 job 之后还有一个串行的 `gitee-sync` job（`needs: [preflight, macos, windows]`）：`scripts/gitee-sync.mjs` 把**Windows 的更新载荷（`setup.exe`）和手工安装包（两个 dmg + msi）**传到 Gitee 同名 tag 的发行版，再把 Gitee 仓库里和 GitHub `main` 上的两份 `updates/latest.json` 里这些平台的下载地址改成 Gitee。macOS 的两个 `.app.tar.gz` 是自动更新载荷里最大的两个包，正式版**不再上传 Gitee**（`PLATFORMS` 里 `mirrorStable: false`）：清单里 `darwin-aarch64` / `darwin-x86_64` 保留 GitHub 地址，macOS 客户端照旧能更新，只是走 GitHub。dmg / msi 不在更新清单里，只是给国内用户手动下载安装用，缺了只告警、不影响发版。它需要：
+三个构建 job 之后还有一个串行的 `gitee-sync` job（`needs: [preflight, macos, windows]`）：`scripts/gitee-sync.mjs` 把**三个平台的更新载荷（`setup.exe` 与两个 `.app.tar.gz`）和手工安装包（两个 dmg + msi）**传到 Gitee 同名 tag 的发行版，再把 Gitee 仓库里和 GitHub `main` 上的两份 `updates/latest.json` 里这些平台的下载地址改成 Gitee。macOS 的 `.app.tar.gz` 同样上传：GitHub 的 `releases/download` 在国内经常连不上，清单里留一条 GitHub 地址，macOS 客户端就会卡在「下载更新」不动——省 Gitee 附件容量换不来这种可用性（`PLATFORMS` 的 `mirrorStable` 仍保留，留给以后真的需要单独摘掉某条载荷时用）。dmg / msi 不在更新清单里，只是给国内用户手动下载安装用，缺了只告警、不影响发版。它需要：
 
 - 仓库密钥 `GITEE_TOKEN`：Gitee → 设置 → 私人令牌，勾选 `projects`（仓库读写）权限
 - 一个**公开**的 Gitee 仓库：默认 `feng_wenshan/ws-workbench`，可用仓库变量 `GITEE_REPO` 覆盖；清单分支默认取仓库的默认分支（Gitee 新建仓库默认是 `master`），可用 `GITEE_BRANCH` 覆盖。**客户端端点里的分支名必须和它一致**
@@ -151,7 +152,7 @@ Gitee 仓库只需要建好、勾选「使用 Readme 文件初始化」保证默
 > （链接形如 `/archive/refs/tags/<tag>.zip`），不是镜像脚本上传的附件，Gitee API 也没有
 > 关掉它的开关。Gitee 仓库里只有清单和 README，所以那两个包本身很小，可以忽略。
 
-还没配好 Gitee 时发布不受影响：Gitee 那一步会失败（GitHub 侧照旧）。配好之后可以在 Actions 里手动跑一次 **Gitee Backfill**（`.github/workflows/gitee-backfill.yml`，`workflow_dispatch`）：它按当前 `updates/latest.json` 的版本从 GitHub 发行版下载 `setup.exe` 与手工安装包补传 Gitee（加 `--skip-existing`，已经传好的附件按大小跳过），并把清单里这些平台的地址改成 Gitee——已经在用旧版本的 Windows 客户端下次检查更新就能直接从 Gitee 下包，不用等下一个版本；手工安装包也能从 Gitee 发行版里直接下。macOS 的 `.app.tar.gz` 同样不补传（正式版不带它们上 Gitee）。
+还没配好 Gitee 时发布不受影响：Gitee 那一步会失败（GitHub 侧照旧）。配好之后可以在 Actions 里手动跑一次 **Gitee Backfill**（`.github/workflows/gitee-backfill.yml`，`workflow_dispatch`）：它按当前 `updates/latest.json` 的版本从 GitHub 发行版下载 `setup.exe`、两个 `.app.tar.gz` 与手工安装包补传 Gitee（加 `--skip-existing`，已经传好的附件按大小跳过），并把清单里这些平台的地址改成 Gitee——已经在用旧版本的客户端下次检查更新就能直接从 Gitee 下包，不用等下一个版本；手工安装包也能从 Gitee 发行版里直接下。
 
 本地也可以手动补跑某次发版（需要 `GITEE_TOKEN`）：
 
@@ -180,13 +181,13 @@ Gitee 仓库的默认分支可能是 `master`（Gitee 新建仓库默认）或 `
   "pub_date": "2026-11-09T08:20:35Z",
   "platforms": {
     "windows-x86_64": { "signature": "...", "url": "https://gitee.com/feng_wenshan/ws-workbench/releases/download/v1.0.17/ws-workbench-setup.exe" },
-    "darwin-aarch64": { "signature": "...", "url": "https://github.com/fengwenshan/ws-workbench/releases/download/v1.0.17/ws-workbench_aarch64.app.tar.gz" },
-    "darwin-x86_64": { "signature": "...", "url": "https://github.com/fengwenshan/ws-workbench/releases/download/v1.0.17/ws-workbench_x86_64.app.tar.gz" }
+    "darwin-aarch64": { "signature": "...", "url": "https://gitee.com/feng_wenshan/ws-workbench/releases/download/v1.0.17/ws-workbench_aarch64.app.tar.gz" },
+    "darwin-x86_64": { "signature": "...", "url": "https://gitee.com/feng_wenshan/ws-workbench/releases/download/v1.0.17/ws-workbench_x86_64.app.tar.gz" }
   }
 }
 ```
 
-镜像发布后清单里的 `url` 指向 Gitee；某个平台镜像失败时保留 GitHub 地址。正式版只镜像 Windows 载荷，所以 darwin 两条正常情况下一直是 GitHub 地址；beta 清单（`updates/beta/latest.json`）不适用这条，三个平台的载荷都传 Gitee。
+镜像发布后清单里的 `url` 指向 Gitee；某个平台镜像失败时保留 GitHub 地址。正式版三个平台的载荷都镜像（Windows 的 `setup.exe`、macOS 两个 `.app.tar.gz`），所以正常情况下三条 `url` 都是 Gitee；beta 清单（`updates/beta/latest.json`）也是三个平台全传，区别只在于它只发 Gitee、不碰 GitHub。
 
 > `updates/latest.json` 由发布脚本生成；仓库里这份仍是旧记录，下次发版会按平台条目重写。
 
