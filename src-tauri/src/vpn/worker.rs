@@ -150,6 +150,9 @@ struct Worker {
     dtls_failed_seen: bool,
     /// 认证完成（`CSTP connected`）的时刻，用来量「等 DTLS 等了多久」
     cstp_at: Option<Instant>,
+    /// DTLS 重试沿用上一趟的网络快照：重连只隔几秒，重查要 2~3 秒且结果不会变。
+    /// 只在「DTLS 拖慢」这条路径上填；换网 / 重拨必须重新采集。
+    reuse_snapshot: Option<NetworkSnapshot>,
 }
 
 impl Worker {
@@ -198,6 +201,7 @@ impl Worker {
             dtls_slow: false,
             dtls_failed_seen: false,
             cstp_at: None,
+            reuse_snapshot: None,
         }
     }
 
@@ -1234,8 +1238,18 @@ impl Worker {
         // openconnect 就判「隧道就绪」，拿**已经消失的旧网卡**去装路由和解析器，
         // 结果就是重拨后看着像连上了、内网却全不通。
         self.reset_tunnel_state();
-        self.take_snapshot();
-        self.mark("网络快照完成");
+        // DTLS 重试距上一趟只有几秒，网络没变，重查一遍纯属白花 2~3 秒。
+        match self.reuse_snapshot.take() {
+            Some(snapshot) => {
+                self.log("[快照] 沿用上一趟的网络快照（DTLS 重试，间隔几秒，结果不会变）");
+                self.status.snapshot = Some(snapshot.clone());
+                self.snapshot = snapshot;
+            }
+            None => {
+                self.take_snapshot();
+                self.mark("网络快照完成");
+            }
+        }
         // 连接超时按「这一趟」算，不看 status.started_at：重连时 started_at
         // 还是第一次连接的时间，用它会让第二趟一进循环就判超时。
         let attempt_started = Instant::now();
@@ -1313,11 +1327,24 @@ impl Worker {
                 routes_applied,
                 self.cstp_at.map(|at| at.elapsed()),
             ) {
-                self.log(&format!(
-                    "[隧道] DTLS 握手失败，{} 秒内未配置隧道 → 改用 --no-dtls 重连一次",
-                    DTLS_RETRY_AFTER.as_secs()
-                ));
-                self.mark_dtls_slow("首次 DTLS 握手失败");
+                // 两种现场：openconnect 已经明确报失败（再给 2 秒等重传恢复），
+                // 或者干脆卡在阻塞式 DTLS 握手里、一个字都不吐（实测这台机器
+                // 卡满 12 秒才报 EAGAIN）。后者才是「认证早就完成却一直转圈」的
+                // 主因，所以按等待时间判，不再等它的报错。
+                if self.dtls_failed_seen {
+                    self.log(&format!(
+                        "[隧道] DTLS 握手失败，{} 秒内未配置隧道 → 改用 --no-dtls 重连一次",
+                        DTLS_RETRY_AFTER.as_secs()
+                    ));
+                    self.mark_dtls_slow("首次 DTLS 握手失败");
+                } else {
+                    self.log(&format!(
+                        "[隧道] 认证完成后 {} 秒仍未开始配置隧道（openconnect 卡在 DTLS 握手里，UDP 多半被拦）→ 改用 --no-dtls 重连一次",
+                        DTLS_SLOW_AFTER.as_secs()
+                    ));
+                    self.mark_dtls_slow(&format!("配置隧道前卡了 {} 秒", DTLS_SLOW_AFTER.as_secs()));
+                }
+                self.reuse_snapshot = Some(self.snapshot.clone());
                 let _ = child.kill();
                 let _ = child.wait();
                 self.drain_output(&rx);
@@ -1559,18 +1586,30 @@ impl Worker {
 
 /// 要不要在隧道配好之前放弃这一趟、改用 `--no-dtls` 重连。
 ///
-/// 四个条件缺一不可：见过失败、这一趟还没跳过 DTLS、隧道还没配置完、
-/// 且距认证完成已经超过耐心窗口。
+/// 前提：这一趟还没跳过 DTLS、隧道也还没配置完。之后分两种情况：
+///
+/// - 见过 openconnect 的失败行：再等 [`DTLS_RETRY_AFTER`]，给正常的重传一次机会；
+/// - 没见过（它卡在阻塞式握手里，日志里一个字符都没有）：等满 [`DTLS_SLOW_AFTER`]
+///   就动手。实测这台机器卡 12 秒才吐 `Resource temporarily unavailable`，只认报错
+///   就等于白等 12 秒再加一整趟重连。
 fn should_retry_without_dtls(
     seen_dtls_failure: bool,
     already_skipped: bool,
     tunnel_configured: bool,
     since_cstp: Option<Duration>,
 ) -> bool {
-    seen_dtls_failure
-        && !already_skipped
-        && !tunnel_configured
-        && since_cstp.map(|elapsed| elapsed >= DTLS_RETRY_AFTER).unwrap_or(false)
+    if already_skipped || tunnel_configured {
+        return false;
+    }
+    let Some(elapsed) = since_cstp else {
+        return false;
+    };
+    let patience = if seen_dtls_failure {
+        DTLS_RETRY_AFTER
+    } else {
+        DTLS_SLOW_AFTER
+    };
+    elapsed >= patience
 }
 
 /// 把子进程的 stdout / stderr 变成一串行，通过 channel 交给主循环
@@ -2585,8 +2624,18 @@ mod tests {
         let waited = Some(DTLS_RETRY_AFTER);
         // 条件齐备：见过失败、这一趟没跳过、隧道还没配好、耐心窗口已过
         assert!(should_retry_without_dtls(true, false, false, waited));
-        // 没见过失败：不重连
+        // 没见过失败行：要等满 DTLS_SLOW_AFTER 才动手（它卡在阻塞式握手里）
         assert!(!should_retry_without_dtls(false, false, false, waited));
+        assert!(!should_retry_without_dtls(
+            false,
+            false,
+            false,
+            Some(DTLS_SLOW_AFTER - Duration::from_millis(200))
+        ));
+        assert!(should_retry_without_dtls(false, false, false, Some(DTLS_SLOW_AFTER)));
+        // 已经跳过 DTLS / 隧道已配好：两种情况都不该重连
+        assert!(!should_retry_without_dtls(false, true, false, Some(DTLS_SLOW_AFTER)));
+        assert!(!should_retry_without_dtls(false, false, true, Some(DTLS_SLOW_AFTER)));
         // 这一趟已经跳过 DTLS：再重连就是死循环
         assert!(!should_retry_without_dtls(true, true, false, waited));
         // 隧道已经配置好了：说明 DTLS 只是慢，不该白丢
