@@ -148,7 +148,7 @@ node_modules
 三个「隧道本身没坏、但用户以为规则失效」的场景，macOS 与 Windows 用同一套处理：
 
 - **关机 / 重启 / 注销前先断开**：在系统终止流程里同步写停止请求，最多等 4 秒让 worker 撤掉路由与解析器配置再放行。Windows 走 `WM_QUERYENDSESSION` 子类过程；macOS 走 `RunEvent::Exit`（`applicationWillTerminate → LoopDestroyed`，loginwindow 会等本进程退出，所以这几秒等于「先断开再关机」）。Windows 上不返回 `FALSE` 拦关机：`lParam` 区分不出关机 / 重启 / 休眠，拦下来再自己发起容易把重启变成关机。超时也放行，残留交给下次启动的 `cleanup_stale` / `restore_stale` 兜底；强制关机、断电这类系统不给收尾机会的情况拦不住。4 秒预算的前提是断开路径已批量化：Windows 一次 PowerShell 删完本会话的所有隧道路由，实测清理 3~4 秒；批量化之前逐条删要 6~8 次进程，2.5 秒预算几乎必然超时。
-- **换网自动重连**：主进程的 `netwatch` 监听网络变化（Windows 用 `NotifyUnicastIpAddressChange` 回调，macOS 每 2 秒取一次 `getifaddrs` 指纹），换 Wi-Fi / 拔网线 / 改 IP 后发 `network://changed`。VPN 已连接时自动写 `restart.flag`，由 worker 在原地重新拨号：不重新提权、不弹密码。
+- **换网自动重连**：主进程的 `netwatch` 监听网络变化（Windows 同时挂 `NotifyUnicastIpAddressChange` 与 `NotifyRouteChange2` 两份回调，macOS 每 2 秒取一次 `getifaddrs` 指纹），换 Wi-Fi / 拔网线 / 改 IP 后发 `network://changed`。VPN 已连接时自动写 `restart.flag`，由 worker 在原地重新拨号：不重新提权、不弹密码。
 - **断网时不重拨**：没有物理默认网关就算离线，拨了也必然失败，只记一行日志等网络恢复；恢复后由下一次变化触发。两次自动重拨之间至少隔 15 秒，防止地址事件连着来时打成重拨风暴。隧道网卡自己的上下线不算换网（否则「连上 → 触发 → 重拨」死循环），判定只看物理网卡，Windows 上还按驱动描述排除伪装成「以太网 2」的 VPN 虚拟网卡。
 - **手动「检查网络」补位**：自动检测看不到「网关没变但隧道已经死了」——合盖唤醒、同名 Wi-Fi 换到另一台 AP、服务端静默踢线都属于这种。连接成功后详情页工具栏会出现「检查网络」按钮（`v-if` 含 `networkBusy`：重拨期间仍然显示、只是禁用；静止的未连接状态下整颗按钮不存在）。点击后比对连接时的默认出口，变了就直接重拨、不再探活（旧隧道必然不通）；没变时通过隧道向 VPN DNS 发一条 DNS 查询，收不到应答也重拨。
 - **DTLS 记忆**：openconnect 在 DTLS 握手出结果之前不配置隧道（要用它做 MTU 探测）。服务端下发的 UDP 端口被拦、又没有 ICMP 回绝时，这段空转要 12~20 秒（实机两次测量）。隧道建好但 DTLS 超时过，就在会话目录记一条 `dtls.state`，之后的连接会自动加 `--no-dtls`（记录只存时间戳，不带网络指纹）；记录会失效于两种情况：某次连接既没跳过 DTLS 也没被拖慢（`!dtls_skipped && !dtls_slow`）、或者超过 24 小时（到点即作废，文件留到下一次成功连接才删掉）。换网时**不再**清这条记录：新网络多半同样拦 UDP，重试一次要白等十几秒；记录只是让这段时间继续走 HTTPS、少一点吞吐。

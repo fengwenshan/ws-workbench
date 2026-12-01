@@ -230,6 +230,14 @@ fn spawn_signal() -> bool {
 }
 
 
+/// 取消平台注册（进程退出前调用）。没有实现的平台什么也不做。
+pub fn stop() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::stop();
+    }
+}
+
 /// 启动网络变化监听：变化时发 [`EVENT_CHANGED`]，并调用 `on_change`。
 ///
 /// `on_change` 在主循环线程里执行，允许做耗时操作（会阻塞后续事件判定，

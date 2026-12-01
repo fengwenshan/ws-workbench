@@ -1853,6 +1853,8 @@ pub fn run() {
         // 退出（Cmd+Q / 菜单退出 / 系统关机）时也要让提权 worker 收尾：
         // 只处理窗口关闭是不够的，那条路径会隐藏到托盘、不退出进程。
         if let tauri::RunEvent::ExitRequested { .. } = event {
+            // 先摘掉网络变更回调：退出过程中系统事件不该再往主循环里塞判定
+            netwatch::stop();
             vpn::commands::shutdown(app_handle);
         }
 

@@ -30,7 +30,7 @@
 src-tauri/src/netwatch/
 ├── mod.rs      纯逻辑（指纹过滤、状态比对）+ 门面 + 主循环
 ├── macos.rs    getifaddrs 轮询，变了就 bump_generation()
-└── windows.rs  NotifyUnicastIpAddressChange 回调，变了就 bump_generation()
+└── windows.rs  NotifyUnicastIpAddressChange / NotifyRouteChange2 回调，变了就 bump_generation()
 ```
 
 平台文件按 `cfg` 整文件编译，`mod.rs` 只做选择和再导出（AGENTS.md §7）。
@@ -123,3 +123,15 @@ DHCP 续约），拿「半配好」的状态去重拨会失败。
 - **重拨风暴**：靠 1200ms 去抖 + 15 秒节流兜住；
 - **漫游（同名 AP 间切换）**：网关和地址都不变，检测不到——这类只能靠手动
   「检查网络」的隧道内探活。
+
+### Windows 追加：路由变更回调（2026-12-01）
+
+一开始 Windows 只挂了 `NotifyUnicastIpAddressChange`，覆盖不到「地址没变、默认网关
+变了」：换路由器、另一台 VPN / 代理软件抢走默认路由都属于这种。旧实现里 worker 自己
+的快照轮询能发现，重构时被一起删掉了，只剩地址事件就会漏。现在同时挂
+`NotifyRouteChange2`（同样是系统回调，不轮询），两份句柄都留着，进程退出时用
+`CancelMibChangeNotify2` 取消；任一份注册失败只降级并打日志，不影响另一份。
+
+代价：我们自己也改路由（注入 / 回收隧道网段）会触发回调——主循环会重新采一次物理
+出口再比对，物理出口没变就不通知订阅方，只是后台多一次约 2 秒的合并查询，不影响
+连接本身。
