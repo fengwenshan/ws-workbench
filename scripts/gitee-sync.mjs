@@ -4,10 +4,10 @@
  * 并把更新清单里的下载地址改成 Gitee。客户端检查更新时先读 Gitee 清单，读不到
  * （超时 / 404）再读 GitHub 清单兜底。
  *
- * 正式版（release.yml 的 gitee-sync job、Gitee Backfill）只镜像 Windows 的
- * setup.exe 与手工安装包；macOS 的两个 .app.tar.gz 不传 Gitee，清单里 darwin
- * 条目保留 GitHub 地址（它们只给自动更新用，占 Gitee 附件容量最大）。
- * beta 通道只发 Gitee，仍然三个平台的载荷全传，见 PLATFORMS 的 mirrorStable。
+ * 正式版（release.yml 的 gitee-sync job、Gitee Backfill）镜像三个平台的更新载荷
+ * （Windows 的 setup.exe、macOS 两个 .app.tar.gz）和手工安装包；清单里只要留一条
+ * GitHub 地址，国内用户就可能在「检查更新 → 下载」这一步直接卡死，所以三个平台都
+ * 走 Gitee。beta 通道只发 Gitee，同样是三个平台全传，见 PLATFORMS 的 mirrorStable。
  *
  * 为什么单开一个脚本，而不是塞进 release.mjs：
  *   三个平台的构建 job 是并行的、各自只合并自己那条清单；镜像必须等三份安装包
@@ -69,14 +69,15 @@ const GITHUB_BRANCH = process.env.GITHUB_BRANCH || 'main'
  * 更新载荷：本地文件名（与 release.mjs 的 assetFile 一致）→ 更新清单里的平台键。
  * 上传到 Gitee 时沿用同名文件，清单里的 URL 按 `releases/download/<tag>/<文件名>` 拼。
  *
- * `mirrorStable` 决定正式版镜像要不要传这份载荷：macOS 的 .app.tar.gz 只给自动
- * 更新用、体积最大，正式版不再存一份到 Gitee（省仓库附件容量，也少传两个大包），
- * 清单里 darwin 两个条目保留 GitHub 地址；beta 通道只有 Gitee 一个源，照常全传。
+ * `mirrorStable` 决定正式版镜像要不要传这份载荷。三个平台都传：GitHub 的
+ * releases/download 在国内经常连不上，清单里留一条 GitHub 地址，macOS 客户端就会
+ * 卡在「下载更新」不动，省这点 Gitee 附件容量换不来可用性。保留这个开关，是为了
+ * 以后某条载荷真的不适合放 Gitee 时还能单独摘掉。
  */
 const PLATFORMS = [
   { key: 'windows-x86_64', asset: 'ws-workbench-setup.exe', mirrorStable: true },
-  { key: 'darwin-aarch64', asset: 'ws-workbench_aarch64.app.tar.gz', mirrorStable: false },
-  { key: 'darwin-x86_64', asset: 'ws-workbench_x86_64.app.tar.gz', mirrorStable: false },
+  { key: 'darwin-aarch64', asset: 'ws-workbench_aarch64.app.tar.gz', mirrorStable: true },
+  { key: 'darwin-x86_64', asset: 'ws-workbench_x86_64.app.tar.gz', mirrorStable: true },
 ]
 
 /** 正式版镜像的平台集合（beta 通道不走这里，用完整的 PLATFORMS）。 */
@@ -752,8 +753,7 @@ async function main() {
   }
   if (Object.keys(base.platforms || {}).length === 0) fail('清单里没有任何平台条目')
 
-  // 正式版只镜像 STABLE_PLATFORMS（Windows 载荷 + 手工安装包）；macOS 的
-  // .app.tar.gz 留在 GitHub，清单里 darwin 两条不会被改写。
+  // 正式版镜像 STABLE_PLATFORMS（三个平台的更新载荷）+ 手工安装包。
   const { found: assets, installers } = locateAssets(version, STABLE_PLATFORMS)
 
   const tag = `v${version}`
@@ -817,8 +817,7 @@ async function main() {
     })
   )
 
-  // 按设计不传 Gitee 的载荷（正式版的 macOS .app.tar.gz）：这些平台的清单地址
-  // 保持 GitHub，客户端更新慢一点但没有 404，也不会占 Gitee 附件容量。
+  // 手工摘掉 mirrorStable 的载荷（正常是空集）：这些平台的清单地址保持 GitHub。
   const notMirrored = PLATFORMS.filter((platform) => !platform.mirrorStable)
   if (notMirrored.length > 0) {
     log(`不传 Gitee（清单保持 GitHub 地址）: ${notMirrored.map((platform) => platform.asset).join('、')}`)
