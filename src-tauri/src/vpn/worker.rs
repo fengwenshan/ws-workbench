@@ -1419,10 +1419,23 @@ impl Worker {
                     if injected {
                         self.mark("就绪（首批内网地址已注入，并探测到隧道真的通了）");
                     } else {
+                        // 分两种现场：地址已经进隧道、只是没探到可用端口（内网服务
+                        // 不在 443/80，或防火墙丢包），和压根没拿到可注入的地址。
+                        // 以前两种情况都报「没有可注入的内网地址」，看日志会误判。
+                        let address_injected = self
+                            .split
+                            .as_ref()
+                            .map(|split| split.is_ready())
+                            .unwrap_or(true);
+                        let reason = if address_injected {
+                            "隧道没探通（内网可能不监听 443/80），地址已注入"
+                        } else {
+                            "仍没有可注入的内网地址（规则域名可能要等第一次解析，见 docs/platform.md）"
+                        };
                         self.log(&format!(
-                            "[就绪] 等了 {} 秒仍没有可注入的内网地址，先按已连接处理\
-                             （规则域名可能要等第一次解析，见 docs/platform.md）",
-                            READY_TIMEOUT.as_secs()
+                            "[就绪] 等了 {} 秒{}，先按已连接处理",
+                            READY_TIMEOUT.as_secs(),
+                            reason
                         ));
                     }
                 }

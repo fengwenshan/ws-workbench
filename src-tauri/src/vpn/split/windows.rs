@@ -46,6 +46,14 @@ const FAST_SCAN_ROUNDS: u64 = 60;
 const USABLE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 #[cfg(target_os = "windows")]
 const USABLE_PROBE_PORTS: [u16; 2] = [443, 80];
+/// 单次探测的连接超时：隧道内 RTT 只有几十毫秒，250 毫秒足够区分「有回应」和
+/// 「没回应」。内网地址全不应答时，一整个来回的代价是 3×2×250 毫秒。
+#[cfg(target_os = "windows")]
+const PROBE_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// VPN DNS 的 53 端口：隧道内一定有应答的目标。内网 443/80 都不回应时，用它兜底
+/// 证明「隧道本身是通的」，不用干等到 6 秒超时。
+#[cfg(target_os = "windows")]
+const VPN_DNS_PROBE_PORT: u16 = 53;
 
 /// Windows：每扫几次缓存做一轮字面域名的主动解析（15 秒 / 3 秒 = 5）
 #[cfg(target_os = "windows")]
@@ -169,10 +177,16 @@ pub(super) fn resolve_loop(
             // 没必要等补扫跑完再探（实机那 0.8 秒是白等的）。
             spawn_usable_probe(
                 Arc::clone(&dynamic),
+                server_ips.clone(),
                 Arc::clone(&usable),
                 Arc::clone(&stop),
                 session.clone(),
             );
+            // 第一轮补扫要起一次 PowerShell；机器慢的时候这一轮能拖到好几秒，
+            // 而它只影响「能不能多补几个 /32」，不该把通知一起扣住（实机 12-01：
+            // 这台机器上补扫 4 秒，通知就晚了 4 秒）。超时先置就绪，补扫照常继续，
+            // 后到的地址仍然会补注入。
+            spawn_ready_escape(Arc::clone(&ready), Arc::clone(&stop), session.clone());
         }
         if round == 1 {
             ready.store(true, Ordering::Relaxed);
@@ -197,14 +211,59 @@ pub(super) fn resolve_loop(
     }
 }
 
-/// 扫系统 DNS Client 缓存，挑出该进隧道的 A 记录（Windows）。
+/// 第一轮补扫最多等多久就先置就绪。
+#[cfg(target_os = "windows")]
+const READY_ESCAPE_AFTER: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// 兜底：第一轮补扫没在 [`READY_ESCAPE_AFTER`] 内跑完，就先按已注入的地址置就绪。
 ///
-/// 回退路径（NRPT 直连 VPN DNS）下应用解析过的名字会留在缓存里，这是唯一能在
-/// 「应用拿到地址之后」补装 `/32` 的时机；最多晚一个 [`CACHE_POLL_INTERVAL`]。
-/// 只返回「当前仍该走隧道」的地址（含已经注入过的，交给调用方幂等补装），
-/// 首次发现时顺手记一行「哪个子域带来的」，现场一眼能对上。
-/// 直连例外在这里同样生效：规则判定为直连的名字不会补路由。
+/// 正常机器上补扫几百毫秒就回来了，这里不会抢跑；只有 PowerShell 特别慢的机器
+/// 才会走到，避免「地址早就注入了，通知还在等一次缓存扫描」。
+#[cfg(target_os = "windows")]
+fn spawn_ready_escape(ready: Arc<AtomicBool>, stop: Arc<AtomicBool>, session: VpnSession) {
+    let _ = std::thread::Builder::new()
+        .name("ws-vpn-ready".to_string())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + READY_ESCAPE_AFTER;
+            while std::time::Instant::now() < deadline {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !ready.swap(true, Ordering::Relaxed) {
+                session.append_log(&format!(
+                    "[就绪] 第一轮补扫 {} 毫秒还没回来，先按已注入的地址置就绪（补扫结果仍会补注入）",
+                    READY_ESCAPE_AFTER.as_millis()
+                ));
+            }
+        });
+}
+
+/// 一次 TCP 探测的结论。
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    /// 连上了。
+    Connected,
+    /// 对端回了 RST（端口没监听）：包能出去也能回来，隧道就是通的。
+    Rejected,
+    /// 超时 / 无路由 / 其他错误：这条地址暂时证明不了什么。
+    NoAnswer,
+}
+
+/// 判断一次探测能不能证明「隧道通了」。
 ///
+/// 关键在 `ConnectionRefused`：它意味着握手包经过隧道到了对端、对端回了 RST。
+/// 端口没监听不代表路不通；只把「连上」当成功，内网服务不落在 443/80 的现场就得
+/// 每次连接白等满 6 秒（实机 12-01：通知因此晚了 8 秒）。
+fn classify_probe(result: &std::io::Result<std::net::TcpStream>) -> ProbeOutcome {
+    match result {
+        Ok(_) => ProbeOutcome::Connected,
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => ProbeOutcome::Rejected,
+        Err(_) => ProbeOutcome::NoAnswer,
+    }
+}
+
 /// 首批地址注入之后探一次「隧道真的通了没有」。
 ///
 /// 路由装进内核 ≠ 能收发：服务端的回程路由、NAT 会话、目标端口没起来，任何一种
@@ -216,6 +275,7 @@ pub(super) fn resolve_loop(
 #[cfg(target_os = "windows")]
 fn spawn_usable_probe(
     dynamic: Arc<Mutex<BTreeSet<Ipv4Addr>>>,
+    dns: Vec<Ipv4Addr>,
     usable: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     session: VpnSession,
@@ -232,22 +292,21 @@ fn spawn_usable_probe(
                     .unwrap_or_default();
                 for ip in &targets {
                     for port in USABLE_PROBE_PORTS {
-                        let addr = SocketAddrV4::new(*ip, port);
-                        let ok = std::net::TcpStream::connect_timeout(
-                            &addr.into(),
-                            Duration::from_millis(400),
-                        )
-                        .is_ok();
-                        if ok {
-                            session.append_log(&format!(
-                                "[就绪] 隧道真的通了：{}:{} 已能连接（首批地址注入后 {} 毫秒），随后置就绪并通知",
-                                ip,
-                                port,
-                                started.elapsed().as_millis()
-                            ));
+                        if let Some((port, outcome)) = probe_one(*ip, port) {
+                            session.append_log(&probe_ok_message(&outcome, ip, port, started));
                             usable.store(true, Ordering::Relaxed);
                             return;
                         }
+                    }
+                }
+                // 内网地址都不应答（端口没开、主机没起、防火墙丢包）时，退一步看
+                // 隧道本身通不通：VPN DNS 的 53 端口是隧道内一定能应答的目标。
+                // 内网服务不在 443/80 的现场，以前要白等满 6 秒才会通知。
+                for ip in &dns {
+                    if let Some((port, outcome)) = probe_one(*ip, VPN_DNS_PROBE_PORT) {
+                        session.append_log(&probe_ok_message(&outcome, ip, port, started));
+                        usable.store(true, Ordering::Relaxed);
+                        return;
                     }
                 }
                 if stop.load(Ordering::Relaxed) {
@@ -255,8 +314,9 @@ fn spawn_usable_probe(
                 }
                 if std::time::Instant::now() >= deadline {
                     session.append_log(&format!(
-                        "[就绪] {} 秒内没有探通内网的 443/80 端口（目标可能不监听），先按已连接处理",
-                        USABLE_PROBE_TIMEOUT.as_secs()
+                        "[就绪] {} 秒内既没探通内网 443/80，也没探通 VPN DNS 的 {} 端口，先按已连接处理",
+                        USABLE_PROBE_TIMEOUT.as_secs(),
+                        VPN_DNS_PROBE_PORT
                     ));
                     usable.store(true, Ordering::Relaxed);
                     return;
@@ -264,6 +324,33 @@ fn spawn_usable_probe(
                 std::thread::sleep(Duration::from_millis(300));
             }
         });
+}
+
+/// 探一次；能证明隧道通就返回端口和结论，不能就 `None`。
+fn probe_one(ip: Ipv4Addr, port: u16) -> Option<(u16, ProbeOutcome)> {
+    let addr = SocketAddrV4::new(ip, port);
+    let result = std::net::TcpStream::connect_timeout(&addr.into(), PROBE_ATTEMPT_TIMEOUT);
+    match classify_probe(&result) {
+        ProbeOutcome::NoAnswer => None,
+        outcome => Some((port, outcome)),
+    }
+}
+
+fn probe_ok_message(
+    outcome: &ProbeOutcome,
+    ip: &Ipv4Addr,
+    port: u16,
+    started: std::time::Instant,
+) -> String {
+    let elapsed = started.elapsed().as_millis();
+    match outcome {
+        ProbeOutcome::Rejected => format!(
+            "[就绪] 隧道真的通了：{ip}:{port} 回了拒绝（端口没监听，但回包证明链路可用，首批地址注入后 {elapsed} 毫秒），随后置就绪并通知"
+        ),
+        _ => format!(
+            "[就绪] 隧道真的通了：{ip}:{port} 已能连接（首批地址注入后 {elapsed} 毫秒），随后置就绪并通知"
+        ),
+    }
 }
 
 /// 缓存里的每一条（含直连例外的）都先进 [`DnsMemo`]：回退路径没有转发器，
@@ -279,6 +366,39 @@ pub(super) fn scan_system_dns_cache(
     session: &VpnSession,
 ) -> Result<Vec<Ipv4Addr>, String> {
     let value = crate::winps::run_json(&build_dns_cache_script())?;
+    Ok(apply_cache_entries(
+        value, rules, server_ips, dynamic, memo, session,
+    ))
+}
+
+/// 布线时用：先取缓存快照、再清缓存，**一次 PowerShell 干完**。
+///
+/// 拆成两次的唯一意义是「先扫描再清空」，而两次进程启动在实机上就是 2~4 秒。
+/// 顺序照样成立：脚本里先 `$c = Get-…`，再 `Clear-DnsClientCache`，最后序列化 `$c`。
+#[cfg(target_os = "windows")]
+pub(super) fn scan_cache_then_flush(
+    rules: &[DomainRule],
+    server_ips: &[Ipv4Addr],
+    dynamic: &Arc<Mutex<BTreeSet<Ipv4Addr>>>,
+    memo: &DnsMemo,
+    session: &VpnSession,
+) -> Result<Vec<Ipv4Addr>, String> {
+    let value = crate::winps::run_json(&build_dns_cache_and_flush_script())?;
+    Ok(apply_cache_entries(
+        value, rules, server_ips, dynamic, memo, session,
+    ))
+}
+
+/// 缓存条目 → 「该进隧道的地址」，顺手记下子域名（两条路径共用）。
+#[cfg(target_os = "windows")]
+fn apply_cache_entries(
+    value: serde_json::Value,
+    rules: &[DomainRule],
+    server_ips: &[Ipv4Addr],
+    dynamic: &Arc<Mutex<BTreeSet<Ipv4Addr>>>,
+    memo: &DnsMemo,
+    session: &VpnSession,
+) -> Vec<Ipv4Addr> {
     let known: BTreeSet<Ipv4Addr> = dynamic.lock().map(|set| set.clone()).unwrap_or_default();
     let mut out: Vec<Ipv4Addr> = Vec::new();
     for (name, ip) in parse_dns_cache(value) {
@@ -304,7 +424,7 @@ pub(super) fn scan_system_dns_cache(
         }
         out.push(ip);
     }
-    Ok(out)
+    out
 }
 
 /// 扫缓存的 PowerShell：只要 A 记录（Type=1），字段固定是 `Entry` / `Data`。
@@ -312,6 +432,16 @@ pub(super) fn scan_system_dns_cache(
 pub(super) fn build_dns_cache_script() -> String {
     "ConvertTo-Json -InputObject @(Get-DnsClientCache -ErrorAction SilentlyContinue | \
      Where-Object { $_.Type -eq 1 } | Select-Object Entry,Data) -Compress"
+        .to_string()
+}
+
+/// 扫描 + 清空缓存的合成脚本：`Get-…` 的结果先留在 `$c` 里，清完再输出。
+#[cfg(target_os = "windows")]
+pub(super) fn build_dns_cache_and_flush_script() -> String {
+    "$c = @(Get-DnsClientCache -ErrorAction SilentlyContinue | \
+     Where-Object { $_.Type -eq 1 } | Select-Object Entry,Data); \
+     Clear-DnsClientCache -ErrorAction SilentlyContinue; \
+     ConvertTo-Json -InputObject $c -Compress"
         .to_string()
 }
 
@@ -775,6 +905,41 @@ fn teardown_routes_script(cidrs: &[String], index: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 扫描和清空必须在同一次 PowerShell 里、且扫描在前：顺序反了首批 /32 就没了。
+    #[test]
+    fn cache_scan_and_flush_share_one_process_in_the_right_order() {
+        let script = build_dns_cache_and_flush_script();
+        let scan = script.find("Get-DnsClientCache").expect("脚本里应有扫描");
+        let flush = script.find("Clear-DnsClientCache").expect("脚本里应有清空");
+        assert!(scan < flush, "先扫描再清空");
+        assert_eq!(script.matches("ConvertTo-Json").count(), 1);
+    }
+
+    /// 内网端口没监听、回了 RST，也算「隧道通了」——这是省掉 6 秒白等的那条。
+    #[test]
+    fn refused_connection_proves_the_tunnel_is_up() {
+        let refused = Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(classify_probe(&refused), ProbeOutcome::Rejected);
+    }
+
+    /// 超时证明不了什么：可能是端口被丢包，也可能是隧道真不通。
+    #[test]
+    fn timeout_is_not_evidence() {
+        let timeout = Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connect timed out",
+        ));
+        assert_eq!(classify_probe(&timeout), ProbeOutcome::NoAnswer);
+    }
+
+    #[test]
+    fn accepted_connection_is_evidence() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let stream = std::net::TcpStream::connect(addr).expect("connect");
+        assert_eq!(classify_probe(&Ok(stream)), ProbeOutcome::Connected);
+    }
 
     #[test]
     fn teardown_deletes_every_tunnel_route_in_one_process() {

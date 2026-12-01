@@ -893,16 +893,29 @@ impl SplitTunnel {
         // 顺序反了就是白干：Windows 没有本机转发器，系统 DNS 缓存是首批 /32 的
         // **唯一**来源；先 flush 等于把用户刚打开的那个内网域名抹掉，只能等他再
         // 访问一次（现场表现就是「通知说连上了，内网还要再等七八秒」）。
+        // Windows：扫缓存和清缓存合成一次 PowerShell（省一次进程启动）。顺序不变，
+        // 仍然「先把连接前应用解析过的名字捞出来，再清空缓存」。
         #[cfg(target_os = "windows")]
         let seed = if needs_dns {
-            scan_system_dns_cache(&me.rules, &me.server_ips, &me.dynamic, &me.memo, session)
-                .unwrap_or_default()
+            match scan_cache_then_flush(&me.rules, &me.server_ips, &me.dynamic, &me.memo, session) {
+                Ok(ips) => ips,
+                Err(e) => {
+                    // 合成脚本整条挂掉时退回单独清空：拿不到种子只是少补几条 /32，
+                    // 缓存没清则会让旧答案继续生效（新规则等于没装）。
+                    session.append_log(&format!("[分流] 扫描 DNS 缓存失败：{}（改为单独清空缓存）", e));
+                    flush_dns_cache();
+                    Vec::new()
+                }
+            }
         } else {
+            flush_dns_cache();
             Vec::new()
         };
         #[cfg(not(target_os = "windows"))]
-        let seed: Vec<Ipv4Addr> = Vec::new();
-        flush_dns_cache();
+        let seed: Vec<Ipv4Addr> = {
+            flush_dns_cache();
+            Vec::new()
+        };
         if needs_dns {
             if let Err(e) = me.start_resolver(session, seed) {
                 me.teardown();
