@@ -15,6 +15,7 @@
 pub(crate) mod chat_store;
 pub(crate) mod client;
 pub(crate) mod discovery;
+pub(crate) mod logs;
 pub(crate) mod identity;
 pub(crate) mod outbox;
 pub(crate) mod protocol;
@@ -860,6 +861,10 @@ impl LanShareState {
     /// 启动发现 + HTTP 服务；重复调用会先停掉旧运行时（幂等）。
     pub fn start(&self, app: &AppHandle) -> Result<(), String> {
         self.stop_runtime();
+        // 日志落到应用数据目录：退出再打开还能看到上一次的记录（面板上排障用）
+        if let Ok(dir) = app.path().app_data_dir() {
+            logs::init(&dir);
+        }
         {
             let inner = lock_inner(&self.inner);
             // 启动前把目录准备好：失败不阻断启动，接收时还会再建一次
@@ -1057,6 +1062,12 @@ impl LanShareState {
                 .ok_or_else(|| "设备不在线或已离线".to_string())?
         };
         let transfer_id = uuid::Uuid::new_v4().to_string();
+        logs::info(format!(
+            "发送 {} 个文件给 {}（{}）",
+            files.len(),
+            peer.alias,
+            peer.ip
+        ));
         let now = unix_millis();
         let message_ids: Vec<String> = files
             .iter()

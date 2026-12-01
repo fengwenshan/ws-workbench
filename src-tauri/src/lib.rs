@@ -16,6 +16,7 @@ mod clipboard;
 mod hosts;
 /// 局域网分享：UDP 组播发现 + 明文 HTTP 文件收发
 mod lanshare;
+mod netwatch;
 mod packer;
 pub mod apps;
 mod platform;
@@ -1464,6 +1465,8 @@ pub fn run() {
             vpn::commands::vpn_switch_profile,
             vpn::commands::vpn_disconnect,
             vpn::commands::vpn_get_snapshot,
+            vpn::commands::vpn_check_network,
+            vpn::commands::vpn_request_reconnect,
             vpn::commands::vpn_read_logs,
             vpn::commands::vpn_clear_logs,
             vpn::commands::vpn_open_session_dir,
@@ -1556,6 +1559,8 @@ pub fn run() {
             // 局域网分享（2026-11-16 视觉升级）：本机备注 / 打开文件所在目录
             commands::lan_share_set_peer_remark,
             commands::lan_share_open_file_dir,
+            commands::lan_share_logs,
+            commands::lan_share_clear_logs,
             // 更新检查：按通道（stable / beta）选清单，供前端替换插件 check()
             updates::update_check,
             // 更新包断点续传：下载 / 安装（前端 useUpdater 调用）
@@ -1610,6 +1615,15 @@ pub fn run() {
                 eprintln!("VPN 会话目录初始化失败: {}", err);
             }
             app.manage(vpn::commands::VpnState::new(session));
+
+            // 网络变化通知：换 Wi-Fi / 拔网线 / 断网恢复时通知订阅方。
+            // VPN 是第一个订阅者——连着的隧道在换网后必然不通，收到就自动重拨。
+            {
+                let notify_handle = app.handle().clone();
+                netwatch::start(app.handle().clone(), move |state| {
+                    vpn::commands::on_network_changed(&notify_handle, state);
+                });
+            }
 
             // 系统清理的列表缓存与扫描标记（设计 3.3）：只有进程内状态，无需落盘
             app.manage(cleaner::CleanerState::new());
@@ -1839,6 +1853,8 @@ pub fn run() {
         // 退出（Cmd+Q / 菜单退出 / 系统关机）时也要让提权 worker 收尾：
         // 只处理窗口关闭是不够的，那条路径会隐藏到托盘、不退出进程。
         if let tauri::RunEvent::ExitRequested { .. } = event {
+            // 先摘掉网络变更回调：退出过程中系统事件不该再往主循环里塞判定
+            netwatch::stop();
             vpn::commands::shutdown(app_handle);
         }
 

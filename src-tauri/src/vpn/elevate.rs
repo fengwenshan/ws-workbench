@@ -42,6 +42,23 @@ const ELEVATE_EXIT_FILE: &str = "elevate.exit";
 #[cfg(target_os = "macos")]
 const ELEVATE_OUT_FILE: &str = "elevate.out";
 
+/// 提权 worker 能不能在两次连接之间保持存活、下次直接复用。
+///
+/// macOS 每次 `osascript … with administrator privileges` 都要输一遍管理员密码，
+/// 复用才能做到「只有第一次连接弹授权框」；Windows 走计划任务本来就不弹 UAC，
+/// 多留一个管理员进程没有收益，反而更难收拾。
+///
+/// 放在提权层而不是 worker 里：这是「提权方式的差异」，不是连接流程的差异。
+#[cfg(target_os = "macos")]
+pub fn worker_reuse_supported() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn worker_reuse_supported() -> bool {
+    false
+}
+
 /// 当前进程是否已经具备管理员权限
 pub fn is_elevated() -> bool {
     #[cfg(target_os = "windows")]
@@ -581,6 +598,26 @@ pub fn start_worker(
     }
     #[cfg(target_os = "macos")]
     {
+        // 已经装好免密码助手：直接 `sudo -n` 拉起，不弹任何框（重启电脑也有效）。
+        if helper_ready(exe, &session.dir) {
+            match start_worker_via_helper(session) {
+                Ok(()) => {
+                    session.append_log("[elevate] 已用免密码助手启动 worker（本次不弹授权框）");
+                    return Ok("免密码提权（已安装系统助手）".to_string());
+                }
+                Err(err) => {
+                    // 助手在但跑不动（被安全软件拦、sudoers 被改）：记录后走授权框
+                    session.append_log(&format!(
+                        "[elevate] 免密码助手不可用，退回系统授权框：{err}"
+                    ));
+                }
+            }
+        } else {
+            session.append_log(
+                "[elevate] 首次在本机提权：这次授权框会顺带安装免密码助手，\
+                 之后连接（含重启电脑后）都不再弹出",
+            );
+        }
         let out_path = session.dir.join(ELEVATE_OUT_FILE);
         // 起始标记 + worker 的 stdout/stderr 都追加到同一个文件，方便区分
         // 「提权 shell 没跑起来」和「shell 跑了但 worker 立刻失败」。
@@ -590,13 +627,15 @@ pub fn start_worker(
         // for device" 后直接退出，worker 根本没机会启动。
         // 改用子 shell 后台化 `( ... & )`：子 shell 立刻退出，worker 被 launchd
         // 收养，三个标准流全部重定向（不依赖终端）即可长期存活。
-        let command = format!(
-            "echo \"[elevate] uid=$(id -u) at $(date +%H:%M:%S)\" >> {out}; \
-             ( {exe} --vpn-worker {dir} >> {out} 2>&1 < /dev/null & )",
-            out = shell_quote(&out_path.to_string_lossy()),
-            exe = shell_quote(&exe.to_string_lossy()),
-            dir = shell_quote(&session.dir.to_string_lossy()),
-        );
+        let command = install_helper_command(exe, session).or_else(|_| {
+            Ok::<String, String>(format!(
+                "echo \"[elevate] uid=$(id -u) at $(date +%H:%M:%S)\" >> {out}; \
+                 ( {exe} --vpn-worker {dir} >> {out} 2>&1 < /dev/null & )",
+                out = shell_quote(&out_path.to_string_lossy()),
+                exe = shell_quote(&exe.to_string_lossy()),
+                dir = shell_quote(&session.dir.to_string_lossy()),
+            ))
+        })?;
         let script = format!(
             "do shell script \"{}\" with administrator privileges",
             command.replace('\\', "\\\\").replace('"', "\\\"")
@@ -632,6 +671,132 @@ pub fn start_worker(
     {
         let _ = (exe, session);
         Err("当前平台暂不支持提权启动".to_string())
+    }
+}
+
+// ====================== macOS：一次性安装的免密码助手 ======================
+//
+// 为什么需要它：每次 `osascript … with administrator privileges` 都会弹一次授权框，
+// 而且重启应用 / 重启电脑之后又要再弹。这里装一个**一次授权、长期有效**的助手：
+//
+//   /usr/local/libexec/ws-workbench-vpn-helper        root:wheel 0755
+//   /etc/sudoers.d/ws-workbench-vpn-helper            root:wheel 0440
+//
+// 助手里的 exe 路径与会话目录在安装时写死、不接受任何参数；sudoers 只放行这一个
+// 固定路径、只给当前用户。于是「任意代码执行」这条路被堵死：即使有人能写
+// request.json，最坏也只能让 root 跑我们的 openconnect（参数另有白名单，见
+// `worker::sanitize_request`）。
+//
+// 助手本身是「后台拉起 worker 就退出」，不常驻 root 进程。
+
+/// 助手的固定路径（与构建区分：开发版不能覆盖安装版）
+#[cfg(target_os = "macos")]
+pub fn helper_path() -> String {
+    if crate::is_dev_build() {
+        "/usr/local/libexec/ws-workbench-vpn-helper-dev".to_string()
+    } else {
+        "/usr/local/libexec/ws-workbench-vpn-helper".to_string()
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn sudoers_path() -> String {
+    if crate::is_dev_build() {
+        "/etc/sudoers.d/ws-workbench-vpn-helper-dev".to_string()
+    } else {
+        "/etc/sudoers.d/ws-workbench-vpn-helper".to_string()
+    }
+}
+
+/// 助手是否已经装好、并且指向当前这份程序与会话目录。
+///
+/// 只读检查（文件是 0755，普通用户可读），不需要提权。装了但路径过期（换了安装
+/// 位置、升级换了 exe）就当成没装，下次连接会重新安装一次。
+#[cfg(target_os = "macos")]
+pub fn helper_ready(exe: &Path, session_dir: &Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(helper_path()) else {
+        return false;
+    };
+    content.contains(&exe.to_string_lossy().to_string())
+        && content.contains(&session_dir.to_string_lossy().to_string())
+        && std::fs::metadata(sudoers_path()).is_ok()
+}
+
+/// 用助手拉起 worker（`sudo -n`：不允许交互，没装好就立刻失败）。
+#[cfg(target_os = "macos")]
+pub fn start_worker_via_helper(_session: &VpnSession) -> Result<(), String> {
+    let (text, ok) = crate::process::run_with_timeout(
+        Path::new("/usr/bin/sudo"),
+        &["-n", "--", &helper_path()],
+        std::time::Duration::from_secs(30),
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("免密码助手执行失败: {}", text.trim()))
+    }
+}
+
+/// 生成「安装助手 + 立刻启动 worker」的 root 命令（用 base64 传文件内容，避开引号）。
+#[cfg(target_os = "macos")]
+fn install_helper_command(exe: &Path, session: &VpnSession) -> Result<String, String> {
+    use base64::Engine as _;
+
+    let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+    let out_path = session.dir.join(ELEVATE_OUT_FILE);
+    let helper = format!(
+        "#!/bin/sh\n\
+         # ws-workbench：以 root 启动 VPN worker（由应用安装，路径写死、不接受参数）。\n\
+         ( {exe} --vpn-worker {dir} >> {out} 2>&1 < /dev/null & )\n",
+        exe = shell_quote(&exe.to_string_lossy()),
+        dir = shell_quote(&session.dir.to_string_lossy()),
+        out = shell_quote(&out_path.to_string_lossy()),
+    );
+    let sudoers = format!(
+        "# ws-workbench：只放行这一个固定助手，供 VPN 以 root 启动 worker\n\
+         {user} ALL=(root) NOPASSWD: {helper}\n",
+        helper = helper_path()
+    );
+    let b64 = |text: &str| {
+        base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+    };
+    Ok(format!(
+        "set -e; \
+         mkdir -p /usr/local/libexec; \
+         printf '%s' '{helper_b64}' | /usr/bin/base64 -D > {helper}; \
+         chown root:wheel {helper}; chmod 755 {helper}; \
+         printf '%s' '{sudoers_b64}' | /usr/bin/base64 -D > {sudoers}; \
+         chown root:wheel {sudoers}; chmod 440 {sudoers}; \
+         /usr/sbin/visudo -c -q -f {sudoers}; \
+         ( {helper} & )",
+        helper_b64 = b64(&helper),
+        sudoers_b64 = b64(&sudoers),
+        helper = shell_quote(&helper_path()),
+        sudoers = shell_quote(&sudoers_path()),
+    ))
+}
+
+/// 卸载助手（交给一次授权框执行）。
+#[cfg(target_os = "macos")]
+pub fn remove_helper_elevated() -> Result<(), String> {
+    let command = format!(
+        "rm -f {helper}; rm -f {sudoers}",
+        helper = shell_quote(&helper_path()),
+        sudoers = shell_quote(&sudoers_path())
+    );
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        command.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let (text, ok) = crate::process::run_with_timeout(
+        Path::new("/usr/bin/osascript"),
+        &["-e", &script],
+        std::time::Duration::from_secs(120),
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("移除免密码助手失败: {}", text.trim()))
     }
 }
 

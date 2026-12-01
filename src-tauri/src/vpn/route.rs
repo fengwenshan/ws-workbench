@@ -11,6 +11,8 @@
 
 use serde::Deserialize;
 
+use super::models::NetworkSnapshot;
+
 /// macOS 上 `route` 命令在 `/sbin/route`，**不在** `/usr/sbin/route`。
 ///
 /// 现场教训：路径写成 `/usr/sbin/route` 时进程根本起不来（ENOENT），
@@ -630,6 +632,16 @@ pub fn pick_physical_default(
     candidates.first().map(|r| (*r).clone())
 }
 
+/// 把物理默认出口填进快照的「出口三件套」。
+///
+/// 连接时的基线（`worker::take_snapshot`）与「检查网络」的比对（`netcheck::current_exit`）
+/// 必须走同一个函数，否则两边对「出口」的定义会慢慢漂移。
+pub fn apply_physical_exit(snapshot: &mut NetworkSnapshot, physical: &DefaultRoute) {
+    snapshot.default_gateway = physical.next_hop.clone();
+    snapshot.default_if_index = physical.index;
+    snapshot.default_if_alias = physical.alias.clone();
+}
+
 // ============================== 修改 ==============================
 
 /// 添加一条临时路由（只写 ActiveStore，重启后自然消失）
@@ -1193,6 +1205,26 @@ mod tests {
     fn parse_cidr_normalizes_network_address() {
         // 192.168.1.77/24 的网络地址应该被规范化成 192.168.1.0
         assert_eq!(normalize_cidr("192.168.1.77/24").unwrap(), "192.168.1.0/24");
+    }
+
+    /// 连接时的基线（worker）与「检查网络」（netcheck）共用这一份映射：
+    /// 只填出口三件套，不能顺手把直连网段也覆盖掉。
+    #[test]
+    fn apply_physical_exit_fills_only_the_three_fields() {
+        let physical = route("WLAN", "192.168.1.1", 12, 25);
+        let mut snapshot = NetworkSnapshot {
+            local_subnets: vec!["10.0.0.0/8".to_string()],
+            ..NetworkSnapshot::default()
+        };
+        super::apply_physical_exit(&mut snapshot, &physical);
+        assert_eq!(snapshot.default_gateway, "192.168.1.1");
+        assert_eq!(snapshot.default_if_index, 12);
+        assert_eq!(snapshot.default_if_alias, "WLAN");
+        assert_eq!(
+            snapshot.local_subnets,
+            vec!["10.0.0.0/8".to_string()],
+            "直连网段不归这个函数管"
+        );
     }
 
     #[test]

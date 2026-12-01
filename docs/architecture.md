@@ -51,7 +51,9 @@ src-tauri/src/
     models.rs      规则、规则集、VPN 配置、状态
     mod.rs         模块导出与数据目录名
     rule_engine.rs 规则类型 / 走向解析（纯逻辑，可离线单测）
-    split.rs       规则模式：按域名分流解析 + 隧道路由注入（macOS 转发器 / Windows 主动解析）
+    split/         规则模式：按域名分流解析 + 隧道路由注入
+      mod.rs         平台无关部分：规划、账本、注入判定、直连例外
+      windows.rs     NRPT、系统 DNS 缓存扫描、主动解析、动态 /32、绕过连接点名
     local_dns/     本机 DNS 转发器监听地址，按平台拆文件（macOS 随机高位端口 / Windows 不用转发器、不占 53）
       mod.rs       平台分派与常量再导出
       macos.rs     绑 127.0.0.1 的随机端口，不占 53

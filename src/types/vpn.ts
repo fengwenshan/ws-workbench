@@ -118,6 +118,19 @@ export interface NetworkSnapshot {
   local_subnets: string[]
 }
 
+/** 「检查网络」的结果（后端 `vpn_check_network`） */
+export interface NetworkCheck {
+  /** 出口是否相对连接时的基线变了 */
+  changed: boolean
+  /** 探活结果；changed 为 true 时不探，为 null */
+  healthy: boolean | null
+  should_redial: boolean
+  /** 后端给日志的一句话 */
+  reason: string
+  before: NetworkSnapshot | null
+  after: NetworkSnapshot
+}
+
 /** 服务端下发的「公司内网」范围：只展示，不自动生效 */
 export interface ServerScope {
   /** 服务端下发的默认域名（已归一化） */
@@ -150,6 +163,13 @@ export interface VpnStatus {
   server_scope?: ServerScope
   /** 布线后需要用户处理的提示（例如系统代理会绕开按域名分流） */
   warnings?: string[]
+  /**
+   * 分流是否真的可用（首批内网地址已注入）。
+   *
+   * `phase === 'connected'` 只代表路由/NRPT 装好，规则域名此刻可能还解析不到
+   * 内网地址；系统通知由后端等这个标志再发。老版本 status.json 里没有这个字段。
+   */
+  ready?: boolean
   error: string
   pid: number
   started_at: string

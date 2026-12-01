@@ -190,3 +190,17 @@ mod tests {
         assert!(parent_dir("   ").is_err());
     }
 }
+
+
+/// LANLink 运行日志（内存环形缓冲，进程退出即消失）。
+#[tauri::command]
+pub fn lan_share_logs(max_lines: Option<usize>) -> Vec<crate::lanshare::logs::LanLogLine> {
+    crate::lanshare::logs::read(max_lines.unwrap_or(200))
+}
+
+
+/// 清空 LANLink 内存日志。
+#[tauri::command]
+pub fn lan_share_clear_logs() {
+    crate::lanshare::logs::clear();
+}

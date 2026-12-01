@@ -1,0 +1,801 @@
+//! Windows 侧的按域名分流实现：NRPT、系统 DNS 缓存扫描、主动解析与动态 `/32` 注入。
+//!
+//! 为什么单独一个文件：这些代码**只在 Windows 上编译**，里面全是 PowerShell 与 NRPT
+//! 语义；和 macOS 的「本机转发器 + `/etc/resolver`」放在同一个文件里，改一边很容易
+//! 顺手动到另一边（AGENTS.md §7）。
+//!
+//! 边界：
+//! - 平台无关的规划、账本、注入判定留在 `super`（`split/mod.rs`）；
+//! - 这里只做「Windows 上怎么把域名解析变成隧道路由」；
+//! - 与 `split/macos.rs` 互不引用。
+
+use super::*;
+
+/// Windows：单次主动解析的超时。内网 DNS 正常是毫秒级，1.5s 足够，
+/// 也避免一条不通的上游把整轮解析拖到十几秒。
+#[cfg(target_os = "windows")]
+const RESOLVE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Windows：按域名解析出来的地址多久刷新一次（服务端可能做轮询/负载均衡）
+#[cfg(target_os = "windows")]
+const RESOLVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Windows：系统 DNS 缓存多久扫一次。
+///
+/// 回退路径下用户态看不到子域查询，但应用解析过的名字会留在 DNS Client 缓存里；
+/// 每 3 秒扫一遍，`DOMAIN-SUFFIX` 的任意子域最多晚 3 秒拿到 `/32` 路由，
+/// 而不是「只能解析规则里写死的字面域名」。
+#[cfg(target_os = "windows")]
+const CACHE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+/// 连接后的前这么多轮改用 1 秒间隔扫缓存。
+///
+/// 现场：连上 30 多秒后第一次访问某个新子域（`api.risencn.com`），应用先解析、
+/// 再拿一个还没有路由的地址去连，我们最多要 3 秒后才发现它进了缓存，加上应用
+/// 自己的重试退避，体感是「点了之后还要等 5 秒」。刚连上的那分钟正是这种
+/// 「第一次访问」最密集的时候，把这段时间的发现间隔压到 1 秒，代价是每分钟多
+/// 起 40 次 PowerShell，之后回到 3 秒。
+#[cfg(target_os = "windows")]
+const FAST_SCAN_ROUNDS: u64 = 60;
+
+/// 就绪后「隧道真的通了」的探测：最多等多久、探哪些端口。
+///
+/// 443 / 80 是内网服务最常见的入口；探不通不算错误（目标可能用别的端口），
+/// 到点就按已连接处理，只记一行日志。
+#[cfg(target_os = "windows")]
+const USABLE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+#[cfg(target_os = "windows")]
+const USABLE_PROBE_PORTS: [u16; 2] = [443, 80];
+
+/// Windows：每扫几次缓存做一轮字面域名的主动解析（15 秒 / 3 秒 = 5）
+#[cfg(target_os = "windows")]
+const CACHE_ROUNDS_PER_RESOLVE: u64 = 5;
+
+/// Windows：每扫几轮缓存复检一次已注入的 `/32`（路由可能被别的软件删掉）。
+/// 复检以外的轮次只装新增地址，不再每 3 秒重装一遍（每条都是一次 PowerShell）。
+#[cfg(target_os = "windows")]
+const RECONFIRM_ROUNDS: u64 = 5;
+
+/// Windows：一轮解析最多等多久（域名多、并发线程多时兜底）
+#[cfg(target_os = "windows")]
+const RESOLVE_ROUND_DEADLINE: Duration = Duration::from_secs(5);
+
+/// 后台解析线程主体（Windows）：扫系统 DNS 缓存 + 定期主动解析 -> 注入隧道路由。
+#[cfg(target_os = "windows")]
+pub(super) fn resolve_loop(
+    domains: Vec<String>,
+    rules: Vec<DomainRule>,
+    server_ips: Vec<Ipv4Addr>,
+    memo: DnsMemo,
+    upstreams: Vec<SocketAddrV4>,
+    tun_dev: String,
+    tun_index: u32,
+    dynamic: Arc<Mutex<BTreeSet<Ipv4Addr>>>,
+    stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    usable: Arc<AtomicBool>,
+    seed: Vec<Ipv4Addr>,
+    session: VpnSession,
+) {
+    let mut first = true;
+    // 注入失败时只在错误变化时记一行：每 15 秒刷同一条会把 worker.log 冲垮
+    let mut last_error = String::new();
+    let mut cache_error: Option<String> = None;
+    let mut round: u64 = 0;
+    // 主动解析的名单 = 规则里的字面域名 + 以前见过、且现在仍然该走隧道的子域。
+    // 后者就是用户马上要打开的那几个（cas / api / npm …），只靠缓存扫描的话首批
+    // 拿不到它们，通知弹了、页面还要再等几秒。
+    let mut resolve_names = domains.clone();
+    for sub in session.known_subs() {
+        if tunnels_domain(&rules, &sub) && !resolve_names.iter().any(|n| n == &sub) {
+            resolve_names.push(sub);
+        }
+    }
+    // 第 0 轮直接用调用方在 flush 之前拍下的缓存快照：缓存刚被清空，这时再扫一遍
+    // 只会是空的，白起一次 PowerShell。
+    let mut seed = Some(seed);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut found: Vec<Ipv4Addr> = seed.take().unwrap_or_default();
+        // 回退路径下用户态看不到子域查询，但 DNS Client 的缓存里有应用刚解析过的
+        // 名字。每轮扫一遍，`DOMAIN-SUFFIX` 的任意子域也能补进隧道。
+        if round > 0 {
+            match scan_system_dns_cache(&rules, &server_ips, &dynamic, &memo, &session) {
+                Ok(ips) => found.extend(ips),
+                Err(e) => {
+                    if cache_error.as_deref() != Some(e.as_str()) {
+                        session.append_log(&format!(
+                            "[分流] 读取系统 DNS 缓存失败：{}（只影响子域自动补路由）",
+                            e
+                        ));
+                        cache_error = Some(e);
+                    }
+                }
+            }
+        }
+        if round % CACHE_ROUNDS_PER_RESOLVE == 0 {
+            found.extend(resolve_all(&resolve_names, &upstreams));
+        }
+        match sync_dynamic_routes(
+            &found,
+            tun_index,
+            &tun_dev,
+            &dynamic,
+            &session,
+            &server_ips,
+            round % RECONFIRM_ROUNDS == 0,
+        ) {
+            Ok(added) => {
+                if !last_error.is_empty() {
+                    session.append_log("[分流] 内网地址注入隧道已恢复");
+                    last_error.clear();
+                }
+                if first {
+                    session.append_log(&format!(
+                        "[分流] 按域名解析：{} 个域名，首批注入 {} 个内网地址；\
+                         之后扫系统 DNS 缓存补子域（刚连接的一分钟每秒一次，之后每 {} 秒），\
+                         每 {} 秒主动解析一次字面域名",
+                        domains.len(),
+                        added,
+                        CACHE_POLL_INTERVAL.as_secs(),
+                        RESOLVE_INTERVAL.as_secs()
+                    ));
+                    if added == 0 {
+                        session.append_log(
+                            "[分流] 首批没有拿到可用的内网地址：VPN DNS 可能经隧道不可达，\
+                             或这些域名本身没有 A 记录；登录完成后浏览器解析过的子域\
+                             会由系统 DNS 缓存补进隧道（最多晚几秒）",
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                if e != last_error {
+                    session.append_log(&format!("[分流] 内网地址注入隧道失败：{}", e));
+                    last_error = e;
+                }
+            }
+        }
+        first = false;
+        // 「就绪」= 首批地址注入**并且**补扫过一轮缓存。第 0 轮只能覆盖「连接前
+        // 缓存里已有的 + 记住的子域」；隧道刚起来的那一两秒里，先前连不上的程序
+        // 会集中重试解析，这些名字正好落在第 1 轮（不睡，立刻扫）。等这一轮再置
+        // 就绪，系统通知才不会比用户真正要的那个地址早（实机 22:34：通知之后
+        // 1 秒才发现 cas / api，用户体感就是「通知弹了但还打不开」）。
+        if round == 0 {
+            // 探测从第 0 轮注入完就开始，和后面那轮补扫并行：地址这时候已经进隧道了，
+            // 没必要等补扫跑完再探（实机那 0.8 秒是白等的）。
+            spawn_usable_probe(
+                Arc::clone(&dynamic),
+                Arc::clone(&usable),
+                Arc::clone(&stop),
+                session.clone(),
+            );
+        }
+        if round == 1 {
+            ready.store(true, Ordering::Relaxed);
+        }
+        round += 1;
+        // 第 0 轮之后不睡：第 1 轮紧接着跑，别为了等一个扫描周期把就绪往后拖 1 秒。
+        let interval = if round <= 1 {
+            Duration::ZERO
+        } else if round <= FAST_SCAN_ROUNDS {
+            Duration::from_secs(1)
+        } else {
+            CACHE_POLL_INTERVAL
+        };
+        // 分片睡眠：teardown 时最多 200ms 就能退出，不用等满一个扫描周期
+        let deadline = std::time::Instant::now() + interval;
+        while std::time::Instant::now() < deadline {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// 扫系统 DNS Client 缓存，挑出该进隧道的 A 记录（Windows）。
+///
+/// 回退路径（NRPT 直连 VPN DNS）下应用解析过的名字会留在缓存里，这是唯一能在
+/// 「应用拿到地址之后」补装 `/32` 的时机；最多晚一个 [`CACHE_POLL_INTERVAL`]。
+/// 只返回「当前仍该走隧道」的地址（含已经注入过的，交给调用方幂等补装），
+/// 首次发现时顺手记一行「哪个子域带来的」，现场一眼能对上。
+/// 直连例外在这里同样生效：规则判定为直连的名字不会补路由。
+///
+/// 首批地址注入之后探一次「隧道真的通了没有」。
+///
+/// 路由装进内核 ≠ 能收发：服务端的回程路由、NAT 会话、目标端口没起来，任何一种
+/// 都会让「通知已连接、页面转圈」重复出现。这里对**已经注入隧道的内网地址**做
+/// 一次真实 TCP 连接（443 / 80，都是内网服务最常见的入口），连上就算可用。
+///
+/// 探测只决定通知何时发：超时也置可用，只记一行日志 —— 目标可能确实不监听
+/// 这两个端口，不能让通知永久卡住。
+#[cfg(target_os = "windows")]
+fn spawn_usable_probe(
+    dynamic: Arc<Mutex<BTreeSet<Ipv4Addr>>>,
+    usable: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    session: VpnSession,
+) {
+    let _ = std::thread::Builder::new()
+        .name("ws-vpn-probe".to_string())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let deadline = started + USABLE_PROBE_TIMEOUT;
+            loop {
+                let targets: Vec<Ipv4Addr> = dynamic
+                    .lock()
+                    .map(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+                for ip in &targets {
+                    for port in USABLE_PROBE_PORTS {
+                        let addr = SocketAddrV4::new(*ip, port);
+                        let ok = std::net::TcpStream::connect_timeout(
+                            &addr.into(),
+                            Duration::from_millis(400),
+                        )
+                        .is_ok();
+                        if ok {
+                            session.append_log(&format!(
+                                "[就绪] 隧道真的通了：{}:{} 已能连接（首批地址注入后 {} 毫秒），随后置就绪并通知",
+                                ip,
+                                port,
+                                started.elapsed().as_millis()
+                            ));
+                            usable.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    session.append_log(&format!(
+                        "[就绪] {} 秒内没有探通内网的 443/80 端口（目标可能不监听），先按已连接处理",
+                        USABLE_PROBE_TIMEOUT.as_secs()
+                    ));
+                    usable.store(true, Ordering::Relaxed);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+}
+
+/// 缓存里的每一条（含直连例外的）都先进 [`DnsMemo`]：回退路径没有转发器，
+/// 热更新又会在 teardown 里清空 DNS Client 缓存（`Clear-DnsClientCache`），
+/// 只靠「等应用重新查询」的话删掉例外又要等到重连；记下账才能在重新布线时
+/// 立刻补注入。
+#[cfg(target_os = "windows")]
+pub(super) fn scan_system_dns_cache(
+    rules: &[DomainRule],
+    server_ips: &[Ipv4Addr],
+    dynamic: &Arc<Mutex<BTreeSet<Ipv4Addr>>>,
+    memo: &DnsMemo,
+    session: &VpnSession,
+) -> Result<Vec<Ipv4Addr>, String> {
+    let value = crate::winps::run_json(&build_dns_cache_script())?;
+    let known: BTreeSet<Ipv4Addr> = dynamic.lock().map(|set| set.clone()).unwrap_or_default();
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for (name, ip) in parse_dns_cache(value) {
+        if covered_by_rules(rules, &name) {
+            record_answers(memo, &name, &[ip]);
+        }
+        if !tunnels_domain(rules, &name) || !injectable(ip, server_ips) {
+            continue;
+        }
+        // 已经在 dynamic 里的地址也要返回：sync_dynamic_routes 每轮对「本轮所有
+        // 地址」重跑一次幂等的 ensure，别的软件删掉某条子域 /32 时才能补回来。
+        // 只把「首次发现」的映射写日志，避免每轮刷同一行。
+        if out.contains(&ip) {
+            continue;
+        }
+        if !known.contains(&ip) {
+            session.append_log(&format!(
+                "[分流] 系统 DNS 缓存发现子域 {} -> {}，补注入隧道",
+                name, ip
+            ));
+            // 记下名字：下一次连接先主动解析一遍，用户第一个点击就不用再等这一圈
+            let _ = session.remember_sub(&name);
+        }
+        out.push(ip);
+    }
+    Ok(out)
+}
+
+/// 扫缓存的 PowerShell：只要 A 记录（Type=1），字段固定是 `Entry` / `Data`。
+#[cfg(target_os = "windows")]
+pub(super) fn build_dns_cache_script() -> String {
+    "ConvertTo-Json -InputObject @(Get-DnsClientCache -ErrorAction SilentlyContinue | \
+     Where-Object { $_.Type -eq 1 } | Select-Object Entry,Data) -Compress"
+        .to_string()
+}
+
+/// 并发解析所有域名，等一轮的结果（Windows）。
+#[cfg(target_os = "windows")]
+pub(super) fn resolve_all(domains: &[String], upstreams: &[SocketAddrV4]) -> Vec<Ipv4Addr> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let mut pending = 0usize;
+    for domain in domains {
+        let tx = tx.clone();
+        let name = domain.clone();
+        let upstreams = upstreams.to_vec();
+        // 一个域名一个线程：单个域名超时不会把后面的域名一起拖住
+        std::thread::spawn(move || {
+            let ips = query_a_records(&name, &upstreams);
+            let _ = tx.send(ips);
+        });
+        pending += 1;
+    }
+    drop(tx);
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    let deadline = std::time::Instant::now() + RESOLVE_ROUND_DEADLINE;
+    while pending > 0 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(ips) => {
+                out.extend(ips);
+                pending -= 1;
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// 直接向 VPN DNS 发一个 A 查询（Windows）。
+///
+/// 不走系统解析器：这里要的就是「隧道那头的答案」，系统解析器此时由 NRPT 接管，
+/// 再走 `getaddrinfo` 会把查询绕回 DNS Client，既拿不到刚解析的地址，也可能递归。
+#[cfg(target_os = "windows")]
+pub(super) fn query_a_records(name: &str, upstreams: &[SocketAddrV4]) -> Vec<Ipv4Addr> {
+    let id = query_id(name);
+    let Some(query) = dns_client::build_query(name, id) else {
+        return Vec::new();
+    };
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    let _ = socket.set_read_timeout(Some(RESOLVE_TIMEOUT));
+    let mut buf = [0u8; 4096];
+    for upstream in upstreams {
+        if socket.send_to(&query, upstream).is_err() {
+            continue;
+        }
+        let Ok((len, _)) = socket.recv_from(&mut buf) else {
+            continue;
+        };
+        if dns_client::is_response_to(&buf[..len], id) {
+            return dns_client::parse_a_records(&buf[..len]);
+        }
+    }
+    Vec::new()
+}
+
+/// 查询 ID：域名哈希 + 纳秒，避免同一域名在同一毫秒内重复时撞 ID。
+#[cfg(target_os = "windows")]
+pub(super) fn query_id(name: &str) -> u16 {
+    let mut hash = 0x811c9dc5u32;
+    for byte in name.as_bytes() {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    (hash ^ nanos) as u16
+}
+
+/// 把一批解析出来的地址装成隧道路由，返回本次新增几个（Windows）。
+///
+/// 每轮都把「本轮所有地址」交给 `ensure_onlink_routes`（幂等）：这样即使路由被
+/// 别的软件删掉，下一轮也会补回来，而不是因为集合里已有这个 IP 就永远不管它。
+#[cfg(target_os = "windows")]
+pub(super) fn sync_dynamic_routes(
+    found: &[Ipv4Addr],
+    tun_index: u32,
+    tun_dev: &str,
+    dynamic: &Arc<Mutex<BTreeSet<Ipv4Addr>>>,
+    session: &VpnSession,
+    server_ips: &[Ipv4Addr],
+    recheck: bool,
+) -> Result<usize, String> {
+    let mut wanted: Vec<Ipv4Addr> = Vec::new();
+    for ip in found {
+        if injectable(*ip, server_ips) && !wanted.contains(ip) {
+            wanted.push(*ip);
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(0);
+    }
+    let before: BTreeSet<Ipv4Addr> = dynamic.lock().map(|set| set.clone()).unwrap_or_default();
+    // 集合没变、又不是复检轮：没必要每 3 秒把同样的 /32 重装一遍（每条都是一次
+    // PowerShell）。复检留着是因为路由可能被别的软件删掉，见上面的说明。
+    let changed = wanted.iter().any(|ip| !before.contains(ip));
+    if !changed && !recheck {
+        return Ok(0);
+    }
+    let cidrs: Vec<String> = wanted.iter().map(|ip| format!("{}/32", ip)).collect();
+    route::ensure_onlink_routes(&cidrs, tun_index, 1)?;
+    let mut added = 0usize;
+    if let Ok(mut set) = dynamic.lock() {
+        for ip in wanted {
+            if set.insert(ip) && !before.contains(&ip) {
+                added += 1;
+                session.append_log(&format!("[分流] 内网 IP {} 已注入隧道 {}", ip, tun_dev));
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// 按 PID 查进程名。查不到就不给名字，日志里退回 `pid N`。
+#[cfg(target_os = "windows")]
+pub(super) fn process_names(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    use std::collections::HashMap;
+
+    let mut names = HashMap::new();
+    let list = pids
+        .iter()
+        .map(|pid| pid.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "Get-Process -Id {} -ErrorAction SilentlyContinue | \
+         Select-Object Id,ProcessName | ConvertTo-Json -Compress",
+        list
+    );
+    let Ok(text) = crate::winps::run(&script) else {
+        return names;
+    };
+    let Ok(json) = crate::winps::parse_json(&text) else {
+        return names;
+    };
+    for item in crate::winps::json_array(json) {
+        let id = item.get("Id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let name = item
+            .get("ProcessName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if id != 0 && !name.is_empty() {
+            names.insert(id, name);
+        }
+    }
+    names
+}
+
+// ======================= SplitTunnel 的 Windows 实现 =======================
+//
+// 平台方法放在这里而不是 `split/mod.rs`：改 NRPT / 缓存扫描时不该让 macOS 的文件
+// 出现在 diff 里。字段可见性由子模块继承，不需要额外的 getter。
+impl SplitTunnel {
+    /// Windows：把所有隧道路由合成一次 PowerShell 下发。
+    ///
+    /// 每条路由单独起一次 `powershell.exe` 在实机上要 0.9~2.4 秒（进程启动占大头），
+    /// 固定路由 + IP 规则通常 3~6 条，就是 3~5 秒，全压在「点连接到能用」的路上。
+    /// `ensure_onlink_routes` 把「查存在性 + 缺哪条补哪条」写进同一个脚本，一次进程
+    /// 干完；脚本是幂等的，热更新时重复调用也不会重复加路由。
+    ///
+    /// 整批失败才退回逐条：那样才能定位到具体哪条装不上（单条失败不拖累其它规则）。
+    pub(super) fn apply_tunnel_routes_batch(
+        &mut self,
+        dns: &[String],
+        rules: &[String],
+        session: &VpnSession,
+    ) -> BTreeMap<String, String> {
+        let mut failed = BTreeMap::new();
+        let mut all: Vec<String> = dns.iter().cloned().collect();
+        all.extend(rules.iter().cloned());
+        if all.is_empty() {
+            return failed;
+        }
+        let index = self.tun_index();
+        match crate::vpn::route::ensure_onlink_routes(&all, index, 1) {
+            Ok(()) => {}
+            Err(e) => {
+                session.append_log(&format!(
+                    "[分流] 批量下发 {} 条隧道路由失败：{}；改为逐条重试",
+                    all.len(),
+                    e
+                ));
+                for cidr in &all {
+                    if let Err(err) = crate::vpn::route::ensure_onlink_routes(
+                        std::slice::from_ref(cidr),
+                        index,
+                        1,
+                    ) {
+                        failed.insert(cidr.clone(), err);
+                    }
+                }
+            }
+        }
+        failed
+    }
+
+    /// Windows：NRPT 直接指向 VPN DNS，不用本机转发器（也不占 53）。
+    ///
+    /// 原设计是「NRPT 指向本机转发器 → 转发器按应答装 `/32` → 再回包」，这样
+    /// `DOMAIN-SUFFIX` 的任意子域都能在应用拿到地址之前完成布线。实测这条路在
+    /// Windows 上走不通：NRPT 写 `127.0.0.1` / `127.0.0.2` 都能写进去，但 DNS
+    /// Client 不会把查询送到回环地址（两次实机探针各 2.5 秒零查询），只能回退。
+    /// 既然后者必然退化，不如一开始就不绑 53：Clash / dnsmasq / AdGuard 继续
+    /// 用着它们的 53，`-vpn` 也不会在连接瞬间和它们抢端口。
+    ///
+    /// 代价是子域路由依赖「扫系统 DNS 缓存 + 主动解析」补齐，首个请求可能失败一次
+    /// （日志与 `docs/features.md` 都写明了）。
+    pub(super) fn install_windows_resolver(&mut self, session: &VpnSession) -> Result<(), String> {
+        session.append_log(
+            "[分流] 不用本机转发器：Windows DNS Client 不把指向回环地址的 NRPT 查询送出来\
+             （实测 127.0.0.1 / 127.0.0.2 都收不到），也不占用 53 端口；\
+             改走「NRPT 直连 VPN DNS + 后台解析」",
+        );
+
+        // NRPT 直接指向 VPN DNS：用户态看不到子域查询，只能靠后台主动解析 +
+        // 扫系统 DNS 缓存补齐子域路由。
+        match self.apply_nrpt(session, &self.vpn_dns.clone()) {
+            Ok(count) if count > 0 => {
+                self.nrpt_installed = true;
+                session.append_log(&format!(
+                    "[分流] 已写好 {} 条 NRPT 规则（域名 + 前导点子域后缀），命中即交给 VPN DNS {:?}；\
+                     子域地址从系统 DNS 缓存补齐",
+                    count, self.vpn_dns
+                ));
+                Ok(())
+            }
+            Ok(_) => {
+                // 计数器为 0 有可能是脚本输出没解析出来；再用一次列表确认，避免误判。
+                if crate::vpn::win_dns::installed_domains()
+                    .map(|domains| domains.is_empty())
+                    .unwrap_or(true)
+                {
+                    Err("NRPT 规则一条都没写进去：域名交给 VPN DNS 的布线没有生效".to_string())
+                } else {
+                    self.nrpt_installed = true;
+                    session.append_log(&format!(
+                        "[分流] 已为 {} 个域名配置按域名解析（NRPT），命中即交给 VPN DNS {:?}",
+                        self.domains.len(),
+                        self.vpn_dns
+                    ));
+                    Ok(())
+                }
+            }
+            Err(e) => {
+                // 退而求其次：把 VPN DNS 配到隧道网卡上。这样内网域名至少能解析，
+                // 代价是这台机器所有 DNS 都可能经隧道（NRPT 只覆盖列出的域名）。
+                match crate::vpn::win_dns::set_interface_dns(self.tun_index(), &self.vpn_dns) {
+                    Ok(()) => {
+                        self.adapter_dns_fallback = true;
+                        session.append_log(&format!(
+                            "[分流] 按域名解析（NRPT）不可用：{}；已退回「只给隧道网卡配 DNS」{}，\
+                             内网域名仍可解析，但公共域名也可能走 VPN DNS",
+                            e, self.tun_dev
+                        ));
+                        Ok(())
+                    }
+                    Err(e2) => Err(format!(
+                        "按域名解析（NRPT）配置失败：{}；退回隧道网卡 DNS 也失败：{}",
+                        e, e2
+                    )),
+                }
+            }
+        }
+    }
+    /// 一条 PowerShell 删完本会话注入隧道的所有路由（动态 `/32` + 固定路由）。
+    ///
+    /// 逐条删是 6~8 次进程（每次 1 秒上下），而关机/重启前我们只买得到几秒预算
+    /// （Windows 给应用的终止时间默认 5 秒），实测那样几乎必然超时 —— 等于关机时
+    /// 一条路由都没撤掉，全靠下次开机兜底。这里按「先查存在再删」同一套幂等写法
+    /// 合并成一次调用。
+    ///
+    /// 只删挂在隧道网卡上的那几条：同样前缀在物理网卡上的路由不碰。
+    pub(super) fn teardown_tunnel_routes(&mut self) {
+        let mut cidrs: Vec<String> = Vec::new();
+        if let Ok(dynamic) = self.dynamic.lock() {
+            for ip in dynamic.iter() {
+                cidrs.push(format!("{}/32", ip));
+            }
+        }
+        cidrs.extend(self.static_routes.iter().cloned());
+        if cidrs.is_empty() {
+            return;
+        }
+        // 收工阶段：删不掉也不能把断开卡住，下次开机 `cleanup_stale` 还会再扫一遍。
+        let _ = crate::winps::run(&teardown_routes_script(&cidrs, self.tun_index()));
+    }
+    /// 写 NRPT（命名空间与服务器都没变就跳过重写），写完校验，缺失时重写一次。
+    ///
+    /// 每次连接都「删光再写」会让 DNS 客户端在删除与新增之间读到半张策略表；
+    /// 这里只在规则真的变了时才重写，并把系统实际存下来的值记进日志。
+    ///
+    /// 判等必须带 `NameServers`：服务端换过 DNS、或上次写的是另一组服务器时，
+    /// 命名空间一样但服务器不一样；只看命名空间会跳过重写，NRPT 还指着旧地址。
+    pub(super) fn apply_nrpt(&mut self, session: &VpnSession, servers: &[Ipv4Addr]) -> Result<usize, String> {
+        let wanted: Vec<(String, Vec<Ipv4Addr>)> = crate::vpn::win_dns::desired_namespaces(&self.domains)
+            .into_iter()
+            .map(|namespace| (namespace, servers.to_vec()))
+            .collect();
+        // 本次连接第一次写：worker 启动时的 cleanup_stale 已经把我们自己的规则全删了，
+        // 没必要先起一次 PowerShell 去读（实机 1.3 秒）。只有同一实例里再进来（热更新 /
+        // 重连）才需要判等——那时规则还在，能省掉一次无谓的重写。
+        if self.nrpt_written {
+            let installed = crate::vpn::win_dns::installed_rules().unwrap_or_default();
+            if crate::vpn::win_dns::rules_cover(&wanted, &installed) {
+                session.append_log(&format!(
+                    "[分流] NRPT 规则未变（{} 条，指向 {:?}），跳过重写",
+                    wanted.len(),
+                    servers
+                ));
+                return Ok(wanted.len());
+            }
+        }
+        // 写和校验在同一个 PowerShell 里完成（见 `apply_and_list_rules`）：现场出现过
+        // 「写入返回成功、实际没生效」，这一步不能省，但也不用再单独起一次进程去读。
+        let (mut count, after) = crate::vpn::win_dns::apply_and_list_rules(&self.domains, servers)?;
+        self.nrpt_written = true;
+        if count > 0 && !crate::vpn::win_dns::rules_cover(&wanted, &after) {
+            session.append_log(&format!(
+                "[分流] NRPT 写完后规则不完整（现有 {:?}），重写一次",
+                after
+            ));
+            count = crate::vpn::win_dns::apply_namespace_rules(&self.domains, servers)?;
+        }
+        Ok(count)
+    }
+    /// 起后台解析线程（Windows，回退路径）。
+    ///
+    /// NRPT 把查询交给系统 DNS Client，用户态看不到应答，所以拿不到「应用刚解析了
+    /// 哪个地址」这个时机。这里用两条腿补：
+    /// - 每 [`CACHE_POLL_INTERVAL`] 扫一遍系统 DNS 缓存，把应用刚解析过的**任意子域**
+    ///   （只要属于规则里的域名）补成 `/32` 路由 —— `DOMAIN-SUFFIX` 因此不再要求
+    ///   用户逐条写完整域名；
+    /// - 每 [`RESOLVE_INTERVAL`] 直接向 VPN DNS 主动解析规则里的字面域名，覆盖
+    ///   「还没人访问过」和「服务端轮询地址」两种情况。
+    pub(super) fn start_resolve_thread(
+        &mut self,
+        session: &VpnSession,
+        seed: Vec<Ipv4Addr>,
+    ) -> Result<(), String> {
+        let domains = self.tunnel_domains();
+        let rules = self.rules.clone();
+        let server_ips = self.server_ips.clone();
+        let memo = Arc::clone(&self.memo);
+        let upstreams: Vec<SocketAddrV4> = self
+            .vpn_dns
+            .iter()
+            .map(|ip| SocketAddrV4::new(*ip, 53))
+            .collect();
+        let tun_dev = self.tun_dev.clone();
+        let tun_index = self.tun_index();
+        let dynamic = Arc::clone(&self.dynamic);
+        let stop = Arc::clone(&self.stop);
+        let ready = Arc::clone(&self.ready);
+        let usable = Arc::clone(&self.usable);
+        let log = session.clone();
+        let handle = std::thread::Builder::new()
+            .name("ws-dns-resolver".to_string())
+            .spawn(move || {
+                resolve_loop(
+                    domains,
+                    rules,
+                    server_ips,
+                    memo,
+                    upstreams,
+                    tun_dev,
+                    tun_index,
+                    dynamic,
+                    stop,
+                    ready,
+                    usable,
+                    seed,
+                    log,
+                )
+            })
+            .map_err(|e| format!("启动按域名解析线程失败：{}", e))?;
+        self.thread = Some(handle);
+        Ok(())
+    }
+    /// 找出「连的是规则内网地址、却不是从隧道发出的」连接并生成日志行。
+    ///
+    /// 为什么需要：路由注入只能影响**新连接**的选路。已经在跑的连接（典型是
+    /// nginx / 数据库客户端这种长连接代理）会一直走原来的物理网卡，表现就是
+    /// 「走 nginx 代理出去的请求不受规则限制」——用户在界面上看不到任何异常，
+    /// 只有日志能说清「不是规则没生效，是这条连接早于规则建立」。
+    ///
+    /// 判定依据：远端落在我们的隧道路由里（`/32` 与 IP 规则网段），而本地地址
+    /// 不是隧道网卡上的地址。反过来「从隧道发出」的连接直接跳过。
+    pub(super) fn report_bypassing_connections(&mut self) -> Vec<String> {
+        let routed = self.routed_cidrs();
+        if routed.is_empty() {
+            return Vec::new();
+        }
+
+        let script = format!(
+            "$ErrorActionPreference='SilentlyContinue'; \
+             $tun=@(Get-NetIPAddress -InterfaceIndex {} -AddressFamily IPv4 | \
+               ForEach-Object {{ $_.IPAddress }}); \
+             $conns=@(Get-NetTCPConnection -State Established | \
+               Where-Object {{ $_.RemoteAddress -match '^\\d+\\.\\d+\\.\\d+\\.\\d+$' }} | \
+               ForEach-Object {{ [pscustomobject]@{{ local=$_.LocalAddress; \
+                 remote=$_.RemoteAddress; pid=[int]$_.OwningProcess }} }}); \
+             [pscustomobject]@{{ tun=$tun; conns=$conns }} | ConvertTo-Json -Depth 4 -Compress",
+            self.tun_index
+        );
+        let Ok(json) = crate::winps::run_json(&script) else {
+            return Vec::new();
+        };
+        let found = bypassing_from_value(&json, &routed);
+        let fresh = fresh_bypass_connections(&found, &mut self.bypass_reported);
+        if fresh.is_empty() {
+            return Vec::new();
+        }
+
+        let pids: Vec<u32> = {
+            let mut list: Vec<u32> = fresh.iter().map(|conn| conn.pid).collect();
+            list.sort_unstable();
+            list.dedup();
+            list
+        };
+        let names = process_names(&pids);
+        bypass_report_lines(&fresh, &names)
+    }
+}
+
+    /// 生成「一条命令删完这批隧道路由」的脚本（纯函数，便于单测断言形态）。
+///
+/// 每条都先查存在再删：接口已经消失时 `Remove-NetRoute` 会以非 0 退出，
+/// 而收工阶段不该因为「本来就没了」报错。
+fn teardown_routes_script(cidrs: &[String], index: u32) -> String {
+    let list = cidrs
+        .iter()
+        .map(|cidr| format!("'{}'", cidr))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "foreach ($c in @({list})) {{ \
+           if (@(Get-NetRoute -DestinationPrefix $c -InterfaceIndex {index} \
+             -PolicyStore ActiveStore -ErrorAction SilentlyContinue).Count -gt 0) {{ \
+             Remove-NetRoute -DestinationPrefix $c -InterfaceIndex {index} -Confirm:$false \
+               -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null }} }}",
+        list = list,
+        index = index
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teardown_deletes_every_tunnel_route_in_one_process() {
+        let cidrs = vec![
+            "192.168.6.185/32".to_string(),
+            "192.168.18.41/32".to_string(),
+            "223.5.5.5/32".to_string(),
+            "10.0.0.0/8".to_string(),
+        ];
+        let script = teardown_routes_script(&cidrs, 8);
+        for cidr in &cidrs {
+            assert!(
+                script.contains(&format!("'{}'", cidr)),
+                "{} 没进删除列表",
+                cidr
+            );
+        }
+        // 只删隧道网卡上的，别把物理网卡上同前缀的路由一起删了
+        assert_eq!(script.matches("-InterfaceIndex 8").count(), 2);
+        // 一条脚本一次进程：循环写在外层，不是每个网段拼一条命令
+        assert_eq!(script.matches("foreach ($c in @(").count(), 1);
+        assert_eq!(script.matches("Remove-NetRoute").count(), 1);
+    }
+}

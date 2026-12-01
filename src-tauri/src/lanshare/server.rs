@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::AppHandle;
 
+use super::logs;
 use super::protocol::{
     self, read_json_body, read_request_head, ChatRequest, ChatResponse, ErrorResponse, FileToken,
     InfoResponse, PrepareUploadRequest, PrepareUploadResponse, RequestHead, SenderInfo,
@@ -93,6 +94,7 @@ impl HttpServer {
                 }
             }
         });
+        logs::info(format!("HTTP 服务已启动：0.0.0.0:{port}"));
         Ok(Self {
             port,
             stop,
@@ -103,6 +105,7 @@ impl HttpServer {
 
 impl Drop for HttpServer {
     fn drop(&mut self) {
+        logs::info("HTTP 服务已停止");
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -186,8 +189,25 @@ fn handle_connection(
         _ => Err((404, "接口不存在".to_string())),
     };
 
-    if let Err((status, message)) = result {
-        let _ = write_json(reader.get_mut(), status, &ErrorResponse::new(message));
+    match &result {
+        Ok(()) => logs::info(format!(
+            "{} {} ← {}",
+            head.method, head.path, source.ip()
+        )),
+        Err((status, message)) => {
+            // 4xx 是对方请求有问题（配置 / 版本不一致），5xx 是我们自己的毛病：
+            // 分开级别，排障时先看 error 那几行。
+            let line = format!(
+                "{} {} ← {} 失败 {}：{}",
+                head.method, head.path, source.ip(), status, message
+            );
+            if *status >= 500 {
+                logs::error(line);
+            } else {
+                logs::warn(line);
+            }
+            let _ = write_json(reader.get_mut(), *status, &ErrorResponse::new(message.clone()));
+        }
     }
 }
 

@@ -1,5 +1,8 @@
 <script setup lang="ts">
+import { onUnmounted, ref } from 'vue'
 import PaneResizer from '@/components/PaneResizer.vue'
+import LogDrawer from '@/components/LogDrawer.vue'
+import { clearLanShareLogs, readLanShareLogs, type LanLogLine } from '@/api/lanshare'
 import LanShareSidebar from './LanShareSidebar.vue'
 import LanChatPane from './LanChatPane.vue'
 import LanShareSettings from './LanShareSettings.vue'
@@ -21,6 +24,43 @@ const props = defineProps<{
   /** 左侧设备列表是否收起（再点一次「LANLink」图标切换，和项目树 / VPN 列表一致） */
   menuCollapsed?: boolean
 }>()
+
+/** LANLink 运行日志抽屉：打开时拉一次，随后每秒刷新（后端是内存环形缓冲，很便宜） */
+const logDrawerOpen = ref(false)
+const lanLogs = ref<LanLogLine[]>([])
+let logTimer: ReturnType<typeof setInterval> | null = null
+
+async function refreshLogs() {
+  try {
+    lanLogs.value = await readLanShareLogs(300)
+  } catch {
+    // 日志拉取失败不影响主流程
+  }
+}
+
+function openLogDrawer() {
+  logDrawerOpen.value = true
+  void refreshLogs()
+  if (logTimer) clearInterval(logTimer)
+  logTimer = setInterval(refreshLogs, 1000)
+}
+
+function closeLogDrawer() {
+  logDrawerOpen.value = false
+  if (logTimer) {
+    clearInterval(logTimer)
+    logTimer = null
+  }
+}
+
+async function clearLogs() {
+  await clearLanShareLogs()
+  await refreshLogs()
+}
+
+onUnmounted(() => {
+  if (logTimer) clearInterval(logTimer)
+})
 
 const {
   snapshot,
@@ -85,6 +125,7 @@ function toggleSettings() {
         @select="selectPeer"
         @context-menu="openPeerMenu"
         @open-settings="toggleSettings"
+        @open-logs="openLogDrawer"
       />
     </aside>
 
@@ -157,6 +198,16 @@ function toggleSettings() {
       :busy="deleteChatBusy"
       @confirm="confirmDeleteChat"
       @cancel="cancelDeleteChat"
+    />
+
+    <!-- LANLink 运行日志：和 VPN 共用抽屉组件，打开时每秒刷新 -->
+    <LogDrawer
+      v-if="logDrawerOpen"
+      title="日志"
+      :logs="lanLogs"
+      empty-text="还没有日志：启动服务、发现设备、收发文件都会记在这里"
+      @close="closeLogDrawer"
+      @clear="clearLogs"
     />
   </div>
 </template>

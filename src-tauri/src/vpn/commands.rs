@@ -11,7 +11,7 @@ use crate::vpn::guide;
 use crate::vpn::models::*;
 use crate::vpn::session::{LogCursor, VpnSession};
 use crate::vpn::models::ProxyMode;
-use crate::vpn::{elevate, notify, platform};
+use crate::vpn::{elevate, netcheck, notify, platform};
 
 /// 状态轮询间隔：既能让界面反应够快，也不会把磁盘打满
 const POLL_INTERVAL: Duration = Duration::from_millis(600);
@@ -517,6 +517,16 @@ pub fn vpn_setup_elevation(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 pub fn vpn_remove_elevation(app: AppHandle) -> Result<String, String> {
+    // macOS：移掉免密码助手（用一次授权框，删掉 sudoers 与脚本）
+    #[cfg(target_os = "macos")]
+    {
+        elevate::remove_helper_elevated()?;
+        if let Ok(session) = session_of(&app) {
+            session.append_log("[elevate] 已移除免密码助手，下次连接会重新询问密码");
+        }
+        return Ok("已移除免密码助手".to_string());
+    }
+    #[allow(unreachable_code)]
     if elevate::worker_task_exists() {
         if let Err(first) = elevate::delete_worker_task() {
             // 任务以 HIGHEST 权限注册，普通权限删除可能被拒绝。以前这里直接
@@ -849,7 +859,28 @@ pub async fn vpn_connect(
         exe.display(),
         session.dir.display()
     ));
-    let elevation = if elevate::is_elevated() {
+    // 先看能不能复用已经在跑的空闲 worker：macOS 上这能省掉一次管理员密码。
+    // 判定全在锁外做（要读文件、查进程表），失败就照常走提权。
+    let mut reused = false;
+    if !elevate::is_elevated() && idle_worker_reusable(&session, &exe) {
+        reused = wait_worker_picked_up(&session, Duration::from_secs(5));
+        if !reused {
+            // 同一个程序却没能接手：让它退出再重新提权，绝不留下两个 root worker
+            // 抢同一份 request.json（那会一个连接两个隧道）。
+            session.append_log("[启动] 空闲 worker 没接手这次请求，先让它退出再重新提权");
+            session.request_worker_retire();
+            std::thread::sleep(Duration::from_millis(600));
+        }
+    }
+    if reused {
+        session.append_log(
+            "[启动] 复用已在运行的提权 worker：本次不再弹出管理员授权框",
+        );
+    }
+
+    let elevation = if reused {
+        "复用已运行的 worker（未重新提权）".to_string()
+    } else if elevate::is_elevated() {
         match spawn_worker_directly(&exe, &session) {
             Ok(()) => "直接启动（当前已是管理员）".to_string(),
             Err(e) => {
@@ -1197,6 +1228,284 @@ pub fn vpn_get_snapshot(state: State<'_, VpnState>) -> VpnSnapshotPayload {
     }
 }
 
+/// 已经有一个空闲的提权 worker 在等活干吗。
+///
+/// macOS 每次重新 `osascript` 提权都要输一遍管理员密码。worker 在两次连接之间会
+/// 保持存活（见 `worker::wait_for_next_session`），主进程这时只要把新的 request.json
+/// 写进去就会自动开始，完全不用再提权。
+///
+/// 三道校验缺一不可：pid 还活着、记下的程序路径和本次要跑的是同一个文件
+/// （开发版与安装版共用会话目录，绝不能互相复用）、且不是「已经退出但 pid 被复用」。
+fn idle_worker_reusable(session: &VpnSession, exe: &std::path::Path) -> bool {
+    let Some((pid, stamp, worker_exe)) = session.read_worker_info() else {
+        return false;
+    };
+    if !is_process_alive(pid) {
+        return false;
+    }
+    // 再和 status.json 里的 worker pid 对一次：进程表里 pid 会被复用，
+    // 但「上一次会话记录的 worker」不会莫名其妙变成别的 pid。
+    if session.read_status().map(|status| status.pid).unwrap_or(0) != pid {
+        return false;
+    }
+    if !crate::vpn::worker::same_program(std::path::Path::new(&worker_exe), exe) {
+        return false;
+    }
+    // 自动更新后 exe 路径不变、内容变了：修改时间对不上就不要复用，
+    // 否则新版本会接着用旧版本还在内存里的 worker。
+    let current = std::fs::metadata(exe)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    stamp == current
+}
+
+/// 等空闲 worker 真正接手这次请求（阶段离开「未连接」）。
+///
+/// 复用是「写文件 + 另一个进程轮询」的异步过程，没有返回值可等。这里给 5 秒窗口：
+/// 接不上就退回原来的「重新提权」路径，宁可多输一次密码，也不能卡着连不上。
+fn wait_worker_picked_up(session: &VpnSession, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let status = session.read_status().unwrap_or_default();
+        if !matches!(status.phase, VpnPhase::Disconnected) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// 两次「自动重拨」之间至少隔这么久。
+///
+/// 换网时 DHCP 拿地址、隧道重建会让流程本身持续几秒，期间再有事件很容易叠成
+/// 连续重拨。15 秒足够熬过一次换网，又不会耽误用户真的换第二张网。
+const AUTO_REDIAL_MIN_GAP: Duration = Duration::from_secs(15);
+
+/// 上一次自动重拨的时间（Unix 毫秒），用于节流。
+static LAST_AUTO_REDIAL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unix_millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 网络真的变了（`netwatch` 发来的通知）：连着的 VPN 自动重新拨号。
+///
+/// 这里是「自动接收通知」的落点。判定顺序很重要：
+/// 1. **没网就不动**——拨了也必然失败，还会把状态刷成「连接中」误导用户；
+///    等网络恢复后会有下一次通知，那时再拨。
+/// 2. 只有**已连接**才重拨：正在连接 / 已断开时，各自有别的入口在管。
+/// 3. 节流：`AUTO_REDIAL_MIN_GAP` 内不重复拨。
+///
+/// 重拨走 `restart.flag`（worker 在原地重连），不重新提权，所以不会弹密码框。
+pub fn on_network_changed(app: &AppHandle, state: &crate::netwatch::NetworkState) {
+    let Some(vpn_state) = app.try_state::<VpnState>() else {
+        return;
+    };
+    let session = match vpn_state.0.lock() {
+        Ok(runtime) => runtime.session.clone(),
+        Err(_) => return,
+    };
+
+    if !state.online {
+        // 断网：什么都不做。日志留一行，免得事后看到「已连接」却不通时无从下手。
+        session.append_log(&format!(
+            "[网络] 物理出口已断开（{}），等待网络恢复后再重拨",
+            if state.interface.is_empty() {
+                "无默认网关"
+            } else {
+                &state.interface
+            }
+        ));
+        return;
+    }
+
+    if status_after_liveness(&session).phase != VpnPhase::Connected {
+        return;
+    }
+
+    let now = unix_millis_now();
+    let last = LAST_AUTO_REDIAL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < AUTO_REDIAL_MIN_GAP.as_millis() as u64 {
+        session.append_log("[网络] 刚重拨过，这次变化先跳过（节流 15 秒）");
+        return;
+    }
+    LAST_AUTO_REDIAL_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+
+    session.append_log(&format!(
+        "[网络] 出口变化（{} via {}）→ 自动重新拨号",
+        if state.interface.is_empty() {
+            "未知网卡"
+        } else {
+            &state.interface
+        },
+        state.gateway
+    ));
+    if let Err(err) = session.request_restart() {
+        session.append_log(&format!("[网络] 自动重拨请求写入失败：{err}"));
+    }
+}
+
+/// 让 worker 在同一个提权进程里重新拨号（不重新拉起 worker，也就不会二次要密码）。
+///
+/// 「检查网络」判定需要重拨时调它；比「断开 + 连接」少一次提权，状态也不闪成断开。
+#[tauri::command]
+pub fn vpn_request_reconnect(state: State<'_, VpnState>) -> Result<(), String> {
+    let session = {
+        let runtime = state.0.lock().map_err(|_| "内部状态锁定失败".to_string())?;
+        runtime.session.clone()
+    };
+    ensure_can_control(&session)?;
+    if status_after_liveness(&session).phase != VpnPhase::Connected {
+        return Err("VPN 未连接，无法重新拨号".to_string());
+    }
+    session.request_restart()
+}
+
+/// 「检查网络」的结果（见 docs/superpowers/specs/2026-11-29-vpn-manual-network-check-design.md）
+#[derive(serde::Serialize)]
+pub struct NetworkCheck {
+    /// 出口是否相对连接时的基线变了；没有连接基线时恒为 `false`，
+    /// 要区分「没变」和「没比对」得看 `before` 是否为空。
+    pub changed: bool,
+    /// 探活结果：`Some(true)` 通、`Some(false)` 不通。
+    /// `None` 表示没探成：网络已变化（按约定不探），或探活结果未知（服务器地址
+    /// 为空、地址非法、解析失败 / 超时）。读不到连接参数会直接报错，不落到这里。
+    pub healthy: Option<bool>,
+    /// 是否需要重新拨号
+    pub should_redial: bool,
+    /// 给日志的一句话（界面按 changed / healthy 自己挑文案）
+    pub reason: String,
+    /// 连接时的基线出口
+    pub before: Option<NetworkSnapshot>,
+    /// 当前出口
+    pub after: NetworkSnapshot,
+}
+
+/// 探活超时：VPN 服务器在同一网络内，2 秒足够区分「通」和「链路已死」。
+const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 检查当前网络相对连接时是否变化、隧道是否还活着。
+///
+/// 必须 async：采集默认出口在 Windows 上要起一次 PowerShell（1~2 秒），探活最长
+/// 2 秒；同步命令跑在主线程上，这期间窗口事件、托盘、IPC 全停。
+/// 只做判定（外加在出口变化时清掉 `dtls.state`，让下次重拨重新尝试 DTLS），重拨由
+/// 前端用 `vpn_disconnect` + `vpn_connect` 完成：那条路径的状态流转、提示、失败处理
+/// 都已经测过，没必要在这里再走一遍 worker 的生命周期。
+#[tauri::command(async)]
+pub fn vpn_check_network(state: State<'_, VpnState>) -> Result<NetworkCheck, String> {
+    let session = {
+        let runtime = state.0.lock().map_err(|_| "内部状态锁定失败".to_string())?;
+        runtime.session.clone()
+    };
+    // 锁外再读：归属判断会跑 ps / tasklist（秒级），request.json 是磁盘 IO，
+    // 都不该占着内部状态的锁。
+    // 这个命令会改共享状态（出口变化时清 `dtls.state`），和断开 / 改规则一样先过归属
+    // 判断：只读窗口不能清掉正在连接那台的 DTLS 记录。
+    ensure_can_control(&session)?;
+    let status = status_after_liveness(&session);
+    if status.phase != VpnPhase::Connected {
+        return Err("VPN 未连接，没有可比对的基线".to_string());
+    }
+    // 已连接却读不出连接参数时不能当成「缺少服务端地址」继续跑：那会静默得出
+    // 「不重拨、隧道正常」的结论，把真正的原因（文件缺失 / JSON 损坏）藏起来。
+    let server = session
+        .read_request()
+        .map_err(|e| format!("读取连接参数失败：{e}"))?
+        .server;
+
+    let after = netcheck::current_exit();
+    let before = status.snapshot.clone();
+    let changed = before
+        .as_ref()
+        .map(|baseline| netcheck::baseline_changed(baseline, &after))
+        .unwrap_or(false);
+
+    // 出口变了就不再探活，也不再为了「新网络也许放行 UDP」去试探一次 DTLS。
+    //
+    // 原来的做法是换网时清掉 `dtls.state`，让重拨重新尝试 DTLS。代价是：新网络同样
+    // 拦 UDP 时（很常见），openconnect 要等满握手超时才配置隧道——实测 12.2 秒。
+    // 用户点「检查网络」的时候要的是立刻恢复，不是一次 UDP 探测。
+    //
+    // 因此这里**保留**记录，重拨直接带 `--no-dtls`。记录不是永久的：
+    // - 超过 24 小时 TTL 自动失效（`parse_dtls_state`）；
+    // - 某次连接既没跳过 DTLS 也没被拖慢时，worker 会自己清掉它。
+    // 代价是这段时间继续走 HTTPS、少一点吞吐，不影响可用性。
+
+    // 网络变了就不必再探活：结论已经是「要重拨」，多一次连接只会拖慢响应。
+    //
+    // 探活优先走隧道：对 VPN DNS 发一条查询（它的 /32 装在隧道里）。只探服务器端口
+    // 是不够的——服务器从物理网络永远连得上，合盖唤醒 / 同名 AP / 服务端踢线时
+    // 隧道已经半死，TCP 探活照样通，于是「判正常、不重拨」，正好漏掉最该重拨的场景。
+    let mut detail = String::new();
+    let probe_outcome = if changed {
+        None
+    } else if status.applied_mode == "direct" {
+        detail = "直连模式，不做隧道探活".to_string();
+        None
+    } else if let Some(dns) = status.dns.first() {
+        let outcome = netcheck::probe_tunnel_dns(dns, NETWORK_PROBE_TIMEOUT);
+        if outcome != netcheck::ProbeOutcome::Reachable {
+            detail = format!("隧道内 DNS {dns} 无应答");
+        }
+        Some(outcome)
+    } else {
+        // 没有 VPN DNS（服务端没下发）：退回探服务器端口，聊胜于无。
+        let report = netcheck::probe_server(&server, NETWORK_PROBE_TIMEOUT);
+        detail = report.detail;
+        Some(report.outcome)
+    };
+    let (should_redial, reason) = netcheck::decide(changed, probe_outcome);
+    // 没有基线就是根本没比对过，不能说成「网络未变化」。但探活失败要重拨时，
+    // decide 的结论和原因也必须留在日志里，不能被这句覆盖掉。
+    let mut reason = if before.is_none() {
+        if should_redial {
+            format!("没有连接时的网络基线，跳过比对；{reason}")
+        } else {
+            "没有连接时的网络基线，跳过比对，仅探活".to_string()
+        }
+    } else if changed {
+        // 出口变化同时清掉了 DTLS 记录，日志要说清「下次重拨会重新试 UDP」。
+        format!("{reason}；下次重拨会重新尝试 DTLS")
+    } else {
+        reason.to_string()
+    };
+    // 探活的失败原因（隧道内无应答 / 解析超时 / 连接被拒 / 地址非法）要进日志，
+    // 否则现场只看到一句「隧道探活失败」，不知道该查 DNS 还是查服务器。
+    // `decide` 的文案本身带括号，这里用分号拼接，避免出现嵌套括号。
+    if !detail.is_empty() {
+        reason.push('；');
+        reason.push_str(&detail);
+    }
+    // 判定结果写进 worker.log：出问题时用户往往会「断开再连」，
+    // 那次连接会把日志轮转成 worker.prev.log，但至少这次判定留在了历史里。
+    session.append_log(&format!(
+        "[检查网络] {}（出口 {} via {}，拨号={}）",
+        reason,
+        after.default_if_alias,
+        after.default_gateway,
+        if should_redial { "是" } else { "否" }
+    ));
+    Ok(NetworkCheck {
+        changed,
+        // 未知（Unresolved）不能压成「不通」：界面会据此报隧道挂了。
+        healthy: probe_outcome.and_then(|outcome| match outcome {
+            netcheck::ProbeOutcome::Reachable => Some(true),
+            netcheck::ProbeOutcome::Unreachable => Some(false),
+            netcheck::ProbeOutcome::Unresolved => None,
+        }),
+        should_redial,
+        reason,
+        before,
+        after,
+    })
+}
+
 /// 前端刚打开 VPN 页时，把已有的日志尾巴一次性拉回来
 #[tauri::command]
 pub fn vpn_read_logs(state: State<'_, VpnState>, max_lines: Option<usize>) -> Vec<String> {
@@ -1309,6 +1618,7 @@ pub fn start_status_poller(app: AppHandle) {
                 let current = notify::Snapshot::new(
                     status.phase.as_str(),
                     status.applied_mode.as_str(),
+                    status.ready,
                 );
                 if notified_ready {
                     for trigger in notify::triggers(&notified, &current) {

@@ -112,7 +112,7 @@
 - 只改一个平台的文件时不应触碰另一个平台文件；改共享层必须同时跑两个平台的测试。
 - 跨平台行为差异写在注释或设计文档里，不要在代码里用「如果是 Windows 再……」打补丁。
 - 已拆完的范本：`cleaner/installer_macos/`、`cleaner/installer_windows/`、`cleaner/running/`、`cleaner/trash_guard/`、`cleaner/sleep/`、`hosts/file/`、`clipboard/`、`storage/`、`crypto/`、`packer/svn_platform/`、`vpn/local_dns/`、`vpn/proxy/`。
-- 存量未拆清单见 [docs/development.md](docs/development.md)「平台代码分离」（`vpn/split.rs`、`vpn/route.rs`、`vpn/fulltunnel.rs`、`vpn/elevate.rs`、`vpn/worker.rs`、`vpn/credential.rs`、`vpn/script.rs`、`commands/openwith.rs`、`apps/finder.rs`、`process.rs` / `winps.rs`、`lib.rs` 的窗口/托盘/菜单、`cleaner/popup.rs`）。**下一次修改这些模块时必须按本规范拆分**，禁止在共享文件里继续新增平台分支。
+- 存量未拆清单见 [docs/development.md](docs/development.md)「平台代码分离」（`vpn/split/mod.rs`（`windows.rs` 已拆出，macOS 分支还在）、`vpn/route.rs`、`vpn/fulltunnel.rs`、`vpn/elevate.rs`、`vpn/worker.rs`、`vpn/credential.rs`、`vpn/script.rs`、`commands/openwith.rs`、`apps/finder.rs`、`process.rs` / `winps.rs`、`lib.rs` 的窗口/托盘/菜单、`cleaner/popup.rs`）。**下一次修改这些模块时必须按本规范拆分**，禁止在共享文件里继续新增平台分支。
 
 ### 当前平台验证不了的代码：TODO 标记
 
@@ -243,7 +243,8 @@
 - MSI 依赖 WiX，**必须在 Windows 主机构建**，不能交叉编译；WiX 不接受预发布版本号，脚本会单独注入纯数字 ProductVersion。
 - 更新签名密钥所有平台共用一把；`TAURI_SIGNING_PRIVATE_KEY` / `_PASSWORD` 走 CI secrets 或 `env.local`，见第 6 节。
 - Gitee 镜像：公开仓库（默认 `feng_wenshan/ws-workbench`），清单分支名必须和客户端端点一致（`GITEE_REPO` / `GITEE_BRANCH` 只能成对改）。
-  Gitee 失败不影响 GitHub 发版，清单里该平台保留 GitHub 地址。
+  正式版只镜像 Windows 的 `setup.exe` 与手工安装包（dmg / msi），macOS 的两个 `.app.tar.gz` **不上传 Gitee**
+  （清单里 darwin 两条保留 GitHub 地址）；beta 通道仍三个平台全传。Gitee 失败不影响 GitHub 发版，清单里该平台保留 GitHub 地址。
 - 清单提交带 `[skip ci]`；两个构建 job 并行写清单靠「快进合并 + 推送被拒撤销重试」，不要改成直接覆盖。
 - 本地试装用 `pnpm package:local`，输出目录不能在仓库内（会被打进下一次构建）。
 - 发版前：`pnpm build` 与 `cd src-tauri && cargo test` 绿、工作区干净、分支正确、高风险 TODO 已清。

@@ -32,9 +32,11 @@ name: Release
 # releases/download 地址下载。GitHub 侧用 Actions 自动注入的 GITHUB_TOKEN，
 # 只依赖下面那句 permissions: contents: write。
 #
-# Gitee 镜像（国内下载加速）：最后一个 gitee-sync job 会把三个平台的更新载荷
-# 和手工安装包（dmg / msi）镜像到 Gitee 同名 tag 的发行版，并把两份清单里的
-# 下载地址改成 Gitee。客户端端点顺序是「Gitee 清单优先，GitHub 清单兜底」，见
+# Gitee 镜像（国内下载加速）：最后一个 gitee-sync job 会把 Windows 的更新载荷
+# （setup.exe）和手工安装包（dmg / msi）镜像到 Gitee 同名 tag 的发行版，并把两份
+# 清单里这些平台的下载地址改成 Gitee。macOS 的两个 .app.tar.gz 不上传 Gitee，
+# 清单里 darwin 两条保留 GitHub 地址（只给自动更新用、体积最大，省 Gitee 容量）。
+# 客户端端点顺序是「Gitee 清单优先，GitHub 清单兜底」，见
 # src-tauri/tauri.conf.json 的 plugins.updater.endpoints。
 # 需要额外配一个仓库密钥 GITEE_TOKEN（Gitee 私人令牌，projects 权限），
 # 以及一个公开的 Gitee 仓库（默认 feng_wenshan/ws-workbench）。
@@ -291,10 +293,11 @@ jobs:
           retention-days: 14
 
   # 三个平台的包都齐了之后，串行做 Gitee 镜像（Gitee 侧只有一个写者，不并发）：
-  #   1. 建 tag vX.Y.Z + 同名发行版，把三个更新载荷和手工安装包（dmg / msi）传上去
+  #   1. 建 tag vX.Y.Z + 同名发行版，把 Windows 的 setup.exe 和手工安装包
+  #      （dmg / msi）传上去（macOS 的 .app.tar.gz 按设计不传，见脚本的 mirrorStable）
   #   2. 把 Gitee 仓库里 updates/latest.json 的下载地址改成 Gitee
   #   3. 把 GitHub main 上的清单也改写成 Gitee 地址（老客户端只认 GitHub 端点，
-  #      改完它们升级时也能从 Gitee 下包）
+  #      改完它们升级时也能从 Gitee 下包；darwin 两条仍是 GitHub 地址）
   # 客户端端点顺序见 src-tauri/tauri.conf.json：Gitee 清单优先，GitHub 清单兜底。
   # 上传失败时对应平台保留 GitHub 地址，job 标记失败但清单仍是最新版本。
   gitee-sync:
@@ -313,6 +316,7 @@ jobs:
           node-version: 22
 
       - name: 下载三个平台的构建产物
+        # macOS 的 .app.tar.gz 会一起下来，但正式版不上传 Gitee（脚本按 mirrorStable 过滤）
         uses: actions/download-artifact@v4
         with:
           pattern: installers-*

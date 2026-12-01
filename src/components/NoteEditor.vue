@@ -483,8 +483,15 @@ function restoreCodeCaret() {
   selection?.addRange(range)
 }
 
-// ========== 表格：光标在表格里时提供加行 / 加列 ==========
-const tableOps = ref<{ left: number; top: number; transform: string } | null>(null)
+// ========== 表格：光标在表格里时提供加行 / 加列 / 删行 / 删列 ==========
+const tableOps = ref<{
+  left: number
+  top: number
+  transform: string
+  /** 光标在表头行：markdown 表格必须有表头，这一行不能删 */
+  inHeader: boolean
+  columnCount: number
+} | null>(null)
 
 function editableRoot(): { host: HTMLElement; root: HTMLElement } | null {
   const host = hostRef.value
@@ -524,13 +531,17 @@ function syncTableOps() {
   const rowRect = row?.getBoundingClientRect() ?? rect
 
   // 优先贴在表格右侧空白处，与当前行垂直居中，不遮挡表格和上方正文
-  const panelWidth = 176
+  const panelWidth = 272
+  const inHeader = row?.parentElement?.tagName === 'THEAD'
+  const columnCount = table.rows[0]?.cells.length ?? 1
   const sideLeft = visualRight - hostRect.left + 10
   if (sideLeft + panelWidth <= hostRect.width - 8) {
     tableOps.value = {
       left: sideLeft,
       top: rowRect.top + rowRect.height / 2 - hostRect.top,
       transform: 'translate(0, -50%)',
+      inHeader,
+      columnCount,
     }
     return
   }
@@ -540,8 +551,8 @@ function syncTableOps() {
   // 表格太宽没地方贴，就放表格上方；贴近顶部时改放下方
   tableOps.value =
     above >= 92
-      ? { left, top: above, transform: 'translate(-100%, -100%)' }
-      : { left, top: rect.bottom - hostRect.top + 6, transform: 'translate(-100%, 0)' }
+      ? { left, top: above, transform: 'translate(-100%, -100%)', inHeader, columnCount }
+      : { left, top: rect.bottom - hostRect.top + 6, transform: 'translate(-100%, 0)', inHeader, columnCount }
 }
 
 function activeTableContext(): {
@@ -599,8 +610,7 @@ function addTableRow(position: 'above' | 'below') {
   commitTableChange(ctx.root, newRow.cells[0] ?? null)
 }
 
-function addTableColumn(position: 'left' | 'right') {
-  const ctx = activeTableContext()
+function addTableColumn(position: 'left' | 'right') {  const ctx = activeTableContext()
   if (!ctx) return
   const currentRow = ctx.cell.parentElement as HTMLTableRowElement | null
   if (!currentRow) return
@@ -613,6 +623,40 @@ function addTableColumn(position: 'left' | 'right') {
     else row.appendChild(newCell)
   }
   commitTableChange(ctx.root, currentRow.cells[targetIndex] ?? null)
+}
+
+/** 删除当前行。表头行不删：markdown 表格必须有表头，删掉整张表就散了。 */
+function removeTableRow() {
+  const ctx = activeTableContext()
+  const row = ctx?.cell.parentElement as HTMLTableRowElement | null
+  if (!ctx || !row) return
+  if (row.parentElement?.tagName === 'THEAD') return
+  const columnIndex = ctx.cell.cellIndex
+  const neighbour = (row.nextElementSibling ?? row.previousElementSibling) as HTMLTableRowElement | null
+  row.remove()
+  // 只剩表头也是合法表格（单行），所以这里不阻止
+  const focusCell =
+    neighbour?.cells[columnIndex] ??
+    neighbour?.cells[0] ??
+    ctx.table.rows[0]?.cells[columnIndex] ??
+    ctx.table.rows[0]?.cells[0] ??
+    null
+  commitTableChange(ctx.root, focusCell)
+}
+
+/** 删除当前列。至少留一列，否则 markdown 表格没有意义。 */
+function removeTableColumn() {
+  const ctx = activeTableContext()
+  if (!ctx) return
+  const index = ctx.cell.cellIndex
+  const columnCount = ctx.table.rows[0]?.cells.length ?? 0
+  if (columnCount <= 1) return
+  for (const row of Array.from(ctx.table.rows)) {
+    row.cells[index]?.remove()
+  }
+  const focusRow = ctx.table.rows[0]
+  const focusCell = focusRow?.cells[Math.min(index, focusRow.cells.length - 1)] ?? null
+  commitTableChange(ctx.root, focusCell)
 }
 
 // 空语言的代码块在标签上加 class，用来显示「代码语言」占位文案
@@ -1151,6 +1195,23 @@ function onPasteCapture(event: ClipboardEvent) {
       <button type="button" title="在下方插入一行" @click="addTableRow('below')">↓ 行</button>
       <button type="button" title="在左侧插入一列" @click="addTableColumn('left')">← 列</button>
       <button type="button" title="在右侧插入一列" @click="addTableColumn('right')">→ 列</button>
+      <span class="note-table-ops-sep" aria-hidden="true" />
+      <button
+        type="button"
+        title="删除当前行"
+        :disabled="tableOps.inHeader"
+        @click="removeTableRow"
+      >
+        删行
+      </button>
+      <button
+        type="button"
+        title="删除当前列"
+        :disabled="tableOps.columnCount <= 1"
+        @click="removeTableColumn"
+      >
+        删列
+      </button>
     </div>
     <div
       v-if="languagePicker"
@@ -1697,6 +1758,17 @@ function onPasteCapture(event: ClipboardEvent) {
 .note-table-ops button:hover {
   background: var(--note-bg-soft);
   color: var(--note-text);
+}
+.note-table-ops button:disabled {
+  color: var(--note-text-muted);
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: transparent;
+}
+.note-table-ops-sep {
+  width: 1px;
+  margin: 2px 2px;
+  background: var(--note-border-color);
 }
 
 /* ========== 源码模式：只显示可编辑的 Markdown ========== */

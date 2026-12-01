@@ -2,6 +2,7 @@ import { ref, computed, onMounted, onUnmounted, reactive, watch, type Ref } from
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { AppConfig, LogEntry, LogLevel } from '@/types'
+import { isDevBuild } from '@/api/app'
 import { pickDirectory } from '@/utils/dialog'
 import { nowIso, timeLabel } from '@/utils/time'
 import type {
@@ -9,6 +10,7 @@ import type {
   ConnectResult,
   ElevationInfo,
   InstallGuide,
+  NetworkCheck,
   NewVpnProfileInput,
   SessionDirInfo,
   VpnPolicy,
@@ -23,6 +25,9 @@ import type { SessionOwnerView } from '@/types/vpn'
 import { BUSY_PHASES, RETIRED_RULE_KINDS } from '@/types/vpn'
 
 const RETIRED_KINDS: readonly string[] = RETIRED_RULE_KINDS
+
+/** 开发构建：日志不清空（调试时经常要回看上一次连接的输出） */
+const devBuildReady: Promise<boolean> = isDevBuild().catch(() => false)
 
 /**
  * 已下线的规则类型不参与数据面（路由注入模式没有对应的匹配能力），
@@ -93,6 +98,10 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
   const sessionDir = ref<SessionDirInfo | null>(null)
   const selectedProfileId = ref<string>('')
   const detecting = ref(false)
+  /** 「检查网络」的比对阶段（含探活） */
+  const networkChecking = ref(false)
+  /** 已经判定要重拨、正在断开重连 */
+  const networkDialing = ref(false)
   const connecting = ref(false)
   /** 正在等 worker 收尾断开；按钮要有可见的 loading，不能点完没反应 */
   const disconnecting = ref(false)
@@ -171,6 +180,16 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
   })
   const phaseBusy = computed(() => BUSY_PHASES.includes(status.value.phase))
   const isConnected = computed(() => status.value.phase === 'connected')
+
+  /**
+   * 「检查网络」的两段 loading：检查中 → 重拨中。
+   * 按钮只在连接成功后出现，但这两个阶段要让它继续可见（用户点了要有进度）。
+   */
+  const networkBusy = computed<'checking' | 'dialing' | null>(() => {
+    if (networkDialing.value) return 'dialing'
+    if (networkChecking.value) return 'checking'
+    return null
+  })
 
   // ============================ 数据加载 ============================
 
@@ -310,13 +329,20 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
 
   // ============================ 连接 / 断开 ============================
 
-  async function connect(profile?: VpnProfile | null) {
+  async function connect(profile?: VpnProfile | null): Promise<boolean> {
     const target = profile ?? selectedProfile.value
     if (!target) {
       pushLog('warn', '请先选择一个 VPN 配置')
-      return
+      return false
     }
-    if (connecting.value || phaseBusy.value) return
+    if (connecting.value || phaseBusy.value) return false
+    // 每次点连接都从空日志开始：上一次连接的输出只对上一次有意义，
+    // 留着会让人以为这次连接也跑了那些步骤（后端 prepare() 已经删了 worker.log）。
+    // 开发构建例外：调试时经常要对比上一次连接的输出，别把它清掉。
+    if (!(await devBuildReady)) {
+      logs.value = []
+      logId = 0
+    }
 
     connecting.value = true
     try {
@@ -344,9 +370,12 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
       // invoke 返回只代表「请求已写进会话目录」；提权 + 建隧道还有几秒。
       // 这里一直转圈到状态机真的落点，否则按钮会「亮一下 → 灭 → 再亮」。
       await waitForConnectOutcome()
+      // 终态可能是 connected / failed / disconnected，只有第一种算成功
+      return isConnected.value
     } catch (err: any) {
       pushLog('error', `连接失败: ${err}`)
       await refreshSnapshot()
+      return false
     } finally {
       connecting.value = false
     }
@@ -386,6 +415,42 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
     } finally {
       await refreshSnapshot()
       disconnecting.value = false
+    }
+  }
+
+  /**
+   * 检查网络：与连接时的基线比对出口，没变化时再探活隧道。
+   * 需要重拨就直接走现有的断开 + 连接，返回判定结果给界面挑提示文案。
+   *
+   * 失败时抛错（界面负责提示），不在这里吞掉：按钮的 loading 由 finally 收尾。
+   * 重拨没连上也算失败 —— `connect` 自己吞掉了错误，不回抛的话界面只会一直
+   * 停在「正在重新拨号」。
+   */
+  async function checkNetwork(): Promise<NetworkCheck> {
+    if (!isConnected.value) throw new Error('VPN 未连接，没有可比对的基线')
+    if (networkBusy.value || connecting.value || disconnecting.value) {
+      throw new Error('正在切换连接状态，请稍后再试')
+    }
+    networkChecking.value = true
+    try {
+      const result = await invoke<NetworkCheck>('vpn_check_network')
+      pushLog('info', `[检查网络] ${result.reason}`)
+      if (!result.should_redial) return result
+      // 检查期间用户可能已经自己点了断开：用户的动作优先，别把刚断开的隧道又连回去
+      if (!isConnected.value || disconnecting.value) {
+        pushLog('info', '连接已断开，跳过重拨')
+        return result
+      }
+      // 交给 worker 在同一个提权进程里重连：不需要重新授权（macOS 不会再弹密码框），
+      // 也避免「断开 + 连接」把状态闪成断开、或拨到用户刚切换的另一个配置。
+      networkDialing.value = true
+      await invoke('vpn_request_reconnect')
+      await waitForConnectOutcome()
+      if (!isConnected.value) throw new Error('重拨失败，请查看日志后手动重试')
+      return result
+    } finally {
+      networkDialing.value = false
+      networkChecking.value = false
     }
   }
 
@@ -745,6 +810,7 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
     guide,
     logs,
     detecting,
+    networkBusy,
     connecting,
     disconnecting,
     modeSwitching,
@@ -763,6 +829,7 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
     profiles,
     // 行为
     refreshConnectors,
+    checkNetwork,
     refreshElevation,
     refreshSnapshot,
     setupElevation,

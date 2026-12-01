@@ -290,3 +290,21 @@ export function onLanShareOpenChat(handler: (event: OpenChatEvent) => void): Pro
 export function onLanShareUnread(handler: (payload: UnreadPayload) => void): Promise<UnlistenFn> {
   return listen<UnreadPayload>(EVENT_UNREAD, (event) => handler(event.payload))
 }
+
+
+/** LANLink 运行日志（后端内存环形缓冲，进程退出即消失） */
+export interface LanLogLine {
+  id: number
+  /** HH:MM:SS */
+  timestamp: string
+  level: 'info' | 'warn' | 'error'
+  message: string
+}
+
+export function readLanShareLogs(maxLines = 200): Promise<LanLogLine[]> {
+  return invoke<LanLogLine[]>('lan_share_logs', { maxLines })
+}
+
+export function clearLanShareLogs(): Promise<void> {
+  return invoke('lan_share_clear_logs')
+}

@@ -351,6 +351,38 @@ async function handleConnect() {
   reconnectTarget.value = profile
 }
 
+/** 「检查网络」：只在连接成功后可见；查完需要重拨时由 composable 断开重连 */
+async function handleCheckNetwork() {
+  if (!vpn.isConnected || vpn.networkBusy) return
+  // 另一个窗口连着的：按钮已经置灰，这里再挡一道（键盘 / 旧渲染状态）
+  if (!vpn.canControl) {
+    vpn.pushLog(
+      'warn',
+      `VPN 正由「${vpn.owner?.name ?? '另一个窗口'}」连接，只有那个窗口能检查网络`,
+    )
+    return
+  }
+  try {
+    const result = await vpn.checkNetwork()
+    if (!result.should_redial) {
+      if (result.healthy === true) {
+        message.success(result.before ? '网络未变化，隧道正常' : '没有连接基线，探活通过')
+      } else {
+        // 探活结果未知（地址非法 / 解析失败或超时）：没重拨，也不能说隧道正常
+        message.info('网络未变化，探活结果未知，未重拨')
+      }
+      return
+    }
+    // 检查期间用户可能自己点了断开：这时不做重拨，也不该提示「已重新拨号」
+    if (!vpn.isConnected || vpn.disconnecting) return
+    // checkNetwork 里断开 + 重连已经跑完才返回，所以这里是完成时态
+    message.info(result.changed ? '网络已切换，已重新拨号' : '隧道已失效，已重新拨号')
+  } catch (err: any) {
+    message.error(`检查网络失败：${err}`)
+    vpn.pushLog('error', `检查网络失败：${err}`)
+  }
+}
+
 async function confirmReconnect() {
   const profile = reconnectTarget.value
   if (!profile) return
@@ -604,6 +636,24 @@ watch(
                 <span v-if="connectionBusy" class="btn-spinner" aria-hidden="true" />
                 {{ connectLabel }}
               </button>
+              <!-- 只在连接成功后出现：未连接时没有基线可比，这里整颗按钮不渲染 -->
+              <button
+                v-if="vpn.isConnected || vpn.networkBusy"
+                class="btn btn-secondary"
+                :disabled="vpn.networkBusy !== null || vpn.disconnecting || !vpn.canControl"
+                :title="readonlyOwner ? `VPN 正由「${readonlyOwner.name}」连接，只有那个窗口能检查网络` : ''"
+                :aria-busy="vpn.networkBusy !== null"
+                @click="handleCheckNetwork"
+              >
+                <span v-if="vpn.networkBusy !== null" class="btn-spinner" aria-hidden="true" />
+                {{
+                  vpn.networkBusy === 'checking'
+                    ? '检查中…'
+                    : vpn.networkBusy === 'dialing'
+                      ? '重拨中…'
+                      : '检查网络'
+                }}
+              </button>
               <button
                 class="btn btn-secondary"
                 :disabled="!vpn.selectedProfile || vpn.rulesApplying || !vpn.canControl"
@@ -613,13 +663,6 @@ watch(
               >
                 <span v-if="vpn.rulesApplying" class="btn-spinner" aria-hidden="true" />
                 {{ vpn.rulesApplying ? '应用中…' : '规则' }}
-              </button>
-              <button
-                class="btn btn-secondary"
-                :disabled="vpn.detecting"
-                @click="vpn.refreshConnectors()"
-              >
-                {{ vpn.detecting ? '检测中…' : '检测' }}
               </button>
               <button class="btn btn-secondary" @click="logDrawerOpen = true">日志</button>
               <button
@@ -638,7 +681,7 @@ watch(
             <span class="owner-banner-dot" aria-hidden="true" />
             <span>
               VPN 正由「{{ readonlyOwner.name }}」连接，这个窗口只能看状态；
-              断开、切换配置、改规则请到那个窗口操作。
+              断开、切换配置、改规则、检查网络请到那个窗口操作。
             </span>
           </div>
 

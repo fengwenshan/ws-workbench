@@ -26,6 +26,8 @@ pub const REQUEST_FILE: &str = "request.json";
 pub const STATUS_FILE: &str = "status.json";
 pub const LOG_FILE: &str = "worker.log";
 pub const SCRIPT_LOG_FILE: &str = "script.log";
+/// 上一趟的脚本回报：每趟连接开始前把 `script.log` 改名到这里，供事后排查。
+pub const SCRIPT_PREV_LOG_FILE: &str = "script.prev.log";
 pub const STOP_FILE: &str = "stop.flag";
 /// 生成的 vpnc-script 与脚本日志目录
 pub const SCRIPT_DIR: &str = "script";
@@ -41,6 +43,42 @@ pub const ALIVE_FILE: &str = "main.alive";
 pub const GUI_PID_FILE: &str = "main.pid";
 /// 这条连接是哪个实例开的（只有它能断开 / 改规则，别的实例只能看）
 pub const OWNER_FILE: &str = "owner.json";
+/// DTLS 探测结果：openconnect 的 DTLS（UDP）在这张网络里通不通。
+///
+/// 现场最常见的形态是 UDP 被拦、又没有 ICMP 回绝 —— openconnect 会干等 12~20 秒
+/// 才放弃 DTLS，而这段时间隧道根本不配置（要等它做 MTU 探测）。记一次结果，后续
+/// 连接直接加 `--no-dtls`。
+///
+/// 清理者只有两处：已连接时用户在「检查网络」里发现出口变化
+/// （`commands::vpn_check_network`），以及 worker 里「这一趟既没跳过 DTLS、也没被拖慢」
+/// （`!dtls_skipped && !dtls_slow`；被拖慢正是刚写下这条记录的那一趟）的成功路径。
+/// 断开状态下换网时两处都没有机会清，记录会留到 [`DTLS_STATE_TTL`]（代价只是这段
+/// 时间继续走 HTTPS、少一点吞吐，不影响可用性）。
+pub const DTLS_FILE: &str = "dtls.state";
+/// 记住「DTLS 不通」的时长。太长会在网络恢复 UDP 之后一直不用 DTLS。
+pub const DTLS_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// 「在同一个提权进程里重新拨号」请求：主进程写，worker 读到就拆掉当前隧道重连。
+///
+/// 为什么不复用断开 + 连接：那会重新拉起一个提权 worker，macOS 上等于再弹一次
+/// 管理员密码框（osascript）。重新拨号只是换一张网络，没必要重新授权。
+pub const RESTART_FILE: &str = "restart.flag";
+
+/// 「当前这个提权 worker 是谁」：`pid` + 可执行文件路径，一行两个字段。
+///
+/// 用途是**复用已经起来的 worker**：macOS 每次重新 osascript 提权都要输管理员密码，
+/// 而复用的前提是主进程能判断「还活着、是同一个程序、当前空闲」。
+pub const WORKER_INFO_FILE: &str = "worker.info";
+
+/// 让空闲的 worker 主动退出（主进程决定重新提权、或要换一份程序时）。
+///
+/// 不能靠 pid 直接杀：worker 是 root，主进程没有权限。写个标记，空闲循环自己看到就走。
+pub const WORKER_RETIRE_FILE: &str = "worker.retire";
+
+/// 见过的内网子域名（跨连接复用，见 [`VpnSession::known_subs`]）。
+pub const SUBS_FILE: &str = "dns-subs.txt";
+/// 记多少个。一个人常用的内网服务远到不了这个数；连接时每多一个就是一次 DNS 查询。
+pub const SUBS_MAX: usize = 64;
 
 /// 连接的归属：开它的那个主进程。
 ///
@@ -74,6 +112,20 @@ pub struct VpnSession {
     pub dir: PathBuf,
 }
 
+/// 程序文件的修改时间（Unix 秒）。取不到时返回 `None`。
+///
+/// 用途：判断「复用到的 worker 是不是当前这个版本的 exe」。自动更新不改路径、
+/// 只改内容，光比路径会把旧版本还在内存里的 worker 当成可复用。
+fn exe_modified_secs(path: &std::path::Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+}
+
 impl VpnSession {
     pub fn new(dir: PathBuf) -> Self {
         VpnSession { dir }
@@ -101,6 +153,26 @@ impl VpnSession {
 
     pub fn script_log_path(&self) -> PathBuf {
         self.dir.join(SCRIPT_LOG_FILE)
+    }
+
+    pub fn script_prev_log_path(&self) -> PathBuf {
+        self.dir.join(SCRIPT_PREV_LOG_FILE)
+    }
+
+    /// 每趟连接开始前把 `script.log` 轮转成 `script.prev.log`。
+    ///
+    /// 为什么必须轮转：worker 按行数增量读这份文件，而 macOS 的 vpnc-script 是
+    /// 一直 `>>` 追加、自己不会清。不轮转的话，重连时要么从上一次的末尾继续读
+    /// （新回报来得晚，界面一直卡在连接中），要么从头重放上一趟的 `tundev=utunN`
+    /// —— 那个网卡已经随隧道销毁，路由会装到不存在的设备上，表现为「重拨后
+    /// 显示已连接、内网全不通」。Windows 脚本自己会改名，这里统一由 worker 做，
+    /// 两个平台行为一致。
+    pub fn rotate_script_log(&self) {
+        let prev = self.script_prev_log_path();
+        let _ = fs::remove_file(&prev);
+        if self.script_log_path().exists() {
+            let _ = fs::rename(self.script_log_path(), &prev);
+        }
     }
 
     pub fn stop_path(&self) -> PathBuf {
@@ -185,6 +257,12 @@ impl VpnSession {
 
     /// 准备一次新会话：换一个运行标识，并清掉上一轮的残留文件
     pub fn prepare(&self) -> Result<(), String> {
+        // 开发构建保留日志：调试时点连接还能回看上一次的输出
+        self.prepare_keeping_log(crate::is_dev_build())
+    }
+
+    /// [`Self::prepare`] 的可测版本：`keep_log` 决定是否保留 `worker.log`。
+    fn prepare_keeping_log(&self, keep_log: bool) -> Result<(), String> {
         self.ensure()?;
         self.clear_stop();
         let _ = fs::write(
@@ -196,10 +274,13 @@ impl VpnSession {
             // 连接请求里有明文密码（整块配置的加密信封不覆盖会话文件）。
             // 上一轮若在失败/强杀路径上没收干净，新会话开始前必须清掉。
             self.request_path(),
-            self.log_path(),
+            // 开发构建保留 worker.log：调试时点连接还能回看上一次的输出；
+            // 发布版仍然清掉，免得用户看到「这次连接也跑了那些步骤」的错觉。
             self.script_log_path(),
             self.mode_path(),
             self.rules_path(),
+            self.dir.join(RESTART_FILE),
+            self.dir.join(WORKER_RETIRE_FILE),
             self.alive_path(),
             self.gui_pid_path(),
             // 上一轮的归属信息必须清掉：留着会让新连接看起来还归那个实例
@@ -216,6 +297,12 @@ impl VpnSession {
             if path.exists() {
                 let _ = fs::remove_file(path);
             }
+        }
+        if !keep_log {
+            // 轮转而不是删除：现场经常是「重拨坏了 → 用户手动断开重连 → 证据被下一次
+            // prepare 抹掉」。留一份 worker.prev.log，事后还能查到那次重拨发生了什么。
+            let prev = self.dir.join("worker.prev.log");
+            let _ = fs::rename(self.log_path(), &prev);
         }
         Ok(())
     }
@@ -334,6 +421,79 @@ impl VpnSession {
         modified.elapsed().ok()
     }
 
+    pub fn dtls_path(&self) -> PathBuf {
+        self.dir.join(DTLS_FILE)
+    }
+
+    /// 记下「这张网络里 DTLS 握手超时」，后续连接据此跳过 DTLS。
+    ///
+    /// 只写时间戳：判断是否过期用记录时间，不依赖网关
+    /// （用户在「检查网络」里发现出口变化时由 `commands::vpn_check_network` 清掉记录）。
+    pub fn mark_dtls_blocked(&self) -> Result<(), String> {
+        self.ensure()?;
+        Self::write_atomic(&self.dtls_path(), &format!("blocked {}\n", unix_now()))
+    }
+
+    /// DTLS 是否已经确认在这张网络上不通（且记录还没过期）。
+    pub fn dtls_blocked(&self) -> bool {
+        match fs::read_to_string(self.dtls_path()) {
+            Ok(content) => parse_dtls_state(&content, unix_now()),
+            Err(_) => false,
+        }
+    }
+
+    /// 用户在「检查网络」里发现出口变化（`commands::vpn_check_network`）或 DTLS 确认可用
+    /// （worker 连接成功且这一趟既没跳过 DTLS、也没被拖慢）时清掉记录，下一次连接重新探测。
+    pub fn clear_dtls_state(&self) {
+        if self.dtls_path().exists() {
+            let _ = fs::remove_file(self.dtls_path());
+        }
+    }
+
+    fn subs_path(&self) -> PathBuf {
+        self.dir.join(SUBS_FILE)
+    }
+
+    /// 以前在缓存里见过、并且当时该走隧道的子域名。
+    ///
+    /// 回退路径没有本机转发器，子域地址只能从系统 DNS 缓存里「捡」：应用没解析过就
+    /// 看不见，而缓存的 TTL 又往往撑不到下次连接。于是每次重连后第一次打开内网站点，
+    /// 都要等「应用解析 → 我们扫到 → 注入」这一圈（实测 3~5 秒），系统通知已经弹过了。
+    /// 把名字记下来、连接时先主动解析一遍，首批就能把它们装进隧道。
+    ///
+    /// 只是一串主机名（不含凭据、不含密码），和同目录的 `ip-routes.txt`、`worker.log` 同级。
+    pub fn known_subs(&self) -> Vec<String> {
+        match fs::read_to_string(self.subs_path()) {
+            Ok(text) => text
+                .lines()
+                .map(|line| line.trim().to_ascii_lowercase())
+                .filter(|line| !line.is_empty())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 记一个新的子域名；已经在里面就什么都不做。
+    ///
+    /// 满了从最旧的开始丢（文件按发现顺序追加），这样长期用一个服务不会被新名字挤掉。
+    pub fn remember_sub(&self, name: &str) -> Result<(), String> {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Ok(());
+        }
+        let mut subs = self.known_subs();
+        if subs.iter().any(|item| item == &name) {
+            return Ok(());
+        }
+        subs.push(name);
+        if subs.len() > SUBS_MAX {
+            let drop = subs.len() - SUBS_MAX;
+            subs.drain(0..drop);
+        }
+        self.ensure()?;
+        Self::write_atomic(&self.subs_path(), &format!("{}\n", subs.join("\n")))
+    }
+
     /// 删掉运行期控制文件（断开 / 退出时调用）
     ///
     /// 含 `owner.json`：隧道没了就不该再有人「持有」它，否则别的窗口会一直以为
@@ -342,6 +502,8 @@ impl VpnSession {
         for path in [
             self.mode_path(),
             self.rules_path(),
+            self.dir.join(RESTART_FILE),
+            self.dir.join(WORKER_RETIRE_FILE),
             self.alive_path(),
             self.owner_path(),
         ] {
@@ -434,10 +596,87 @@ impl VpnSession {
         let _ = fs::remove_file(self.stop_path());
     }
 
+    /// 记下当前 worker 的 pid、程序路径与程序文件的修改时间。
+    ///
+    /// 修改时间不是拿来算命：自动更新之后 exe 路径不变、内容变了，只比路径会把
+    /// 旧版本还跑在内存里的 worker 当成「可复用」，于是新版本接着用旧逻辑拨号。
+    pub fn write_worker_info(&self, pid: u32, exe: &str) -> Result<(), String> {
+        self.ensure()?;
+        let stamp = exe_modified_secs(std::path::Path::new(exe)).unwrap_or(0);
+        fs::write(self.dir.join(WORKER_INFO_FILE), format!("{pid}\t{stamp}\t{exe}"))
+            .map_err(|err| format!("写 worker 信息失败：{err}"))
+    }
+
+    pub fn read_worker_info(&self) -> Option<(u32, u64, String)> {
+        let text = fs::read_to_string(self.dir.join(WORKER_INFO_FILE)).ok()?;
+        let mut parts = text.split('\t');
+        let pid = parts.next()?.trim().parse().ok()?;
+        let stamp = parts.next()?.trim().parse().ok()?;
+        let exe = parts.next()?.trim().to_string();
+        Some((pid, stamp, exe))
+    }
+
+    pub fn remove_worker_info(&self) {
+        let _ = fs::remove_file(self.dir.join(WORKER_INFO_FILE));
+    }
+
+    /// 请空闲 worker 退出（不等待，调用方自己看 pid）。
+    pub fn request_worker_retire(&self) {
+        let _ = self.ensure();
+        let _ = fs::write(self.dir.join(WORKER_RETIRE_FILE), b"retire");
+    }
+
+    pub fn worker_retire_requested(&self) -> bool {
+        self.dir.join(WORKER_RETIRE_FILE).exists()
+    }
+
+    pub fn clear_worker_retire(&self) {
+        let _ = fs::remove_file(self.dir.join(WORKER_RETIRE_FILE));
+    }
+
+    /// 请求 worker 在同一个提权进程里重新拨号（不需要重新输密码）。
+    pub fn request_restart(&self) -> Result<(), String> {
+        self.ensure()?;
+        fs::write(self.dir.join(RESTART_FILE), b"restart")
+            .map_err(|err| format!("写重新拨号请求失败：{err}"))
+    }
+
+    /// 取走一次重新拨号请求（读到即删，避免同一请求触发两趟重连）。
+    pub fn take_restart_request(&self) -> bool {
+        let path = self.dir.join(RESTART_FILE);
+        if !path.exists() {
+            return false;
+        }
+        let _ = fs::remove_file(&path);
+        true
+    }
+
     /// 连接结束后清掉明文密码
     pub fn scrub_request(&self) {
         self.delete_request();
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// `dtls.state` 的解析：`blocked <unix 秒>`，且记录未超过 [`DTLS_STATE_TTL`]。
+///
+/// 单独抽出来是为了能单测：这个判断直接决定「要不要牺牲 DTLS 换 12~20 秒」，
+/// 宁可认不出（返回 false，照常尝试）也不要误判成永久关闭。
+fn parse_dtls_state(content: &str, now: u64) -> bool {
+    let Some(rest) = content.trim().strip_prefix("blocked ") else {
+        return false;
+    };
+    let Ok(at) = rest.trim().parse::<u64>() else {
+        return false;
+    };
+    // 时钟被往回调过（at > now）时按「刚记下」处理：多跳过几次比永远不再探测安全
+    now.saturating_sub(at) < DTLS_STATE_TTL.as_secs()
 }
 
 #[cfg(test)]
@@ -576,18 +815,54 @@ mod tests {
     #[test]
     fn read_log_restarts_when_session_is_recreated() {
         let session = temp_session("rerun");
-        session.prepare().unwrap();
+        session.prepare_keeping_log(false).unwrap();
         session.append_log("旧的");
         let (_, cursor) = session.read_log(&LogCursor::default());
 
-        // 新会话：运行标识换掉、日志重开，而且两份文件刚好一样长，
-        // 只看长度是发现不了的，必须靠运行标识
-        session.prepare().unwrap();
+        // 新会话：运行标识换掉、旧日志轮转到 worker.prev.log（保留排障证据）
+        session.prepare_keeping_log(false).unwrap();
+        let prev = fs::read_to_string(session.dir.join("worker.prev.log")).unwrap();
+        assert!(prev.contains("旧的"));
         session.append_log("新的");
-        assert_eq!(session.log_path().metadata().unwrap().len(), cursor.offset);
 
         let (lines, _) = session.read_log(&cursor);
         assert_eq!(lines, vec!["新的".to_string()]);
+    }
+
+    /// 重连前轮转脚本日志：旧内容进 prev，本次从空文件开始。
+    #[test]
+    fn script_log_rotation_keeps_previous_run() {
+        let session = temp_session("script-rotate");
+        session.ensure().unwrap();
+        // 上一趟的回报
+        fs::write(session.script_log_path(), "WS-WORKBENCH tundev=utun4\n").unwrap();
+        session.rotate_script_log();
+        assert!(!session.script_log_path().exists(), "本次必须从空文件开始");
+        let prev = fs::read_to_string(session.script_prev_log_path()).unwrap();
+        assert!(prev.contains("utun4"));
+
+        // 本次的回报不会混进上一趟
+        fs::write(session.script_log_path(), "WS-WORKBENCH tundev=utun7\n").unwrap();
+        let prev = fs::read_to_string(session.script_prev_log_path()).unwrap();
+        assert!(prev.contains("utun4") && !prev.contains("utun7"));
+
+        // 再轮转一次：prev 只保留最近一次，旧 prev 被覆盖
+        session.rotate_script_log();
+        let prev = fs::read_to_string(session.script_prev_log_path()).unwrap();
+        assert!(prev.contains("utun7") && !prev.contains("utun4"));
+    }
+
+    /// 开发构建保留日志：新会话不删 worker.log，上一次的输出还在。
+    #[test]
+    fn prepare_can_keep_the_previous_log() {
+        let session = temp_session("keep-log");
+        session.prepare_keeping_log(true).unwrap();
+        session.append_log("上一次连接");
+        session.prepare_keeping_log(true).unwrap();
+        session.append_log("这一次连接");
+        let text = fs::read_to_string(session.log_path()).unwrap();
+        assert!(text.contains("上一次连接"));
+        assert!(text.contains("这一次连接"));
     }
 
     #[test]
@@ -781,6 +1056,97 @@ mod tests {
             modified > old + std::time::Duration::from_secs(30),
             "touch_alive 没有刷新 LastWriteTime: {:?}",
             modified
+        );
+    }
+
+    #[test]
+    fn dtls_state_only_blocks_when_recent() {
+        let now = 1_000_000u64;
+        assert!(parse_dtls_state(&format!("blocked {}\n", now - 60), now));
+        // 刚记下（时钟回拨也按刚记下处理）
+        assert!(parse_dtls_state(&format!("blocked {}", now), now));
+        assert!(parse_dtls_state(&format!("blocked {}", now + 60), now));
+        // 过期：必须重新探测，否则 UDP 恢复后会一直不用 DTLS
+        let past_ttl = now - DTLS_STATE_TTL.as_secs() - 1;
+        assert!(!parse_dtls_state(&format!("blocked {}", past_ttl), now));
+        // 认不出的内容一律不拦，宁可按默认（尝试 DTLS）走
+        assert!(!parse_dtls_state("", now));
+        assert!(!parse_dtls_state("blocked", now));
+        assert!(!parse_dtls_state("blocked abc", now));
+        assert!(!parse_dtls_state("ok 1000", now));
+    }
+
+    #[test]
+    fn dtls_state_round_trip_and_clear() {
+        let session = temp_session("dtls");
+        assert!(!session.dtls_blocked(), "初始不该拦 DTLS");
+        session.mark_dtls_blocked().unwrap();
+        assert!(session.dtls_blocked());
+        session.clear_dtls_state();
+        assert!(!session.dtls_blocked(), "清掉记录后要重新探测 DTLS");
+    }
+
+    /// worker 信息（pid + 程序路径）要能原样读回：主进程靠它判断能否复用提权进程。
+    #[test]
+    fn worker_info_round_trip() {
+        let session = temp_session("worker-info");
+        assert!(session.read_worker_info().is_none(), "初始没有记录");
+        // 用一个真实存在的文件当「程序文件」：修改时间要被记下来
+        let fake_exe = session.dir.join("ws-workbench");
+        fs::write(&fake_exe, b"stub").unwrap();
+        session
+            .write_worker_info(4242, &fake_exe.to_string_lossy())
+            .unwrap();
+        let (pid, stamp, exe) = session.read_worker_info().unwrap();
+        assert_eq!(pid, 4242);
+        assert!(stamp > 0, "存在的程序文件要记下修改时间");
+        assert_eq!(stamp, exe_modified_secs(&fake_exe).unwrap());
+        assert!(exe.ends_with("ws-workbench"));
+        session.remove_worker_info();
+        assert!(session.read_worker_info().is_none());
+    }
+
+    /// 「请空闲 worker 退出」是一次性标记：prepare（新会话）要清掉它，
+    /// 否则新起来的 worker 一看到就立刻退出。
+    #[test]
+    fn retire_flag_is_cleared_by_prepare() {
+        let session = temp_session("retire");
+        assert!(!session.worker_retire_requested());
+        session.request_worker_retire();
+        assert!(session.worker_retire_requested());
+        session.prepare().unwrap();
+        assert!(!session.worker_retire_requested(), "新会话不该继承退休标记");
+    }
+
+    /// 重新拨号请求是「一次性」的：worker 读到即删，同一请求不能触发两趟重连。
+    #[test]
+    fn restart_request_is_one_shot() {
+        let session = temp_session("restart");
+        assert!(!session.take_restart_request(), "初始没有请求");
+        session.request_restart().unwrap();
+        assert!(session.take_restart_request(), "第一次要读到");
+        assert!(!session.take_restart_request(), "读到即删，不能重复触发");
+    }
+
+    #[test]
+    fn known_subs_dedupe_and_cap() {
+        let session = temp_session("subs");
+        assert!(session.known_subs().is_empty(), "一开始没有记录");
+        session.remember_sub("Cas.RisenCN.com").unwrap();
+        session.remember_sub("cas.risencn.com").unwrap();
+        assert_eq!(
+            session.known_subs(),
+            vec!["cas.risencn.com".to_string()],
+            "同名（大小写不同）只留一条，并且统一成小写"
+        );
+        for i in 0..SUBS_MAX + 5 {
+            session.remember_sub(&format!("sub{}.risencn.com", i)).unwrap();
+        }
+        let subs = session.known_subs();
+        assert_eq!(subs.len(), SUBS_MAX, "超过上限要截断");
+        assert!(
+            !subs.iter().any(|item| item == "cas.risencn.com"),
+            "满员后从最旧的开始丢"
         );
     }
 }

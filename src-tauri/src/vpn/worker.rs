@@ -26,21 +26,42 @@ const GUARD_INTERVAL: Duration = Duration::from_secs(15);
 const POLL_INTERVAL_MS: u64 = 200;
 /// 等待隧道就绪的最长时间
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+/// 「就绪」的兜底等待：布线完成后最多等这么久，仍没有可注入的内网地址就先按
+/// 已连接处理（VPN DNS 不可达、域名没有 A 记录时不能让通知一直不来）。
+///
+/// 必须盖住「就绪（首批注入 + 补扫一轮）≈ 2 秒」+「真实连通性探测最多 6 秒」
+/// 这两段，否则兜底会先到、把探测这道闸门架空（通知又变回「路由装好就弹」）。
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// 「认证完成 → 配置隧道」超过这么久，就认定 DTLS 在这张网络上不可用。
+///
+/// openconnect 要先拿 DTLS 做 MTU 探测，UDP 被拦时它会空转 12~20 秒才放弃。
+/// 正常可用的网络里这段是毫秒级，5 秒足够区分；不能只看报错文字——同一件事
+/// 有的网络报 `handshake timed out`，有的报 `handshake failed: Resource
+/// temporarily unavailable`（实测 Windows 上是 EAGAIN）。
+const DTLS_SLOW_AFTER: Duration = Duration::from_secs(5);
+
+/// 收到 DTLS 失败信号后，再给 openconnect 这么多时间把隧道配好；仍没配好就重连一次。
+///
+/// 为什么不是「见到失败就重连」：单次丢包重传能恢复的网络会被误判，白丢一次 UDP
+/// 通道。2 秒足够让正常的重传完成，而实测这条网络上 2 秒时隧道必然还没配置。
+const DTLS_RETRY_AFTER: Duration = Duration::from_secs(2);
 
 /// worker 退出码
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_NO_REQUEST: i32 = 2;
 pub const EXIT_FAILED: i32 = 3;
 
-/// 换网后最多自动重连几次。换 Wi-Fi 时地址会连着变好几次（断开旧地址、
-/// 拿到新地址、DHCP 续约），次数留够覆盖抖动，但不至于无限重连。
+/// 同一进程内最多自动重连几次。次数留够覆盖抖动，但不至于无限重连。
 const MAX_NETWORK_RESTARTS: u32 = 3;
 
 /// 一趟隧道运行的结局。
 enum TunnelRun {
     /// 正常收尾：退出码原样交给进程
     Exited(i32),
-    /// 换网导致这趟隧道不成立：布线已回收，外层按新出口重连
+    /// 这趟隧道不成立（重新拨号请求 / DTLS 首连接重试）：布线已回收，外层重连一趟。
+    ///
+    /// 生产者：`run_tunnel` 里读取 `restart.flag` 的分支（「检查网络」判定要重拨时）；
+    /// DTLS 首连接重试会复用同一条路径，见 2026-11-29-vpn-dtls-first-connect-design.md。
     Restart,
 }
 
@@ -119,12 +140,16 @@ struct Worker {
     stale_alive_checks: u32,
     /// 心跳过期：主进程已经不在了，循环里看到就把隧道收掉
     parent_lost: bool,
-    /// 网络出口变更通知（Windows 地址回调 / macOS 2s 轮询；没有时保持原来的 15s 路由守护）
-    netwatch: Option<crate::vpn::netwatch::Watcher>,
-    /// 上次处理过的变更代号
-    net_generation: u64,
-    /// 换网后需要重连：主循环看到就撤布线、重新拉起 openconnect
-    restart_requested: bool,
+    /// 进程启动时刻：`[耗时]` 行用它算分段耗时（T0）
+    t0: Instant,
+    /// 这一趟主动加上了 `--no-dtls`（上次在同一张网络里 DTLS 拖慢过连接）
+    dtls_skipped: bool,
+    /// 这一趟确认 DTLS 不可用/拖慢：隧道能建，但 UDP 通道要么被拦要么超时，记下来省下次的时间
+    dtls_slow: bool,
+    /// 这一趟见过 openconnect 的 DTLS 失败行（还没决定要不要重连）
+    dtls_failed_seen: bool,
+    /// 认证完成（`CSTP connected`）的时刻，用来量「等 DTLS 等了多久」
+    cstp_at: Option<Instant>,
 }
 
 impl Worker {
@@ -145,11 +170,6 @@ impl Worker {
             updated_at: stamp,
             ..VpnStatus::default()
         };
-        let netwatch = crate::vpn::netwatch::spawn();
-        let net_generation = netwatch
-            .as_ref()
-            .map(|watcher| watcher.generation())
-            .unwrap_or(0);
         Worker {
             session,
             request,
@@ -173,14 +193,43 @@ impl Worker {
             last_alive_check: Instant::now(),
             stale_alive_checks: 0,
             parent_lost: false,
-            netwatch,
-            net_generation,
-            restart_requested: false,
+            t0: Instant::now(),
+            dtls_skipped: false,
+            dtls_slow: false,
+            dtls_failed_seen: false,
+            cstp_at: None,
         }
+    }
+
+    /// 分段耗时埋点：T0 = worker 进程启动。
+    ///
+    /// 没有这行时，连接慢只能靠人手对日志时间戳；有了它每一段都有数，
+    /// 改动前后能直接比。
+    fn mark(&self, label: &str) {
+        self.log(&format!(
+            "[耗时] T+{}ms {}",
+            self.t0.elapsed().as_millis(),
+            label
+        ));
     }
 
     fn log(&self, line: &str) {
         self.session.append_log(line);
+    }
+
+    /// 认定 DTLS 在这张网络上不可用：记进会话目录，下次连接直接 `--no-dtls`。
+    ///
+    /// `why` 只进日志，说明这次是怎么判出来的（超时 / 空等了多久），因为
+    /// openconnect 的报错文字在不同网络里不一样，事后看日志得知道依据。
+    fn mark_dtls_slow(&mut self, why: &str) {
+        self.dtls_slow = true;
+        match self.session.mark_dtls_blocked() {
+            Ok(()) => self.log(&format!(
+                "[隧道] DTLS 不可用（{}），本次隧道改走 HTTPS；已记下，下次连接跳过这段等待",
+                why
+            )),
+            Err(e) => self.log(&format!("[隧道] DTLS 不可用（{}），记录状态失败：{}", why, e)),
+        }
     }
 
     /// 更新阶段并落盘，主进程轮询 status.json 后推给界面
@@ -188,6 +237,11 @@ impl Worker {
         self.status.phase = phase;
         self.status.message = message.to_string();
         self.status.updated_at = now();
+        // 「就绪」只在 connected 期间有意义：任何别的阶段都清掉，否则下一轮连接
+        // 会带着上一轮的 true 直接发通知。
+        if !matches!(phase, VpnPhase::Connected) {
+            self.status.ready = false;
+        }
         if let Err(e) = self.session.write_status(&self.status) {
             self.log(&format!("[worker] 写状态失败: {}", e));
         }
@@ -197,8 +251,7 @@ impl Worker {
     fn fail(&mut self, message: &str) -> i32 {
         self.status.error = message.to_string();
         self.set_phase(VpnPhase::Failed, message);
-        // 失败现场最重要：先抓一眼网卡/路由/NRPT，再清理。
-        #[cfg(target_os = "windows")]
+        // 失败现场最重要：先抓一眼网卡/路由/NRPT，再清理（这里必须同步，进程随后就退）。
         self.dump_network_state("失败时");
         self.cleanup_routes();
         let _ = self.session.write_status(&self.status);
@@ -208,53 +261,36 @@ impl Worker {
         EXIT_FAILED
     }
 
-    /// Windows：把当前网卡、IP、路由、NRPT 状态写进 worker.log。
+    /// 诊断：把网卡 / IP / 路由 / NRPT 状态写进 worker.log。
     ///
-    /// 现场机器拿不到管理员 shell 时，这是唯一能远程判断「路由装没装、
-    /// NRPT 有没有生效」的证据。命令本身也会进 powershell.log。
-    #[cfg(target_os = "windows")]
+    /// 现场机器拿不到管理员 shell 时，这是唯一能远程判断「路由装没装、NRPT 有没有
+    /// 生效」的证据。采集实现按平台分派在 `vpn/netstate/`，这里只负责写日志。
     fn dump_network_state(&mut self, label: &str) {
-        let idx = self.status.tun_index;
-        // 还没拿到 tunidx（认证失败、连接器不存在等）时也要留一份全局网络状态，
-        // 否则失败现场只剩 NRPT/Dnscache，最关键的网卡和默认路由反而没有。
-        let iface = if idx == 0 {
-            r#"'--- adapters ---';
-Get-NetAdapter | Format-Table Name,InterfaceDescription,Status,LinkSpeed,ifIndex -AutoSize | Out-String -Width 220;
-'--- ipv4 ---';
-Get-NetIPAddress -AddressFamily IPv4 | Format-Table IPAddress,PrefixLength,InterfaceIndex,InterfaceAlias -AutoSize | Out-String -Width 220;
-'--- routes ---';
-Get-NetRoute -AddressFamily IPv4 | Format-Table DestinationPrefix,NextHop,InterfaceIndex,RouteMetric -AutoSize | Out-String -Width 220;
-'--- dns ---';
-Get-DnsClientServerAddress | Format-Table InterfaceIndex,InterfaceAlias,AddressFamily,ServerAddresses -AutoSize | Out-String -Width 220;
-"#
-            .to_string()
-        } else {
-            format!(
-                r#"'--- adapter ---';
-Get-NetAdapter -InterfaceIndex {idx} | Format-List Name,InterfaceDescription,Status,LinkSpeed;
-'--- ipv4 ---';
-Get-NetIPAddress -InterfaceIndex {idx} -AddressFamily IPv4 | Format-List IPAddress,PrefixLength,PrefixOrigin;
-'--- routes ---';
-Get-NetRoute -InterfaceIndex {idx} -AddressFamily IPv4 | Format-Table DestinationPrefix,NextHop,RouteMetric -AutoSize | Out-String -Width 220;
-'--- dns ---';
-Get-DnsClientServerAddress -InterfaceIndex {idx} -AddressFamily IPv4 | Format-List ServerAddresses;
-"#,
-                idx = idx
-            )
-        };
-        let script = format!(
-            r#"$ErrorActionPreference='SilentlyContinue';
-{iface}'--- nrpt ---';
-Get-DnsClientNrptRule | Where-Object -Property DisplayName -Like 'ws-workbench:*' | Format-List DisplayName,Namespace,NameServers;
-'--- dnscache ---';
-Get-Service -Name Dnscache | Format-List Status,StartType
-"#,
-            iface = iface
-        );
-        match crate::winps::run(&script) {
-            Ok(text) => self.log(&format!("[诊断] {} 网络状态:\n{}", label, text.trim())),
-            Err(e) => self.log(&format!("[诊断] {} 读取网络状态失败：{}", label, e)),
+        match crate::vpn::netstate::collect(self.status.tun_index) {
+            Some(Ok(text)) => self.log(&format!("[诊断] {} 网络状态:\n{}", label, text.trim())),
+            Some(Err(e)) => self.log(&format!("[诊断] {} 读取网络状态失败：{}", label, e)),
+            // 这个平台没有一次性快照：正常情况，不是错误
+            None => {}
         }
+    }
+
+    /// 成功路径的诊断快照：另起线程拍，不占连接主循环。
+    ///
+    /// 一次采集要几百毫秒到几秒（Windows 要起 PowerShell）。放在 `set_phase(Connected)`
+    /// 之前会把「已连接」整整推迟这些秒数，通知也跟着晚 —— 它只是排障信息，不值得。
+    fn dump_network_state_async(&mut self, label: &str) {
+        let session = self.session.clone();
+        let if_index = self.status.tun_index;
+        let label = label.to_string();
+        std::thread::spawn(move || match crate::vpn::netstate::collect(if_index) {
+            Some(Ok(text)) => {
+                session.append_log(&format!("[诊断] {} 网络状态:\n{}", label, text.trim()))
+            }
+            Some(Err(e)) => {
+                session.append_log(&format!("[诊断] {} 读取网络状态失败：{}", label, e))
+            }
+            None => {}
+        });
     }
 
     /// 记录一行输出；同时从脚本回报里提取隧道参数
@@ -269,13 +305,53 @@ Get-Service -Name Dnscache | Format-List Status,StartType
             self.tail.remove(0);
         }
 
+        // 认证完成的分界点：从这里到「隧道配置完成」之间的耗时是纯服务端交互
+        // （例如等 DTLS 握手），和本地布线无关，分开记才看得清慢在哪一段。
+        if trimmed.starts_with("CSTP connected") {
+            self.cstp_at = Some(Instant::now());
+            self.mark("CSTP 已连接（认证完成）");
+        }
+
+        // DTLS 握手超时（UDP 端口被拦，又没有 ICMP 回绝）：隧道照样会建，但
+        // openconnect 在放弃 DTLS 之前**不会配置隧道**——这就是「认证早就完成却还要
+        // 干等十几秒」的根因。
+        //
+        // 两种文案都要认：有的网络报 `DTLS handshake timed out`，有的报
+        // `DTLS handshake failed: Resource temporarily unavailable`（实测 macOS/Windows
+        // 都是 EAGAIN）。只记「见过失败」，具体要不要重连交给主循环按耐心窗口判断。
+        if trimmed.starts_with("DTLS handshake timed out")
+            || trimmed.starts_with("DTLS handshake failed")
+        {
+            self.dtls_failed_seen = true;
+        }
+        if trimmed.starts_with("DTLS handshake timed out") && !self.dtls_slow {
+            self.mark_dtls_slow("握手超时");
+        }
+
+        // 同一件事的另一种说法：有的网络不回 ICMP，openconnect 报的是
+        // `DTLS handshake failed: Resource temporarily unavailable`（实测 Windows 上是
+        // EAGAIN），随后照样空等十几秒才 `Configured as`。所以不能只认关键字，按
+        // 「认证完成到配置隧道之间实际花了多久」来判定，两种报错都盖得住。
+        if trimmed.starts_with("Configured as ") && !self.dtls_slow {
+            if let Some(at) = self.cstp_at {
+                let waited = at.elapsed();
+                if waited >= DTLS_SLOW_AFTER {
+                    self.mark_dtls_slow(&format!("配置隧道前等 {} 毫秒", waited.as_millis()));
+                }
+            }
+        }
+
         if let Some((key, value)) = script::parse_marker_line(trimmed) {
             match key.as_str() {
                 "tunidx" => self.status.tun_index = value.parse().unwrap_or(0),
                 "tundev" => self.status.tun_dev = value,
                 "ip4" => self.status.vpn_ip = value,
                 "mask" => {
-                    self.status.vpn_gateway = tunnel_next_hop(&self.status.vpn_ip, &value)
+                    // 网关按掩码算；掩码本身也要留着——VPN 地址池（同隧道对端）
+                    // 要靠它算成一个网段整体注入隧道，否则同事 ping 得到请求、
+                    // 回包却从物理网卡出去（现场：Cisco 能通、我们不通）。
+                    self.status.vpn_gateway = tunnel_next_hop(&self.status.vpn_ip, &value);
+                    self.status.vpn_mask = value;
                 }
                 "mtu" => self.status.mtu = value.parse().unwrap_or(0),
                 "dns" => {
@@ -295,6 +371,9 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                             "非 connect，不触发接管"
                         }
                     ));
+                    if self.script_done {
+                        self.mark("隧道配置完成（脚本）");
+                    }
                 }
                 "error" => {
                     // 脚本主动回报的致命错误；openconnect 随后会以非零退出，
@@ -330,6 +409,24 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                 _ => {}
             }
         }
+    }
+
+    /// 清掉「这一趟隧道」的临时状态。每次 `run_tunnel` 开头调用。
+    fn reset_tunnel_state(&mut self) {
+        self.script_done = false;
+        // 上一趟的 openconnect 输出不能带进这一趟：`script_failure()` 会扫 tail，
+        // 残留的 "returned error" 会让下一次尝试刚起步就被判成脚本失败。
+        self.tail.clear();
+        // 上一趟的降级原因同理，否则这一趟成功接管了还会显示「未接管系统流量」。
+        self.degraded_reason = None;
+        self.status.vpn_ip.clear();
+        self.status.vpn_gateway.clear();
+        self.status.tun_dev.clear();
+        self.status.tun_index = 0;
+        self.status.mtu = 0;
+        self.status.dns.clear();
+        self.status.routes.clear();
+        self.status.ready = false;
     }
 
     fn tunnel_ready(&self) -> bool {
@@ -572,50 +669,6 @@ Get-Service -Name Dnscache | Format-List Status,StartType
         ));
     }
 
-    /// 换网检测：系统报告有网卡地址变更后，比对物理默认出口是否真的变了。
-    ///
-    /// 只比「网关 + 接口索引」：换 Wi-Fi 时这两样一定变（新网段的新网关），
-    /// 而隧道网卡自己上下线、DHCP 续租不会改变物理默认出口 —— 那些事件
-    /// 不该触发重连，否则一连上就会自己把自己踢掉。
-    fn poll_network_change(&mut self) {
-        let Some(generation) = self.netwatch.as_ref().map(|watcher| watcher.generation()) else {
-            return;
-        };
-        if generation == self.net_generation {
-            return;
-        }
-        self.net_generation = generation;
-        // 换网时地址事件会连着来好几条（旧地址删除、新地址加入），先等系统稳定，
-        // 顺便把这段窗口里堆积的事件一起吃掉。
-        thread::sleep(Duration::from_millis(1200));
-        if let Some(watcher) = self.netwatch.as_ref() {
-            self.net_generation = watcher.generation();
-        }
-
-        let before = self.snapshot.clone();
-        self.take_snapshot();
-        if !network_exit_changed(&before, &self.snapshot) {
-            // 隧道网卡上下线、DHCP 续租都会走到这里，不用重连
-            return;
-        }
-        self.log(&format!(
-            "[网络] 物理出口变化：{} via {} (if#{}) -> {} via {} (if#{})",
-            before.default_if_alias,
-            before.default_gateway,
-            before.default_if_index,
-            self.snapshot.default_if_alias,
-            self.snapshot.default_gateway,
-            self.snapshot.default_if_index
-        ));
-        if self.status.phase != VpnPhase::Connected {
-            // 连接过程中换网：这条连接按旧出口建，失败由 connect 超时 / 脚本失败处理，
-            // 不必在这里打断（打断反而会让用户看到一次莫名其妙的「正在重连」）。
-            self.log("[网络] 连接还在进行，本次不触发重连");
-            return;
-        }
-        self.restart_requested = true;
-    }
-
     /// 轮询 mode 文件：变化时只改判定开关，已建立的连接不受影响
     fn poll_mode_change(&mut self) {
         if self.last_mode_check.elapsed() < Duration::from_millis(200) {
@@ -801,6 +854,9 @@ Get-Service -Name Dnscache | Format-List Status,StartType
             .iter()
             .filter_map(|ip| ip.trim().parse().ok())
             .collect();
+        // VPN 地址池：同隧道里的其他客户端都落在这个网段，必须整体走隧道，
+        // 否则它们 ping 我们的回包会从物理网卡出去（Cisco 客户端会自动装这条）。
+        let pool = crate::vpn::split::pool_cidr(&self.status.vpn_ip, &self.status.vpn_mask);
         match crate::vpn::split::SplitTunnel::apply(
             &self.session,
             &tun_dev,
@@ -810,6 +866,7 @@ Get-Service -Name Dnscache | Format-List Status,StartType
             &self.snapshot,
             self.memo.clone(),
             plan,
+            pool,
         ) {
             Ok(split) => {
                 self.log(&format!(
@@ -1021,15 +1078,13 @@ Get-Service -Name Dnscache | Format-List Status,StartType
     // ======================= 网络快照 =======================
 
     fn take_snapshot(&mut self) {
-        let routes = route::list_default_routes().unwrap_or_default();
-        let metrics = route::list_interface_metrics().unwrap_or_default();
-        let interfaces = route::list_interfaces().unwrap_or_default();
+        // 三张表一次取回：分开在 Windows 上要起三次 PowerShell（实机 4.6 秒，
+        // 全在「点连接到能用」的路上），合并后一个进程就够，见 `netquery`。
+        let (interfaces, routes, metrics) = super::netquery::capture();
 
         let mut snapshot = NetworkSnapshot::default();
         if let Some(physical) = route::pick_physical_default(&routes, &metrics) {
-            snapshot.default_gateway = physical.next_hop.clone();
-            snapshot.default_if_index = physical.index;
-            snapshot.default_if_alias = physical.alias.clone();
+            route::apply_physical_exit(&mut snapshot, &physical);
             self.log(&format!(
                 "[快照] 本地出口: {} via {} (if#{})",
                 physical.alias, physical.next_hop, physical.index
@@ -1100,6 +1155,11 @@ Get-Service -Name Dnscache | Format-List Status,StartType
     }
 
     fn connect_openconnect(&mut self) -> Result<(Child, Vec<String>), String> {
+        // 上一趟的脚本回报先归档，并让增量游标归零：否则这一趟会重放上一趟的
+        // `tundev=utunN`（网卡已随隧道销毁），把路由装到不存在的设备上。
+        self.session.rotate_script_log();
+        self.script_log_lines = 0;
+        self.script_log_error_logged = false;
         self.clear_stale_server_routes();
         if !self.request.connector_path.is_empty() {
             let (version_text, version_ok) = crate::process::run_with_timeout(
@@ -1127,6 +1187,20 @@ Get-Service -Name Dnscache | Format-List Status,StartType
 
         let mut request = self.request.clone();
         request.script_path = script_path.to_string_lossy().to_string();
+        self.dtls_skipped = false;
+        self.dtls_slow = false;
+        self.dtls_failed_seen = false;
+        self.cstp_at = None;
+        // 上一次在同一张网络里等 DTLS 等到超时过：这次直接关掉。
+        // 现场实测这段空转要 12~20 秒，而 UDP 被拦时它永远不会成功。
+        if self.session.dtls_blocked() {
+            request.extra_args.push("--no-dtls".to_string());
+            self.dtls_skipped = true;
+            self.log(
+                "[隧道] 上次 DTLS 拖慢了连接（UDP 多半被拦），本次跳过 DTLS 以加快连接；\
+                 24 小时后会重新尝试",
+            );
+        }
         // 认证失败时最该先排除的是密码本身有没有问题，但密码又不能落进日志。
         // 只打三个不泄密的特征：长度、是否全 ASCII、首尾有没有空白。
         self.log(&format!(
@@ -1152,11 +1226,17 @@ Get-Service -Name Dnscache | Format-List Status,StartType
 
     /// 跑一趟隧道：拉起 openconnect，守到它退出或收到停止请求。
     ///
-    /// 返回 [`TunnelRun::Restart`] 表示「换网了，这趟不算数」：布线已经回收，
-    /// 外层循环会按新出口重新拉起一次（见 [`Worker::run_openconnect`]）。
+    /// 返回 [`TunnelRun::Restart`] 表示「这趟不算数」：布线已经回收，
+    /// 外层循环会重新拉起一次（见 [`Worker::run_openconnect`]）。
     fn run_tunnel(&mut self) -> TunnelRun {
+        // 重连（重新拨号 / 换网 / DTLS 重试）时，上一趟的隧道参数必须全部作废：
+        // `script_done` 还是 true、`tun_dev` 还是旧的 utunN，会让这一趟刚拉起
+        // openconnect 就判「隧道就绪」，拿**已经消失的旧网卡**去装路由和解析器，
+        // 结果就是重拨后看着像连上了、内网却全不通。
+        self.reset_tunnel_state();
         self.take_snapshot();
-        // 连接超时按「这一趟」算，不看 status.started_at：换网重连时 started_at
+        self.mark("网络快照完成");
+        // 连接超时按「这一趟」算，不看 status.started_at：重连时 started_at
         // 还是第一次连接的时间，用它会让第二趟一进循环就判超时。
         let attempt_started = Instant::now();
 
@@ -1170,6 +1250,7 @@ Get-Service -Name Dnscache | Format-List Status,StartType
             self.request.connector_path,
             spawn_args.join(" ")
         ));
+        self.mark("openconnect 已启动");
 
         // Windows：把 openconnect 绑到「随 worker 一起退出」的作业对象上。
         // worker 被任务管理器强杀 / 崩溃时不会执行清理代码，只有这个作业对象能
@@ -1189,6 +1270,8 @@ Get-Service -Name Dnscache | Format-List Status,StartType
         self.set_phase(VpnPhase::Connecting, "正在建立隧道并等待服务端下发地址");
 
         let mut routes_applied = false;
+        // 布线完成之后的「就绪」兜底计时（见 READY_TIMEOUT）
+        let mut ready_deadline: Option<Instant> = None;
         let mut guard_at = Instant::now() + GUARD_INTERVAL;
         loop {
             self.drain_output(&rx);
@@ -1196,7 +1279,6 @@ Get-Service -Name Dnscache | Format-List Status,StartType
             self.poll_mode_change();
             self.poll_rules_change();
             self.check_parent_alive();
-            self.poll_network_change();
 
             if self.parent_lost || self.session.is_stop_requested() {
                 if !self.parent_lost {
@@ -1205,17 +1287,42 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                 break;
             }
 
-            // 换网后原隧道已经不成立：先把这趟的布线收干净，再交给外层按新出口重连。
-            // 不能只重装路由就算完 —— openconnect 的 TCP 连接绑在旧地址上，
-            // 它自己空闲时根本察觉不到链路已断（现场：状态一直「已连接」，内网全不通）。
-            if self.restart_requested {
-                self.restart_requested = false;
-                self.log("[网络] 换网后原隧道已失效，断开并按新出口重连");
+            // 「检查网络」判定要重拨时，主进程写这个标记。在同一个提权进程里重连，
+            // 不重新拉起 worker，所以不会再弹一次管理员密码（macOS osascript）。
+            if self.session.take_restart_request() {
+                self.log("[隧道] 收到重新拨号请求：拆掉当前隧道后重连（沿用这个提权进程）");
+                self.mark("收到重新拨号请求");
                 let _ = child.kill();
                 let _ = child.wait();
                 self.drain_output(&rx);
                 self.cleanup_routes();
-                self.set_phase(VpnPhase::Connecting, "网络已切换，正在按新出口重连");
+                self.mark("旧隧道清理完成");
+                self.set_phase(VpnPhase::Connecting, "正在重新拨号");
+                return TunnelRun::Restart;
+            }
+
+            // DTLS 已经明确失败、2 秒内隧道仍没配好：不再干等十几秒，直接带
+            // `--no-dtls` 重连一次。这一趟隧道还没配置，杀掉重连几乎不花时间；
+            // 第二趟因为 `dtls_skipped` 会短路，不会形成重连死循环。
+            //
+            // 注意这里**不能**清 `dtls.state`：mark_dtls_slow 刚把它写上，正是要靠它
+            // 让下一趟加 `--no-dtls`；清了就会来回重试。
+            if should_retry_without_dtls(
+                self.dtls_failed_seen,
+                self.dtls_skipped,
+                routes_applied,
+                self.cstp_at.map(|at| at.elapsed()),
+            ) {
+                self.log(&format!(
+                    "[隧道] DTLS 握手失败，{} 秒内未配置隧道 → 改用 --no-dtls 重连一次",
+                    DTLS_RETRY_AFTER.as_secs()
+                ));
+                self.mark_dtls_slow("首次 DTLS 握手失败");
+                let _ = child.kill();
+                let _ = child.wait();
+                self.drain_output(&rx);
+                self.cleanup_routes();
+                self.set_phase(VpnPhase::Connecting, "正在改用更稳的连接方式重连");
                 return TunnelRun::Restart;
             }
 
@@ -1254,8 +1361,6 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                     let _ = child.wait();
                     return TunnelRun::Exited(self.fail(&e));
                 }
-                #[cfg(target_os = "windows")]
-                self.dump_network_state("接管成功后");
                 match self.degraded_reason.clone() {
                     // 降级：隧道在建，但没有接管系统流量（例如当前平台还没有分流实现）
                     Some(reason) => {
@@ -1278,10 +1383,49 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                         self.set_phase(VpnPhase::Connected, &message);
                     }
                 }
+                // 诊断快照放在 phase 落盘之后、并且异步：它要起一次 PowerShell，
+                // 不能让「已连接」和系统通知等它。
+                self.dump_network_state_async("接管成功后");
+                self.mark("布线完成");
+                // 这一趟既没跳过 DTLS 也没被拖慢：说明本网络 DTLS 可用（或者服务端
+                // 没启用），把之前「不通」的记录清掉，别让它一直背着。
+                if !self.dtls_skipped && !self.dtls_slow {
+                    self.session.clear_dtls_state();
+                }
                 self.last_mode_check = Instant::now();
                 self.last_rules_check = Instant::now();
                 routes_applied = true;
+                ready_deadline = Some(Instant::now() + READY_TIMEOUT);
                 guard_at = Instant::now() + GUARD_INTERVAL;
+            }
+
+            // 「就绪」：分流首批内网地址已经注入隧道，**并且**探测到隧道真的通了
+            // （没接管/没域名规则时两者恒为 true）。系统通知等这个标志，否则就是
+            // 现场那条「提示已连接、打开内网还要等几秒」——实机 08:24 那趟日志已经
+            // 跑完、通知也弹了，用户还要再等十秒才能打开页面。
+            if routes_applied && !self.status.ready {
+                let injected = self
+                    .split
+                    .as_ref()
+                    .map(|split| split.is_ready() && split.is_usable())
+                    .unwrap_or(true);
+                let expired = ready_deadline
+                    .map(|deadline| Instant::now() >= deadline)
+                    .unwrap_or(false);
+                if injected || expired {
+                    self.status.ready = true;
+                    self.status.updated_at = now();
+                    let _ = self.session.write_status(&self.status);
+                    if injected {
+                        self.mark("就绪（首批内网地址已注入，并探测到隧道真的通了）");
+                    } else {
+                        self.log(&format!(
+                            "[就绪] 等了 {} 秒仍没有可注入的内网地址，先按已连接处理\
+                             （规则域名可能要等第一次解析，见 docs/platform.md）",
+                            READY_TIMEOUT.as_secs()
+                        ));
+                    }
+                }
             }
 
             match child.try_wait() {
@@ -1351,12 +1495,12 @@ Get-Service -Name Dnscache | Format-List Status,StartType
         TunnelRun::Exited(EXIT_OK)
     }
 
-    /// 外层：跑隧道，换网就在同一进程里按新出口重连，其它结局直接交退出码。
+    /// 外层：跑隧道，一趟不成立就在同一进程里重连，其它结局直接交退出码。
     ///
     /// 为什么在 worker 内部重连，而不是让界面「断开 -> 再连一次」：
     /// 重连需要的密码就在 worker 手里的请求里，界面那边还要考虑用户有没有改配置、
     /// 规则是否已经热更新过；而且界面看到的是「连接中」而不是一次断开再连接，
-    /// 不会闪出一条「已断开」通知。重连次数有上限，避免换网抖动时无限重连。
+    /// 不会闪出一条「已断开」通知。重连次数有上限，避免抖动时无限重连。
     fn run_openconnect(&mut self) -> i32 {
         let mut attempt = 0u32;
         loop {
@@ -1370,16 +1514,18 @@ Get-Service -Name Dnscache | Format-List Status,StartType
                     attempt += 1;
                     if attempt > MAX_NETWORK_RESTARTS {
                         return self.fail(&format!(
-                            "换网后连续 {} 次重连都没能连上，请检查网络后手动重新连接",
+                            "连续 {} 次重连都没能连上，请检查网络后手动重新连接",
                             MAX_NETWORK_RESTARTS
                         ));
                     }
                     self.log(&format!(
-                        "[网络] 第 {} 次按新出口重连（最多 {} 次）",
+                        "[隧道] 第 {} 次重连（最多 {} 次）",
                         attempt, MAX_NETWORK_RESTARTS
                     ));
-                    // 给系统一点时间把新网卡的路由/DNS 稳定下来，否则刚拉起就失败
-                    thread::sleep(Duration::from_millis(800));
+                    self.mark(&format!("开始第 {} 次重连", attempt));
+                    // 换网后新网卡的路由/DNS 可能还在收敛，给一点时间；但不能等太久：
+                    // 「检查网络」是在网络已经稳定之后才点的，这 800ms 过去全白等。
+                    thread::sleep(Duration::from_millis(300));
                 }
             }
         }
@@ -1396,6 +1542,22 @@ Get-Service -Name Dnscache | Format-List Status,StartType
         // 脚本的 stdout 接不到管道，参数只能从 script.log 里捞
         self.ingest_script_log();
     }
+}
+
+/// 要不要在隧道配好之前放弃这一趟、改用 `--no-dtls` 重连。
+///
+/// 四个条件缺一不可：见过失败、这一趟还没跳过 DTLS、隧道还没配置完、
+/// 且距认证完成已经超过耐心窗口。
+fn should_retry_without_dtls(
+    seen_dtls_failure: bool,
+    already_skipped: bool,
+    tunnel_configured: bool,
+    since_cstp: Option<Duration>,
+) -> bool {
+    seen_dtls_failure
+        && !already_skipped
+        && !tunnel_configured
+        && since_cstp.map(|elapsed| elapsed >= DTLS_RETRY_AFTER).unwrap_or(false)
 }
 
 /// 把子进程的 stdout / stderr 变成一串行，通过 channel 交给主循环
@@ -1463,32 +1625,11 @@ fn now() -> String {
     crate::util::time::now_local_rfc3339()
 }
 
-/// 物理出口是否换了。
-///
-/// Windows 比接口索引 + 网关：换 Wi-Fi 时两者都会变。macOS 拿不到接口索引
-/// （恒为 0），只剩网关和接口名可比 —— 同一台机器换 Wi-Fi 时接口名都是 en0、
-/// 网关却几乎一定不同；DHCP 续租把网关改掉的情况也该重连，方向是对的。
-fn network_exit_changed(before: &NetworkSnapshot, after: &NetworkSnapshot) -> bool {
-    if before.default_gateway.is_empty() && after.default_gateway.is_empty() {
-        return false;
-    }
-    if before.default_gateway != after.default_gateway {
-        return true;
-    }
-    if before.default_if_index != 0
-        && after.default_if_index != 0
-        && before.default_if_index != after.default_if_index
-    {
-        return true;
-    }
-    false
-}
-
 /// 两个 exe 路径是否指同一个程序文件。
 ///
 /// 只用于启动时的一致性告警：Windows 盘符/路径大小写不敏感，斜杠方向也可能
 /// 因来源不同而不一致；macOS/Linux 的路径大小写敏感，不能一律小写比较。
-fn same_program(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_program(a: &Path, b: &Path) -> bool {
     if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
         return false;
     }
@@ -1513,6 +1654,8 @@ fn elapsed_since(timestamp: &str) -> Duration {
 
 /// worker 入口
 pub fn run(session_dir: &Path) -> i32 {
+    // 分段耗时的 T0：从进程入口算，前面的残留清理（要起 PowerShell）也算连接耗时。
+    let t0 = Instant::now();
     // worker 是独立进程（macOS 走 osascript 提权、Windows 走计划任务），入口环境里
     // 没有 LANG/LC_ALL；openconnect 会按系统语言翻译输出，而这里要靠
     // "Login failed" / "CSTP connected" / "Set up tun device failed" 这类英文行
@@ -1548,13 +1691,51 @@ pub fn run(session_dir: &Path) -> i32 {
         ));
     }
 
-    let request = match session.read_request() {
+    // 记下「我是谁」：主进程下次连接靠它判断能不能直接复用这个提权进程。
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = session.write_worker_info(std::process::id(), &exe.to_string_lossy());
+    }
+
+    // macOS 每次重新 osascript 提权都要输一遍管理员密码。让 worker 在两次连接之间
+    // 保持存活，主进程下次直接复用这个提权进程，就只有第一次连接会弹授权框。
+    // Windows 走计划任务，本来就不弹 UAC，多留一个 root 进程没有收益。
+    let reuse = crate::vpn::elevate::worker_reuse_supported();
+    let mut last_run = session.run_id();
+    loop {
+        let code = run_session(&session, t0);
+        if !reuse {
+            session.remove_worker_info();
+            return code;
+        }
+        if !wait_for_next_session(&session, &last_run) {
+            session.remove_worker_info();
+            return code;
+        }
+        last_run = session.run_id();
+    }
+}
+
+/// 跑一趟连接（原来的 worker 主体）。
+fn run_session(session: &VpnSession, t0: Instant) -> i32 {
+    let mut request = match session.read_request() {
         Ok(request) => request,
         Err(e) => {
             session.append_log(&format!("[worker] 读取连接请求失败: {}", e));
             return EXIT_NO_REQUEST;
         }
     };
+    // 请求文件在用户可写目录里，提权 worker 不能盲信（详见 sanitize_request）
+    let dropped = sanitize_request(&mut request);
+    if !dropped.is_empty() {
+        session.append_log(&format!(
+            "[worker] 已丢弃不允许的额外参数：{}",
+            dropped.join(" ")
+        ));
+    }
+    if request.server.is_empty() {
+        session.append_log("[worker] 连接请求里的服务器地址不合法，拒绝执行");
+        return EXIT_NO_REQUEST;
+    }
 
     // 上一轮被 SIGKILL 时留下的解析器配置先清掉：macOS 是 `/etc/resolver` 文件
     // （会把内网域名指向一个没人监听的 127.0.0.1:53），Windows 是 NRPT 规则
@@ -1563,7 +1744,9 @@ pub fn run(session_dir: &Path) -> i32 {
     // 全局模式崩溃现场：macOS 的 DNS 被改到 VPN DNS、标记文件还在；Windows 的
     // 半默认路由还挂在 VPN 网卡上。先还原再连，否则会把残留状态当成「用户自己配的」。
     crate::vpn::fulltunnel::restore_stale(&session);
-    let mut worker = Worker::new(session, request);
+    let mut worker = Worker::new(session.clone(), request);
+    worker.t0 = t0;
+    worker.mark("worker 就绪");
 
     // 权限问题排查的第一现场：日志里必须先能回答「这个 worker 到底提权了没有、
     // 跑的是哪个 exe」。之前只有间接证据（Get-NetAdapter 报「拒绝访问」），
@@ -1622,6 +1805,179 @@ pub fn run(session_dir: &Path) -> i32 {
     // 同上：连接请求里有明文密码，无论从哪条分支退出都不要留盘。
     worker.session.scrub_request();
     code
+}
+
+
+/// 两次连接之间等一个新的会话请求。
+///
+/// 返回 `false` 表示该退出了：主进程没了（不能留一个 root 进程在后台干等），
+/// 或者等待本身失败。
+///
+/// 判定「有新请求」用 `run.id` 而不是 `request.json` 是否存在：主进程 `prepare()`
+/// 先换 run.id、随后才写请求，两个条件都满足才是完整的一次新会话。
+fn wait_for_next_session(session: &VpnSession, last_run: &str) -> bool {
+    // 空闲期间也占着 root，主进程一退出就必须跟着走。
+    let mut idle_ticks: u32 = 0;
+    let self_exe = std::env::current_exe().ok();
+    let mut foreign_logged = false;
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        idle_ticks += 1;
+        // 主进程要求退休（决定重新提权，或者要换一份程序）：立刻退出。
+        if session.worker_retire_requested() {
+            session.append_log("[worker] 收到退出请求，空闲 worker 结束");
+            return false;
+        }
+        if let Some(pid) = session.read_gui_pid() {
+            if !process_running(pid) {
+                session.append_log("[worker] 主进程已退出，空闲的 worker 一起退出");
+                return false;
+            }
+        }
+        // 心跳兜底：每 5 秒看一次「主进程还在续命吗」，防止 PID 复用导致误判。
+        if idle_ticks % 25 == 0 {
+            if let Some(age) = session.alive_age() {
+                if age > Duration::from_secs(10) {
+                    session.append_log("[worker] 主进程心跳已过期，空闲的 worker 一起退出");
+                    return false;
+                }
+            }
+        }
+        if session.run_id() != last_run && session.request_path().exists() {
+            // 开发版与安装版共用同一个会话目录。请求里写着发起方自己的 exe 路径，
+            // 不是我的活就不能接——否则会把另一个构建的连接跑成我这份程序的行为。
+            if let Ok(request) = session.read_request() {
+                let same = self_exe
+                    .as_deref()
+                    .map(|exe| same_program(Path::new(&request.hook_exe), exe))
+                    .unwrap_or(false);
+                if !same {
+                    if !foreign_logged {
+                        foreign_logged = true;
+                        session.append_log(
+                            "[worker] 新的会话请求来自另一个构建的程序，跳过（不接别人的活）",
+                        );
+                    }
+                    continue;
+                }
+            }
+            session.append_log("[worker] 收到新的会话请求，复用当前提权进程");
+            return true;
+        }
+    }
+}
+
+/// 提权 worker 会从**用户可写**的会话目录读连接请求，所以必须自己再校验一遍。
+///
+/// 装了免密码助手之后，这台机器上任何能写 `request.json` 的进程都能让 root 跑一次
+/// 我们的 worker；如果请求里的参数不做限制，`--script=/tmp/evil` 就是一条现成的
+/// root 提权路径。这里只放行「连 VPN 需要的东西」：
+/// - 连接器必须是 openconnect 本体（不是任意可执行文件）；
+/// - server 必须是 `主机:端口`；
+/// - `--script` / `--config` / 证书私钥这类能执行代码或读敏感文件的参数一律丢弃。
+///
+/// 返回被丢弃的参数，调用方写进日志。
+fn sanitize_request(request: &mut VpnRequest) -> Vec<String> {
+    // 1) 连接器只能是 openconnect：路径存在、文件名对得上
+    if !request.connector_path.is_empty() {
+        let path = Path::new(&request.connector_path);
+        let ok = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            // Windows 上是 openconnect.exe
+            .map(|name| name == "openconnect" || name == "openconnect.exe")
+            .unwrap_or(false)
+            && path.is_file();
+        if !ok {
+            request.connector_path.clear();
+        }
+    }
+
+    // 2) server 形如 host:port（允许 IPv6 方括号）
+    if !server_looks_safe(&request.server) {
+        request.server.clear();
+    }
+
+    // 3) 丢掉能执行代码 / 读敏感文件的额外参数
+    let mut dropped: Vec<String> = Vec::new();
+    let kept: Vec<String> = request
+        .extra_args
+        .drain(..)
+        .filter(|arg| {
+            if extra_arg_allowed(arg) {
+                true
+            } else {
+                dropped.push(arg.clone());
+                false
+            }
+        })
+        .collect();
+    request.extra_args = kept;
+    dropped
+}
+
+/// `主机:端口` 或只有主机（openconnect 允许省略端口，默认 443）。
+/// 主机允许字母数字、点、连字符、下划线，也允许 `[IPv6]`。
+fn server_looks_safe(server: &str) -> bool {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // [IPv6] 或 [IPv6]:port
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let host_ok = !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+        if !host_ok {
+            return false;
+        }
+        return match tail.strip_prefix(':') {
+            None => tail.is_empty(),
+            Some(port) => !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()),
+        };
+    }
+    // 裸 IPv6（含多个冒号）没有端口，整串当主机
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            !host.is_empty()
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && host_chars_safe(host)
+        }
+        _ => host_chars_safe(trimmed),
+    }
+}
+
+fn host_chars_safe(host: &str) -> bool {
+    !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+}
+
+/// 额外参数白名单：只挡「能执行代码 / 读敏感文件」的开关，其余保持原样
+/// （用户可能为了兼容性加 `--no-dtls`、`--disable-ipv6` 之类）。
+fn extra_arg_allowed(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    let name = lower.split('=').next().unwrap_or("");
+    const BLOCKED: [&str; 14] = [
+        "--script",
+        "--script-tun",
+        "-s",
+        "--config",
+        "--csd-wrapper",
+        "--external-browser",
+        "--key",
+        "--certificate",
+        "--key-password",
+        "--servercert",
+        "--cafile",
+        "--pid-file",
+        "--setuid",
+        "-c",
+    ];
+    !BLOCKED.contains(&name)
 }
 
 /// 把 `host:port` 形式的服务器地址解析成 IPv4 列表。
@@ -2081,6 +2437,156 @@ mod tests {
         assert!(!worker.tunnel_ready());
         worker.script_done = true;
         assert!(worker.tunnel_ready());
+
+        // 重连时上一趟的参数必须作废，否则会拿已经消失的旧 utun 去装路由
+        worker.reset_tunnel_state();
+        assert!(!worker.tunnel_ready());
+        assert!(worker.status.tun_dev.is_empty());
+        assert!(worker.status.vpn_ip.is_empty());
+        assert!(!worker.script_done);
+    }
+
+    /// 构造一份最小请求：只用来测试「空闲 worker 怎么判断要不要接活」。
+    fn idle_request() -> VpnRequest {
+        VpnRequest {
+            conn_identity: String::new(),
+            proxy_mode: "rule".to_string(),
+            profile_id: "p".into(),
+            profile_name: "n".into(),
+            server: "127.0.0.1:1".into(),
+            username: "u".into(),
+            password: "p".into(),
+            protocol: "anyconnect".into(),
+            connector: crate::vpn::models::ConnectorKind::Auto,
+            connector_path: "x".into(),
+            rules: vec![],
+            default_policy: "DIRECT".into(),
+            extra_args: vec![],
+            script_path: "s".into(),
+            hook_exe: std::env::current_exe()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            created_at: String::new(),
+        }
+    }
+
+    /// 提权 worker 只能按白名单执行请求里的参数：能执行代码的开关必须被丢掉。
+    #[test]
+    fn sanitize_request_drops_code_execution_flags() {
+        let mut request = idle_request();
+        request.extra_args = vec![
+            "--no-dtls".to_string(),
+            "--script=/tmp/evil.sh".to_string(),
+            "--config=/tmp/x".to_string(),
+            "--csd-wrapper=/tmp/y".to_string(),
+            "--cafile=/tmp/z".to_string(),
+            "--disable-ipv6".to_string(),
+        ];
+        let dropped = sanitize_request(&mut request);
+        assert_eq!(
+            request.extra_args,
+            vec!["--no-dtls".to_string(), "--disable-ipv6".to_string()],
+            "只保留无害开关"
+        );
+        assert_eq!(dropped.len(), 4);
+    }
+
+    /// 连接器必须是 openconnect 本体：随便一个可执行文件不能被 root 启动。
+    #[test]
+    fn sanitize_request_rejects_foreign_connector() {
+        let mut request = idle_request();
+        request.connector_path = "/bin/sh".to_string();
+        sanitize_request(&mut request);
+        assert!(request.connector_path.is_empty(), "非 openconnect 一律清掉");
+    }
+
+    /// server 只接受 `主机:端口`，挡住带引号 / 空格 / 选项的注入。
+    #[test]
+    fn sanitize_request_validates_server() {
+        for ok in [
+            "vpn.example.com:1218",
+            "vpn.example.com",
+            "10.0.0.1:443",
+            "[::1]:1218",
+        ] {
+            assert!(server_looks_safe(ok), "{ok} 应当被接受");
+        }
+        for bad in [
+            "",
+            "vpn.example.com:",
+            "vpn.example.com:abc",
+            "--script=/tmp/x:1218",
+            "a b:1218",
+        ] {
+            assert!(!server_looks_safe(bad), "{bad} 应当被拒绝");
+        }
+    }
+
+    /// 空闲 worker 必须能接住「主进程写了新会话」这件事（macOS 复用提权进程的核心）。
+    #[test]
+    fn idle_worker_picks_up_a_new_session() {
+        let dir = crate::test_support::TempDir::new("worker-idle-pickup");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        session.write_gui_pid(std::process::id()).unwrap();
+        session.prepare().unwrap();
+        let first_run = session.run_id();
+
+        let writer = session.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            writer.prepare().unwrap();
+            writer.write_request(&idle_request()).unwrap();
+        });
+        assert!(wait_for_next_session(&session, &first_run), "应当接住新会话");
+        handle.join().unwrap();
+    }
+
+    /// 主进程要求退休时必须退出：否则重新提权后会有两个 root worker 抢同一份请求。
+    #[test]
+    fn idle_worker_exits_when_retired() {
+        let dir = crate::test_support::TempDir::new("worker-idle-retire");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        session.write_gui_pid(std::process::id()).unwrap();
+        session.request_worker_retire();
+        assert!(!wait_for_next_session(&session, "whatever"), "收到退休请求要退出");
+    }
+
+    /// 主进程没了就不能继续占着 root。
+    #[test]
+    fn idle_worker_exits_when_main_process_is_gone() {
+        let dir = crate::test_support::TempDir::new("worker-idle-orphan");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        // 一个几乎不可能存在的 pid
+        session.write_gui_pid(4_000_000).unwrap();
+        assert!(
+            !wait_for_next_session(&session, "whatever"),
+            "主进程已退出，空闲 worker 必须一起退出"
+        );
+    }
+
+    #[test]
+    fn dtls_retry_needs_failure_patience_and_unconfigured_tunnel() {
+        let waited = Some(DTLS_RETRY_AFTER);
+        // 条件齐备：见过失败、这一趟没跳过、隧道还没配好、耐心窗口已过
+        assert!(should_retry_without_dtls(true, false, false, waited));
+        // 没见过失败：不重连
+        assert!(!should_retry_without_dtls(false, false, false, waited));
+        // 这一趟已经跳过 DTLS：再重连就是死循环
+        assert!(!should_retry_without_dtls(true, true, false, waited));
+        // 隧道已经配置好了：说明 DTLS 只是慢，不该白丢
+        assert!(!should_retry_without_dtls(true, false, true, waited));
+        // 还没到耐心窗口：可能只是抖动，再等等
+        assert!(!should_retry_without_dtls(
+            true,
+            false,
+            false,
+            Some(Duration::from_millis(500))
+        ));
+        // 还没认证完成：没有可比较的时间点
+        assert!(!should_retry_without_dtls(true, false, false, None));
     }
 
     #[test]
@@ -2428,54 +2934,5 @@ mod tests {
             "隧道还没就绪，不能把阶段写成已连接"
         );
         assert!(worker.full.is_none(), "还没就绪时不应安装全局路由");
-    }
-
-    fn snapshot(alias: &str, gateway: &str, index: u32) -> NetworkSnapshot {
-        NetworkSnapshot {
-            default_gateway: gateway.to_string(),
-            default_if_index: index,
-            default_if_alias: alias.to_string(),
-            local_subnets: vec![],
-        }
-    }
-
-    /// 换 Wi-Fi：新网段对应新网关，必须判定为「出口变了」并触发重连。
-    #[test]
-    fn switching_wifi_network_is_detected() {
-        let before = snapshot("WLAN", "192.168.1.1", 12);
-        let after = snapshot("WLAN", "10.0.0.1", 12);
-        assert!(
-            network_exit_changed(&before, &after),
-            "网关变了就是换网，哪怕还是同一块网卡"
-        );
-    }
-
-    /// 同一网关换到了另一块网卡（有线插上、Wi-Fi 退居备用）也算换网。
-    #[test]
-    fn switching_interface_with_same_gateway_is_detected() {
-        let before = snapshot("WLAN", "192.168.1.1", 12);
-        let after = snapshot("以太网", "192.168.1.1", 7);
-        assert!(network_exit_changed(&before, &after));
-    }
-
-    /// 隧道网卡自己上下线、DHCP 续租不改默认出口：不能重连，
-    /// 否则一连上就会被自己的地址变更事件踢掉，陷入「连上-重连」循环。
-    #[test]
-    fn tunnel_churn_does_not_look_like_a_network_switch() {
-        let same = snapshot("WLAN", "192.168.1.1", 12);
-        assert!(!network_exit_changed(&same, &same));
-        // macOS 没有接口索引（恒为 0），网关没变就不算换网
-        let mac_before = snapshot("en0", "192.168.1.1", 0);
-        let mac_after = snapshot("en0", "192.168.1.1", 0);
-        assert!(!network_exit_changed(&mac_before, &mac_after));
-    }
-
-    /// 两份快照都没拿到物理默认出口（例如全部流量已被 VPN 接管）时，
-    /// 空网关不应被当成「变了」。
-    #[test]
-    fn missing_gateway_on_both_sides_is_not_a_change() {
-        let before = NetworkSnapshot::default();
-        let after = NetworkSnapshot::default();
-        assert!(!network_exit_changed(&before, &after));
     }
 }

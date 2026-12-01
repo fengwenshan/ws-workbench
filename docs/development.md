@@ -37,6 +37,7 @@ Windows 与 macOS 的实现必须拆开写，禁止在共享文件里用 `cfg` �
 - 结构照 `src-tauri/src/vpn/platform/`：`mod.rs` 只做平台分派，`common.rs` 放平台无关逻辑，`macos.rs` / `windows.rs` 各自完整实现；两个平台文件之间不互相引用。
 - 共享层只留「拿掉系统调用、权限、注册表/plist、安装卸载机制后仍成立」的纯逻辑；系统 API 一律放对应平台文件。
 - 改动必须过 CI 的 `test-macos` / `test-windows` 两个 job。
+- CI 的 Windows job 用 `pwsh` 跑 `cargo test --lib`（job 里其余步骤仍是 bash），失败时把 cargo 输出的最后 40 行打成 `::error::` 注解：Windows 的 bash 会把「进程启动失败」也算成 `exit code 127`，和真的「命令找不到」分不开。CI 还关了增量编译（`CARGO_INCREMENTAL=0`）并给 Windows 的缓存 key 加了后缀——`target/` 整个由 `Swatinem/rust-cache` 缓存，job 被 concurrency 取消时可能存下写了一半的单测可执行文件，下次恢复到同一个 key 后 cargo 认为「已是最新」直接复用，运行时就是 `0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND`（bash 里报 127）。本地遇到同一现象先 `cargo clean -p ws-workbench` 再重跑。
 - 本机验证不了的代码用 `// TODO(platform-verify:windows): <待验证行为>；验证步骤：<命令/手动步骤>；期望：<结果>` 标记，换到该平台验证通过后再删；提权/删除/卸载等高风险路径不得带未验证 TODO 发版。
 
 软件卸载、屏幕休眠、hosts、剪贴板、项目打包的平台代码都已按此规范拆完（`mod.rs` 只做分派，平台文件内不再出现 `cfg(target_os)`，两个平台文件互不引用）：
@@ -50,8 +51,9 @@ Windows 与 macOS 的实现必须拆开写，禁止在共享文件里用 `cfg` �
 - 项目打包：`packer/svn_platform/`（svn 候选路径与 Windows `\\?\` 前缀处理各一份）；
 - VPN 本机 DNS 落点：`vpn/local_dns/`（`macos.rs` 绑随机高位端口；Windows 不用转发器、不占 53，`windows.rs` 只记录原因）；
 - VPN 系统代理检测：`vpn/proxy/`（`common.rs` 放绕过列表匹配与警告文案，`macos.rs` 解析 `scutil --proxy`、`windows.rs` 读 WinINET 注册表）。
+- VPN 网络状态诊断：`vpn/netstate/`（`mod.rs` 只做分派，`windows.rs` 用结构化 cmdlet 拍一份「网卡/地址/路由/NRPT/Dnscache」文本）。已经从 `vpn/worker.rs` 里搬出来，且成功路径改成异步——它要起一次 PowerShell，放在 `set_phase(Connected)` 之前会把「已连接」和系统通知整整推迟几秒。
 
-门面分派（`cleaner/installer.rs`、`cleaner/related.rs`、`commands/cleaner*.rs`、`uninstall_info.rs` 里只影响门面/窗口装饰/脚本落盘的零散 `cfg`）属于允许写法。还没拆的共享文件（下一批按本规范处理）：`vpn/split.rs`、`vpn/route.rs`、`vpn/fulltunnel.rs`、`vpn/elevate.rs`、`vpn/worker.rs`、`vpn/credential.rs`、`vpn/script.rs`（`vpn/platform/` 只覆盖连接器探测那一块）、`commands/openwith.rs`、`apps/finder.rs`、`process.rs` / `winps.rs`、`lib.rs` 的窗口/托盘/菜单、`cleaner/popup.rs`；`platform.rs` 本身是平台判定入口，不算。Windows 实机验收项已用 `TODO(platform-verify:windows)` 标注，发版前用 `grep -rn "TODO(platform-verify" src-tauri/src src-tauri/nsis src-tauri/resources` 清点（NSIS 钩子和 PowerShell 资源里的 TODO 不在 Rust 目录，别漏）。
+门面分派（`cleaner/installer.rs`、`cleaner/related.rs`、`commands/cleaner*.rs`、`uninstall_info.rs` 里只影响门面/窗口装饰/脚本落盘的零散 `cfg`）属于允许写法。还没拆的共享文件（下一批按本规范处理）：`vpn/split/mod.rs`（`windows.rs` 已拆出去，macOS 的转发器/`/etc/resolver` 分支和 `install_resolver` / `guard` / `teardown` 的分派还在，下一步抽 `macos.rs`）、`vpn/route.rs`（下一步：把 `route/` 拆成 `mod` + `common` + `windows` + `macos`，顺带把「逐条起 PowerShell」换成一次批量下发）、`vpn/fulltunnel.rs`、`vpn/elevate.rs`、`vpn/worker.rs`（`vpn/netstate/` 已拆出一块）、`vpn/credential.rs`、`vpn/script.rs`（`vpn/platform/` 只覆盖连接器探测那一块）、`commands/openwith.rs`、`apps/finder.rs`、`process.rs` / `winps.rs`、`lib.rs` 的窗口/托盘/菜单、`cleaner/popup.rs`；`platform.rs` 本身是平台判定入口，不算。Windows 实机验收项已用 `TODO(platform-verify:windows)` 标注，发版前用 `grep -rn "TODO(platform-verify" src-tauri/src src-tauri/nsis src-tauri/resources` 清点（NSIS 钩子和 PowerShell 资源里的 TODO 不在 Rust 目录，别漏）。
 
 ### 消息订阅与状态同步
 
