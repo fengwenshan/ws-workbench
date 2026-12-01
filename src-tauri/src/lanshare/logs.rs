@@ -170,8 +170,19 @@ pub fn read(max_lines: usize) -> Vec<LanLogLine> {
 mod tests {
     use super::*;
 
+    /// 这两条用例都在改同一个进程级环形缓冲，而 cargo 默认多线程跑测试：
+    /// 不加锁时 `keeps_only_the_tail_and_ids_increase` 写进来的行会插到
+    /// `read_respects_the_limit` 的末尾，「最后一行是限流测试 9」就会随机失败。
+    /// 本机实测在 Windows 上必挂、在别的调度下又偶尔能过，就是这么来的。
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn keeps_only_the_tail_and_ids_increase() {
+        let _guard = serial();
         let before = read(MAX_LINES).len();
         for index in 0..(MAX_LINES + 5) {
             info(format!("第 {index} 行"));
@@ -185,6 +196,7 @@ mod tests {
 
     #[test]
     fn read_respects_the_limit() {
+        let _guard = serial();
         for index in 0..10 {
             warn(format!("限流测试 {index}"));
         }
