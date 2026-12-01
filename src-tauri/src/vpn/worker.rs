@@ -1699,7 +1699,7 @@ pub fn run(session_dir: &Path) -> i32 {
     // macOS 每次重新 osascript 提权都要输一遍管理员密码。让 worker 在两次连接之间
     // 保持存活，主进程下次直接复用这个提权进程，就只有第一次连接会弹授权框。
     // Windows 走计划任务，本来就不弹 UAC，多留一个 root 进程没有收益。
-    let reuse = cfg!(target_os = "macos");
+    let reuse = crate::vpn::elevate::worker_reuse_supported();
     let mut last_run = session.run_id();
     loop {
         let code = run_session(&session, t0);

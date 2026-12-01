@@ -42,6 +42,23 @@ const ELEVATE_EXIT_FILE: &str = "elevate.exit";
 #[cfg(target_os = "macos")]
 const ELEVATE_OUT_FILE: &str = "elevate.out";
 
+/// 提权 worker 能不能在两次连接之间保持存活、下次直接复用。
+///
+/// macOS 每次 `osascript … with administrator privileges` 都要输一遍管理员密码，
+/// 复用才能做到「只有第一次连接弹授权框」；Windows 走计划任务本来就不弹 UAC，
+/// 多留一个管理员进程没有收益，反而更难收拾。
+///
+/// 放在提权层而不是 worker 里：这是「提权方式的差异」，不是连接流程的差异。
+#[cfg(target_os = "macos")]
+pub fn worker_reuse_supported() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn worker_reuse_supported() -> bool {
+    false
+}
+
 /// 当前进程是否已经具备管理员权限
 pub fn is_elevated() -> bool {
     #[cfg(target_os = "windows")]
