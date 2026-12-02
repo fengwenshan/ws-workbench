@@ -1064,6 +1064,7 @@ impl Worker {
 
     /// 回收本程序布下的分流通路（隧道路由、解析器配置、半默认路由与 DNS）
     fn cleanup_routes(&mut self) {
+        let started = std::time::Instant::now();
         if let Some(mut full) = self.full.take() {
             full.teardown();
             self.log("[清理] 全局模式已回收（半默认路由与 DNS 已还原）");
@@ -1081,6 +1082,12 @@ impl Worker {
                 self.log(&format!("[清理] 服务器主机路由 {} 回收失败: {}", ip, e));
             }
         }
+        // 断开的总时长几乎全在这一段（删隧道路由 + 删 NRPT 的那次 PowerShell），
+        // 记一行耗时，下次可以直接从日志看出慢在哪。
+        self.log(&format!(
+            "[清理] 系统配置还原完成（{} 毫秒）",
+            started.elapsed().as_millis()
+        ));
     }
 
     // ======================= 网络快照 =======================

@@ -1635,7 +1635,7 @@ impl SplitTunnel {
         // 逐条删是 6~8 次进程，实机必然超时）。macOS 的 `route delete` 是毫秒级，
         // 逐条删没有代价。
         #[cfg(target_os = "windows")]
-        self.teardown_tunnel_routes();
+        self.teardown_tunnel_routes(self.nrpt_installed);
         #[cfg(not(target_os = "windows"))]
         {
             for ip in dynamic {
@@ -1669,10 +1669,8 @@ impl SplitTunnel {
         }
         #[cfg(target_os = "windows")]
         {
-            if self.nrpt_installed {
-                let _ = super::win_dns::remove_all_rules();
-                self.nrpt_installed = false;
-            }
+            // NRPT 已经和删路由合并在同一次 PowerShell 里做掉了
+            self.nrpt_installed = false;
             if self.adapter_dns_fallback {
                 let _ = super::win_dns::reset_interface_dns(self.tun_index());
                 self.adapter_dns_fallback = false;

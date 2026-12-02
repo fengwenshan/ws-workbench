@@ -882,7 +882,7 @@ impl SplitTunnel {
     /// 合并成一次调用。
     ///
     /// 只删挂在隧道网卡上的那几条：同样前缀在物理网卡上的路由不碰。
-    pub(super) fn teardown_tunnel_routes(&mut self) {
+    pub(super) fn teardown_tunnel_routes(&mut self, nrpt: bool) {
         let mut cidrs: Vec<String> = Vec::new();
         if let Ok(dynamic) = self.dynamic.lock() {
             for ip in dynamic.iter() {
@@ -890,11 +890,23 @@ impl SplitTunnel {
             }
         }
         cidrs.extend(self.static_routes.iter().cloned());
-        if cidrs.is_empty() {
+        // 删路由和删 NRPT 合成**一次** PowerShell：用户机上每多起一个进程就是
+        // 1.5～3.6 秒，而这两件事本来就能在同一个进程里做完。
+        let mut script = String::new();
+        if !cidrs.is_empty() {
+            script.push_str(&teardown_routes_script(&cidrs, self.tun_index()));
+        }
+        if nrpt {
+            if !script.is_empty() {
+                script.push_str("; ");
+            }
+            script.push_str(&crate::vpn::win_dns::build_remove_script());
+        }
+        if script.is_empty() {
             return;
         }
         // 收工阶段：删不掉也不能把断开卡住，下次开机 `cleanup_stale` 还会再扫一遍。
-        let _ = crate::winps::run(&teardown_routes_script(&cidrs, self.tun_index()));
+        let _ = crate::winps::run(&script);
     }
     /// 写 NRPT（命名空间与服务器都没变就跳过重写），写完校验，缺失时重写一次。
     ///
