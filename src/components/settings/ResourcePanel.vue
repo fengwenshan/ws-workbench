@@ -172,6 +172,7 @@ async function installToBrowser(resource: ResourceStatus) {
 function openGuide(path = extensionResource.value?.install_path ?? "") {
   guidePath.value = path;
   guideOpen.value = true;
+  void refreshExtensionStatus();
   startPolling();
 }
 
@@ -324,7 +325,44 @@ function versionLine(resource: ResourceStatus) {
 
 function focus() {
   root.value?.scrollIntoView({ behavior: "smooth", block: "center" });
+  void refresh();
 }
+
+/**
+ * 重新读一遍状态（不强制联网查版本）。
+ *
+ * 设置页只挂载一次，切回「资源」分区或再打开时如果不重读，看到的还是上次进设置页的
+ * 快照——浏览器里已经把插件移除了，卡片却还写着「已在 … 启用」。
+ */
+async function refresh() {
+  await loadBrowsers(false);
+  await load(false);
+}
+
+/** 只刷新插件这一条的加载状态：本地读 profile，不联网 */
+async function refreshExtensionStatus() {
+  try {
+    replaceResource(await browserExtensionStatus());
+  } catch {
+    // 读不到就沿用现有状态，别把界面卡住
+  }
+}
+
+async function openMore() {
+  moreOpen.value = true;
+  await refreshExtensionStatus();
+}
+
+/**
+ * 定时重读插件加载状态。
+ *
+ * 在浏览器扩展页移除插件后回到应用，卡片如果还是上次的快照，就会一直显示
+ * 「已在 … 启用」。这里只读本地 profile（browser_extension_status，不联网），
+ * 每 30 秒对一次，窗口在后台时跳过。
+ */
+const statusTimer = setInterval(() => {
+  if (!document.hidden) void refreshExtensionStatus();
+}, 30_000);
 
 onMounted(() => {
   // 设置页只挂载一次（v-show 常驻），进来约 0.6s 后静默检查一次，别和首屏抢网络
@@ -335,10 +373,11 @@ onMounted(() => {
 });
 onUnmounted(() => {
   window.removeEventListener("ws-focus-resources", focus);
+  clearInterval(statusTimer);
   stopPolling();
 });
 
-defineExpose({ recheck, rechecking: loading });
+defineExpose({ recheck, refresh, rechecking: loading });
 </script>
 
 <template>
@@ -365,7 +404,7 @@ defineExpose({ recheck, rechecking: loading });
 
         <p v-if="isExtension(resource) && resource.loaded_in.length > 0" class="res-desc">
           已在 {{ loadedNames(resource) }} 启用
-          <a class="res-more" @click="moreOpen = true">更多…</a>
+          <a class="res-more" @click="openMore()">更多…</a>
         </p>
         <p v-else class="res-desc">{{ resource.description }}</p>
 
