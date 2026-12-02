@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use super::protocol::Announce;
 use super::{
@@ -169,6 +169,14 @@ fn run(
                 senders = announce_senders();
                 addresses = current;
                 senders_at = Instant::now();
+                // 地址集合变了通常意味着「网络刚就绪」或「换了网络」：这时设备身份也该重算。
+                // 启动早于 Wi-Fi 拿到 IP 时 `primary_mac()` 会取不到 MAC，旧指纹（含历史占位值）
+                // 就会一直用下去，所以在发现线程里补这一次。
+                if let Some(app) = app.as_ref() {
+                    if app.state::<super::LanShareState>().refresh_identity(app) {
+                        dirty = true;
+                    }
+                }
             }
         }
         // 兜底：即使地址没变也定期重建发送 socket（网卡抖动、VPN 抢组播路由）

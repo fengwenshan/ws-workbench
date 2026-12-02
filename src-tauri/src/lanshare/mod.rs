@@ -132,9 +132,11 @@ impl LanShareSettings {
         }
     }
 
-    /// 兼容老配置：指纹为空时补一个（调用方负责回写）
+    /// 兼容老配置：指纹为空、或者是占位 MAC（如 `02:00:00:00:00:00`）时补一个
+    /// （调用方负责回写）。占位值当身份会让同镜像的机器互相撞 ID，必须换掉。
     pub fn ensure_fingerprint(&mut self) -> bool {
-        if self.fingerprint.trim().is_empty() {
+        if self.fingerprint.trim().is_empty() || identity::is_placeholder_mac(&self.fingerprint)
+        {
             self.fingerprint = uuid::Uuid::new_v4().to_string();
             true
         } else {
@@ -842,6 +844,34 @@ impl LanShareState {
         Ok(message)
     }
 
+    /// 重新读取主物理网卡 MAC 并刷新设备身份，返回身份是否发生变化。
+    ///
+    /// 启动瞬间 Wi-Fi 可能还没拿到地址，这时读不到 MAC；不重算的话旧指纹（包括历史遗留的
+    /// 占位值）会一直用到下次冷启动。发现线程检测到本机地址集合变化时会再调一次。
+    pub fn refresh_identity(&self, app: &AppHandle) -> bool {
+        let Some(mac) = identity::primary_mac() else {
+            let current = lock_inner(&self.inner).settings.fingerprint.clone();
+            logs::warn(format!(
+                "未读取到物理网卡 MAC，设备 ID 暂用 {current}；网络就绪后会自动重试"
+            ));
+            return false;
+        };
+        let settings = {
+            let mut inner = lock_inner(&self.inner);
+            if inner.settings.fingerprint == mac {
+                return false;
+            }
+            inner.settings.fingerprint = mac.clone();
+            inner.settings.clone()
+        };
+        match settings::save(app, &settings) {
+            Ok(()) => logs::info(format!("设备 ID 已更新为 {mac}")),
+            // 存不住不影响本次运行，下次冷启动会再读一次网卡
+            Err(err) => logs::warn(format!("设备 ID 已更新为 {mac}，但写入设置失败：{err}")),
+        }
+        true
+    }
+
     /// 冷启动恢复：端口常开，应用启动即监听；失败只记录原因并等下次冷启动重试，
     /// 不阻断应用启动（也没有「关闭功能」入口）。
     pub fn restore_on_startup(&self, app: &AppHandle) {
@@ -865,6 +895,8 @@ impl LanShareState {
         if let Ok(dir) = app.path().app_data_dir() {
             logs::init(&dir);
         }
+        // 启动时再算一遍身份：`from_app` 那一刻网络可能还没就绪
+        self.refresh_identity(app);
         {
             let inner = lock_inner(&self.inner);
             // 启动前把目录准备好：失败不阻断启动，接收时还会再建一次
@@ -1903,6 +1935,34 @@ mod tests {
         let empty: LanShareSettings = serde_json::from_str("{}").unwrap();
         assert!(!empty.require_accept);
         assert!(empty.peer_remarks.is_empty());
+    }
+
+    /// 历史遗留的占位身份（`02:00:00:00:00:00`）必须换掉，不能继续当设备 ID；
+    /// 正常 MAC 和 UUID 要保持原样（重启前后身份不变）。
+    #[test]
+    fn ensure_fingerprint_replaces_placeholder_mac() {
+        let mut settings = LanShareSettings::default();
+        settings.fingerprint = "02:00:00:00:00:00".to_string();
+        assert!(settings.ensure_fingerprint());
+        assert_ne!(settings.fingerprint, "02:00:00:00:00:00");
+        assert!(!settings.fingerprint.contains("00:00:00:00:00"));
+
+        // 已经是 UUID / 正常 MAC：不动
+        let mut stable = LanShareSettings::default();
+        stable.fingerprint = "62:AA:26:D2:4C:99".to_string();
+        assert!(!stable.ensure_fingerprint());
+        assert_eq!(stable.fingerprint, "62:AA:26:D2:4C:99");
+
+        let mut uuid_like = LanShareSettings::default();
+        uuid_like.fingerprint = "b5028534-0a4c-4014-892d-88174f8b3437".to_string();
+        assert!(!uuid_like.ensure_fingerprint());
+        assert_eq!(uuid_like.fingerprint, "b5028534-0a4c-4014-892d-88174f8b3437");
+
+        // 空串仍然补一个
+        let mut empty = LanShareSettings::default();
+        empty.fingerprint = String::new();
+        assert!(empty.ensure_fingerprint());
+        assert!(!empty.fingerprint.is_empty());
     }
 
     #[test]
