@@ -58,8 +58,24 @@ pub fn extension_url(browser_id: &str) -> &'static str {
 }
 
 /// 拉起某个浏览器的扩展管理页（地址由平台文件给，360 安全浏览器是 `se://extensions/`）。
+///
+/// Windows 不能直接把 `chrome://extensions` 交给浏览器进程：Chromium 会拦截命令行里的
+/// 内部 URL，已开实例只打开一个新标签页。这里在 Windows 上聚焦浏览器后通过 UI Automation
+/// 填地址栏（360 不暴露地址栏时退回键盘输入），见 `windows::open_extensions`。
 pub fn open_extensions(browser_id: &str) -> Result<(), String> {
-    open_url(browser_id, extension_url(browser_id))
+    #[cfg(target_os = "macos")]
+    {
+        open_url(browser_id, extension_url(browser_id))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let browsers = detect_browsers(false);
+        let browser = browsers
+            .iter()
+            .find(|browser| browser.id == browser_id)
+            .ok_or_else(|| format!("未检测到浏览器 {browser_id}"))?;
+        windows::open_extensions(browser)
+    }
 }
 
 /// 用指定浏览器打开一个 URL（OA 登录的 ticket 也走这里）。

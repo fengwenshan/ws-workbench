@@ -14,6 +14,9 @@ use serde_json::Value;
 #[cfg(target_os = "windows")]
 use crate::process::run_with_timeout;
 
+#[cfg(any(target_os = "windows", test))]
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
 #[cfg(target_os = "windows")]
 use std::io::Write;
 
@@ -132,6 +135,57 @@ pub fn run_with_timeout_ms(script: &str, timeout: std::time::Duration) -> Result
     result
 }
 
+/// 用 `-EncodedCommand`（UTF-16LE + base64）执行 PowerShell。
+///
+/// 复杂脚本（C# here-string、引号、换行）不能走 `-Command`：PowerShell 解析命令行时
+/// 会吞掉双引号，`@"` 变成 `@`，整段直接语法错误。编码后脚本是纯 base64，不受转义影响。
+#[cfg(target_os = "windows")]
+pub fn run_encoded_with_timeout_ms(
+    script: &str,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let wrapped = wrap(script);
+    let encoded = encode_powershell(&wrapped);
+    let (text, ok) = run_with_timeout(
+        std::path::Path::new(&powershell_path()),
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded,
+        ],
+        timeout,
+    );
+    let result = if ok {
+        Ok(text)
+    } else {
+        let detail = if text.trim().is_empty() {
+            "无输出（可能被安全软件拦截或命令没有产生错误文本）"
+        } else {
+            text.trim()
+        };
+        Err(format!(
+            "PowerShell 执行失败：{}\n命令：{}",
+            detail,
+            clip(script, 1000)
+        ))
+    };
+    trace_powershell(&wrapped, &result);
+    result
+}
+
+/// PowerShell `-EncodedCommand` 要求的编码：UTF-16LE 字节再 base64。
+#[cfg(any(target_os = "windows", test))]
+pub fn encode_powershell(script: &str) -> String {
+    let bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    B64.encode(bytes)
+}
+
 #[cfg(target_os = "windows")]
 pub fn run_json(script: &str) -> Result<Value, String> {
     let text = run(script)?;
@@ -197,6 +251,17 @@ mod tests {
     fn parses_single_object_as_one_element_array() {
         let value: Value = serde_json::from_str(r#"{"a":1}"#).unwrap();
         assert_eq!(json_array(value).len(), 1);
+    }
+
+    #[test]
+    fn encoded_command_is_utf16le_base64() {
+        let encoded = encode_powershell("Write-Output '中文'");
+        let bytes = B64.decode(encoded).unwrap();
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), "Write-Output '中文'");
     }
 
     #[test]

@@ -241,7 +241,13 @@ pub struct BrowserInstallResult {
 - 已下载但落后：按 §6 换目录后返回状态。
 - 不自动打开浏览器，也不自动打开 Finder / 资源管理器：安装成功后前端直接弹出引导弹窗，
   由用户点 [打开插件目录] / [打开扩展页] 触发（命令见 §7.4）。
-- 引导弹窗里的 [打开扩展页] 仍按平台拉起 `chrome://extensions`；失败在弹窗里提示。
+- 引导弹窗里的 [打开扩展页] 仍按平台打开扩展管理页；失败在弹窗里提示。
+- Windows 不能把 `chrome://extensions` / `edge://extensions/` 直接交给浏览器命令行：Chromium 会拦截
+  外部来源的内部 URL，已开实例只得到一个「新标签页」。Windows 实现改为先聚焦对应浏览器窗口，再用
+  UI Automation 把地址写进 omnibox 并回车；360 安全浏览器不暴露 UIA 编辑框，退回 `Ctrl+L` +
+  剪贴板粘贴（绕过中文输入法）+ 回车。不自动改浏览器设置，也不关闭用户已有窗口。
+- 这段脚本含 C# here-string 与引号，必须用 PowerShell `-EncodedCommand` 执行；`-Command` 会吞掉双引号，
+  `@"` 变成 `@` 后整段语法错误。
 
 ### 7.7 加载检测
 
