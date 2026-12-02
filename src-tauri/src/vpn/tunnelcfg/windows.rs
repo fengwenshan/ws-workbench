@@ -20,6 +20,14 @@ use ::windows::Win32::Networking::WinSock::{
 
 /// 按平台配置隧道接口。返回的 `Err` 只是「原生路径没走通」，调用方据此记日志；
 /// 失败时本函数已经退回命令行，接口照样是配好的。
+//
+// TODO(platform-verify:windows): 地址 / MTU / 防环主机路由能在提权 worker 里一次配好，
+// 以及读回校验与命令行兜底；验证步骤：装本 beta 连一次 VPN，日志应出现
+// 「[隧道] 接口 <idx> 已配置：<ip> / MTU <mtu>（<n> 毫秒）」且没有
+// 「接口配置原生路径没走通，已退回命令行」；连上后 `Get-NetIPAddress -InterfaceIndex <idx>`
+// 有该地址、`Get-NetRoute -InterfaceIndex <idx>` 有 223.5.5.5/32 与地址池网段、
+// `Get-NetRoute -DestinationPrefix <服务器地址>/32` 指向物理网关；期望：以上全部成立。
+// 不可在普通权限 shell 验证（写接口表需要管理员）。
 pub fn configure(cfg: &TunnelConfig) -> Result<(), String> {
     if cfg.if_index == 0 {
         return Err("没有隧道接口索引，跳过配置".to_string());

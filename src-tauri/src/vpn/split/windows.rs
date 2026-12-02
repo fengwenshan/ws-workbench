@@ -1271,6 +1271,28 @@ mod tests {
         );
     }
 
+    /// 真机冒烟：系统刚解析过的名字必须能从缓存里读回来（同时验证 `DNS_RECORD`
+    /// 的字段偏移和 `DnsQuery_W` 的参数）。需要联网，所以标 `#[ignore]`：
+    /// `cargo test --lib -- --ignored cache_lookup_reads`
+    #[test]
+    #[ignore]
+    fn cache_lookup_reads_a_name_resolved_by_the_system() {
+        use std::net::ToSocketAddrs;
+        let name = "example.com";
+        let resolved: Vec<std::net::IpAddr> = (name, 80)
+            .to_socket_addrs()
+            .map(|iter| iter.map(|addr| addr.ip()).collect())
+            .unwrap_or_default();
+        assert!(!resolved.is_empty(), "系统解析 {} 失败，先确认这台机器能上网", name);
+        let cached = dns_cache_lookup(name).expect("刚解析过的名字应该还在系统缓存里");
+        assert!(
+            resolved.contains(&std::net::IpAddr::V4(cached)),
+            "缓存里是 {}，系统解析是 {:?}",
+            cached,
+            resolved
+        );
+    }
+
     #[test]
     fn cidr_parsing_masks_host_bits() {
         assert_eq!(
