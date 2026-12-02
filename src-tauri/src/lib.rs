@@ -574,9 +574,11 @@ fn report_tray_startup(icon: Option<&tauri::image::Image<'static>>) {
     );
     // 低完整性（沙箱）是「开发环境没有托盘图标」最常见也最不直观的原因：代码全对，
     // 但 Shell_NotifyIconW 跨完整性被 UIPI 挡掉。这里直接把结论写出来。
+    // 同一个原因还会让 Tauri 的窗口消息发不出去：标题栏拖动、最大化/最小化、关闭都会报
+    // 「failed to send message to the webview」，所以一并写进提示，省得当成界面 bug 查。
     if matches!(process_integrity_level(), Some(0x1000)) {
         eprintln!(
-            "[tray] 自检: 进程跑在低完整性（沙箱）下 —— UIPI 不允许它注册托盘图标，图标不会出现，写 %APPDATA% 也会被拒；把开发版放到沙箱外的目录再跑"
+            "[tray] 自检: 进程跑在低完整性（沙箱）下 —— UIPI 不允许它注册托盘图标，图标不会出现，写 %APPDATA% 也会被拒；标题栏拖动 / 最大化 / 关闭也会失败（报 failed to send message to the webview）。把开发版放到沙箱外的目录再跑，例如在普通终端执行 scripts\\dev-restart.ps1"
         );
     }
 }
