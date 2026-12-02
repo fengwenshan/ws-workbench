@@ -520,13 +520,11 @@ pub async fn list_browsers(force: bool) -> Vec<BrowserInfo> {
         .unwrap_or_default()
 }
 
-/// 一次「安装到浏览器」的结果：包是否就绪、扩展页是否拉起、最新资源状态。
+/// 一次「安装到浏览器」的结果：包已就绪，浏览器/目录不自动打开，由前端弹窗引导。
 #[derive(Debug, Clone, Serialize)]
 pub struct BrowserInstallResult {
     pub browser: BrowserInfo,
     pub install_path: String,
-    pub opened: bool,
-    pub open_error: Option<String>,
     pub status: ResourceStatus,
 }
 
@@ -549,18 +547,11 @@ pub async fn browser_extension_install(
         let data_dir = crate::config::data_dir(&app)?;
         crate::browser_ext::ensure_latest(&data_dir)?;
         let dir = crate::browser_ext::managed_dir(&data_dir);
-        let _ = crate::commands::system::open_path(&dir.to_string_lossy());
-        let (opened, open_error) = match crate::browser_ext::open_extensions(&browser_id) {
-            Ok(()) => (true, None),
-            Err(err) => (false, Some(err)),
-        };
         let loaded = |id: &str, path: &Path| crate::browser_ext::is_loaded(id, path);
         let status = crate::browser_ext::extension_status(&data_dir, &browsers, false, &loaded);
         Ok(BrowserInstallResult {
             browser,
             install_path: dir.to_string_lossy().into_owned(),
-            opened,
-            open_error,
             status: chrome_extension_status(&status),
         })
     })

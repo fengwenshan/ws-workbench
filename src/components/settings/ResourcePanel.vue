@@ -135,11 +135,6 @@ async function installToBrowser(resource: ResourceStatus, browser: BrowserInfo) 
     guideLoaded.value = false;
     guideWaiting.value = true;
     guideOpen.value = true;
-    if (!result.opened) {
-      message.warning(
-        result.open_error || "扩展页没有自动打开，请手动打开 chrome://extensions",
-      );
-    }
     startPolling(result.browser);
   } catch (err) {
     message.error(`安装失败: ${err}`);

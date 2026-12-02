@@ -35,7 +35,7 @@ Gitee `feng_wenshan/risen-oa-chrome` 的 `dist` 分支（`build-info.txt` +
 
 - 探测本机可用的浏览器（本期只认 Chrome），卡片只在检测到浏览器时出现；没检测到就整卡不显示。
 - 点「安装」时按用户要求选择浏览器：检测到多个才让选，只有一个直接装。
-- 下载 zip、解压到固定托管目录、打开该浏览器的扩展页与插件目录，引导用户完成「加载已解压」。
+- 下载 zip、解压到固定托管目录，弹窗给出扩展页 / 目录与步骤，不自动打开浏览器或目录。
 - 轮询浏览器配置，确认扩展真的加载后提示「已安装到 Google Chrome」，卡片状态变「已安装」。
 - 检测更新与 DeepSeek 插件一致：进设置页检查、5 分钟缓存、顶部「重新检测」强制刷新、
   行内展示失败原因。
@@ -66,7 +66,7 @@ Gitee `feng_wenshan/risen-oa-chrome` 的 `dist` 分支（`build-info.txt` +
 
 | 方案 | 做法 | 结论 |
 | --- | --- | --- |
-| A 托管解压 + 引导加载 | 下载 zip 解压到固定托管目录；探测浏览器、选择目标；打开扩展页与目录；轮询确认加载 | **采用** |
+| A 托管解压 + 引导加载 | 下载 zip 解压到固定托管目录；探测浏览器、选择目标；弹窗给出扩展页 / 目录；轮询确认加载 | **采用** |
 | B 只下载 zip | 下载到「下载」目录并打开 Gitee | 放弃：路径漂移、浏览器记不住目录、更新不可控 |
 | C 写浏览器 profile / 策略 | 改 Chrome/360 的 Preferences / Secure Preferences 或写 `ExtensionInstallForcelist` | 放弃：profile 是受保护的不稳定格式，macOS 要管理员 / 托管配置，360 是否认 Chrome 策略未验证；失败会损坏用户浏览器配置 |
 
@@ -195,7 +195,7 @@ pub struct ExtensionStatus {
 | 命令 | 变化 | 说明 |
 | --- | --- | --- |
 | `list_browsers(force)` | 新增 | 返回探测到的浏览器（含图标）；前端选择器与状态文案用 |
-| `browser_extension_install(app, browser_id)` | 新增 | 确保包是最新 → 打开该浏览器扩展页 + 托管目录 → 返回浏览器、路径、最新状态、打开是否成功 |
+| `browser_extension_install(app, browser_id)` | 新增 | 确保包是最新 → 返回浏览器、路径、最新状态；不自动打开浏览器或目录 |
 | `browser_extension_loaded(browser_id)` | 新增 | 只读扫描 Chrome profile，确认托管目录已加载 |
 | `browser_extension_update(app)` | 新增 | 只更新包（下载 + 换目录），不打开浏览器；更新后由用户点「重新加载」 |
 | `resource_list(app, force)` | 签名加 `app` | 没探测到浏览器时省略扩展行；扩展行带 `loaded_in` |
@@ -209,14 +209,12 @@ pub struct ExtensionStatus {
 pub struct BrowserInstallResult {
     pub browser: BrowserInfo,
     pub install_path: String,
-    pub opened: bool,            // 扩展页是否成功拉起
-    pub open_error: Option<String>,
     pub status: ResourceStatus,
 }
 ```
 
-打开扩展页失败不算安装失败：包里已就绪，返回 `opened=false` + 原因，界面提示手动打开
-`chrome://extensions` 并照常显示引导弹窗。
+安装只负责把包准备好并返回路径；浏览器和目录都不自动打开，由前端引导弹窗里的
+[打开插件目录] / [打开扩展页] 手动触发。
 
 ### 7.5 下载与校验
 
@@ -233,16 +231,13 @@ pub struct BrowserInstallResult {
 4. 图标：按 `manifest.icons` 取最大尺寸（128 → 48 → 16），只允许托管目录内的相对路径，
    读成 PNG data URL；失败不影响安装。
 
-### 7.6 安装与打开
+### 7.6 安装结果
 
-- 已下载且版本等于最新：跳过下载，直接打开。
-- 已下载但落后：按 §6 换目录后打开。
-- 打开顺序：先打开托管目录（Finder / 资源管理器），再拉起浏览器扩展页，让浏览器在前台。
-- 打开 Chrome 扩展页：
-  - macOS：spawn `.../Google Chrome.app/Contents/MacOS/Google Chrome chrome://extensions`，
-    已开实例会转发到新标签页。
-  - Windows：spawn `chrome.exe chrome://extensions`。
-  - 失败返回原因，不阻塞引导。
+- 已下载且版本等于最新：跳过下载，直接返回状态。
+- 已下载但落后：按 §6 换目录后返回状态。
+- 不自动打开浏览器，也不自动打开 Finder / 资源管理器：安装成功后前端直接弹出引导弹窗，
+  由用户点 [打开插件目录] / [打开扩展页] 触发（命令见 §7.4）。
+- 引导弹窗里的 [打开扩展页] 仍按平台拉起 `chrome://extensions`；失败在弹窗里提示。
 
 ### 7.7 加载检测
 
@@ -345,7 +340,6 @@ pub struct BrowserInstallResult {
 | 清单 404 / 超时 | 卡片行内 error，最新版本未知；已下载版本仍可用 |
 | zip 404 / 空文件 | 安装失败，保留旧版本，staging 清理 |
 | manifest 缺失 / 非 MV3 / 版本不一致 | 安装失败，错误点名原因 |
-| 打开扩展页失败 | 返回 `opened=false` + 原因，引导弹窗提示手动打开 `chrome://extensions` |
 | 浏览器占用文件（更新） | 换目录失败 → 回滚，提示「请关闭浏览器后重试」 |
 | 加载检测读不到配置 | 返回 false，不报错；轮询超时后卡片保持「已下载」 |
 | 数据目录不可写 | 复用 `data_dir` 回退；仍失败给明确错误 |
@@ -367,7 +361,7 @@ Rust 单测（`browser_ext::common`）：
 验证门槛：
 
 - `pnpm build` 绿；`cd src-tauri && cargo test --lib` 绿。
-- macOS 实机：设置 → 资源出现插件卡 → 点安装 → Chrome 扩展页与目录打开 → 手动「加载已解压」
+- macOS 实机：设置 → 资源出现插件卡 → 点安装 → 弹窗给出步骤（不自动开浏览器）→ 点 [打开扩展页] / [打开插件目录] → 手动「加载已解压」
   → 2 秒内出现「已安装到 Google Chrome」→ 卡片变「已安装」→ OA 页面 content script 生效。
   更新后扩展页点「重新加载」生效。
 - Windows 实机（`TODO(platform-verify:windows)`）：Chrome 探测、打开扩展页、加载检测；

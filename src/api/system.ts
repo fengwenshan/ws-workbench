@@ -87,9 +87,6 @@ export interface BrowserInfo {
 export interface BrowserInstallResult {
   browser: BrowserInfo
   install_path: string
-  /** 扩展页是否成功拉起 */
-  opened: boolean
-  open_error: string | null
   status: ResourceStatus
 }
 

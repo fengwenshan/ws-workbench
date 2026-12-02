@@ -69,7 +69,7 @@ pub struct ExtensionStatus { installed, loaded_in, installed_version, latest_ver
 
 - [x] `ResourceStatus` 加 `install_path` / `icon` / `loaded_in`，DSH 行填 `None` / `Vec::new()`。
 - [x] `resource_list(app, force)`：探测浏览器；空则不加扩展行；扩展行状态来自 `browser_ext::status`；note 规则（已加载 / 更新）。
-- [x] `browser_extension_install(app, browser_id)`：找浏览器 → `ensure_latest` → 打开目录 + 扩展页 → 返回 `BrowserInstallResult`（`opened` / `open_error`）。
+- [x] `browser_extension_install(app, browser_id)`：找浏览器 → `ensure_latest` → 返回 `BrowserInstallResult`；不自动打开浏览器或目录，由前端弹窗引导。
 - [x] `browser_extension_update(app)`：只确保最新，不开浏览器。
 - [x] `browser_extension_loaded(app, browser_id)`：托管目录存在时 `is_loaded`。
 - [x] `open_browser_extensions(browser_id)`。
