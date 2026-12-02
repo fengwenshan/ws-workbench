@@ -122,6 +122,8 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
   `<OaAccounts />`（没有展开/收起控件）；不占右侧详情，其它 VPN 配置没有这一层。
 - 不要求 VPN 已连接：在公司内网直接登录；不在内网且未连 VPN 时由 CAS 请求返回网络错误，
   提示「先连接 VPN 后重试」。登录不会自动拨 VPN。
+- 没有 `vpn.risencn.com:1218` 配置时，VPN 列表里没有这一项，OA 账号区自然不出现；
+  添加配置后立即出现，不需要连接。
 
 ### 6.2 账号区（`src/components/oa/OaAccounts.vue`）
 

@@ -1,6 +1,13 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { BrowserInfo } from './system'
 
+/** Risen OA 只在这份 VPN 配置下开放（不需要已连接） */
+export const OA_VPN_SERVER = 'vpn.risencn.com:1218'
+
+export function isOaVpnServer(server: string | null | undefined) {
+  return (server ?? '').trim().toLowerCase() === OA_VPN_SERVER
+}
+
 /** 前端可见的 OA 账号（不含密码） */
 export interface OaAccount {
   id: string

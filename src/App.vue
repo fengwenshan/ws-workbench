@@ -42,6 +42,7 @@ import QuickOpenPalette from "@/components/QuickOpenPalette.vue";
 import AttachmentPreview from "@/components/AttachmentPreview.vue";
 import { detectVcsMany } from "@/api/project";
 import { getAppName, getAppVersion, isDevBuild, isPrereleaseBuild } from "@/api/app";
+import { isOaVpnServer } from "@/api/oa";
 
 /** 主题：mode 来自 useTheme，antd token 跟着解析结果切换（亮/暗） */
 const { resolved: themeResolved } = useTheme();
@@ -153,6 +154,11 @@ const railSolo = computed(
     (view.value === "cleaner" && cleanerMenuCollapsed.value) ||
     (view.value === "lanshare" && lanMenuCollapsed.value) ||
     (view.value === "settings" && settingsMenuCollapsed.value),
+);
+
+// Risen OA 插件只在存在 vpn.risencn.com:1218 配置时显示；连接状态不影响
+const oaVpnConfigured = computed(() =>
+  config.value.vpn_profiles.some((profile) => isOaVpnServer(profile.server)),
 );
 
 // Windows 使用自绘标题栏；macOS 仍用系统红绿灯，Linux 保留系统边框
@@ -1017,6 +1023,7 @@ async function handlePack(project: ProjectConfig, asZip: boolean = false) {
             :active="view === 'settings'"
             :default-upload-dir="config.default_upload_dir"
             :menu-collapsed="settingsMenuCollapsed"
+            :oa-vpn-configured="oaVpnConfigured"
             :developer-mode="developerMode"
             @update-default-upload-dir="handleSetDefaultUploadDir"
             @change-developer-mode="handleChangeDeveloperMode"

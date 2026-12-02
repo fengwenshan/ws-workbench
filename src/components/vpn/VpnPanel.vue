@@ -13,6 +13,7 @@ import VpnLogDrawer from './VpnLogDrawer.vue'
 import VpnProfileDialog from './VpnProfileDialog.vue'
 import VpnRoutePreview from './VpnRoutePreview.vue'
 import OaAccounts from '@/components/oa/OaAccounts.vue'
+import { isOaVpnServer } from '@/api/oa'
 import VpnRuleDialog from './VpnRuleDialog.vue'
 import VpnStatusDot from './VpnStatusDot.vue'
 import PaneResizer from '@/components/PaneResizer.vue'
@@ -164,9 +165,8 @@ const effectiveProfileLabel = computed(() => {
 })
 
 /** 只有这份 VPN 配置显示 Risen OA 账号；不要求已连接（公司内网可直接登录） */
-const OA_VPN_SERVER = 'vpn.risencn.com:1218'
 function isOaProfile(profile: VpnProfile) {
-  return profile.server.trim().toLowerCase() === OA_VPN_SERVER
+  return isOaVpnServer(profile.server)
 }
 
 type OaAccountsHandle = { openAdd: () => void }

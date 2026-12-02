@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { Button, Dropdown, Menu, Modal, message } from "ant-design-vue";
 import {
   browserExtensionInstall,
@@ -15,12 +15,22 @@ import {
 } from "@/api/system";
 import ChromeExtensionGuide from "./ChromeExtensionGuide.vue";
 
+const props = defineProps<{
+  /** 本机有 vpn.risencn.com:1218 配置时才显示 Risen OA 插件卡 */
+  oaVpnConfigured: boolean;
+}>();
+
 const emit = defineEmits<{
   /** 检查/安装在忙，设置页顶部「重新检测」按钮据此显示检测中 */
   busy: [value: boolean];
 }>();
 
 const resources = ref<ResourceStatus[]>([]);
+const visibleResources = computed(() =>
+  resources.value.filter(
+    (resource) => resource.kind !== "chrome-extension" || props.oaVpnConfigured,
+  ),
+);
 const browsers = ref<BrowserInfo[]>([]);
 const loading = ref(false);
 const busyId = ref("");
@@ -297,11 +307,11 @@ defineExpose({ recheck, rechecking: loading });
 
 <template>
   <section ref="root" class="card">
-    <p v-if="loading && resources.length === 0" class="res-empty">正在检查资源版本…</p>
+    <p v-if="loading && visibleResources.length === 0" class="res-empty">正在检查资源版本…</p>
 
     <div class="res-grid">
       <article
-        v-for="resource in resources"
+        v-for="resource in visibleResources"
         :key="resource.id"
         class="res-tile"
         :class="{ 'is-unavailable': !resource.available }"
