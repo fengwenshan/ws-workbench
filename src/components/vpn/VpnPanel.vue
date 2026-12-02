@@ -12,6 +12,8 @@ import VpnInstallGuide from './VpnInstallGuide.vue'
 import VpnLogDrawer from './VpnLogDrawer.vue'
 import VpnProfileDialog from './VpnProfileDialog.vue'
 import VpnRoutePreview from './VpnRoutePreview.vue'
+import OaAccounts from '@/components/oa/OaAccounts.vue'
+import { isOaVpnServer } from '@/api/oa'
 import VpnRuleDialog from './VpnRuleDialog.vue'
 import VpnStatusDot from './VpnStatusDot.vue'
 import PaneResizer from '@/components/PaneResizer.vue'
@@ -161,6 +163,27 @@ const effectiveProfileLabel = computed(() => {
   if (name && server) return `${name}（${server}）`
   return name || server || '另一份配置'
 })
+
+/** 只有这份 VPN 配置显示 Risen OA 账号；不要求已连接（公司内网可直接登录） */
+function isOaProfile(profile: VpnProfile) {
+  return isOaVpnServer(profile.server)
+}
+
+type OaAccountsHandle = { openAdd: () => void }
+const oaAccountRefs = new Map<string, OaAccountsHandle>()
+
+function setOaAccountsRef(profileId: string, el: unknown) {
+  const handle = el as OaAccountsHandle | null
+  if (handle && typeof handle.openAdd === 'function') {
+    oaAccountRefs.set(profileId, handle)
+  } else {
+    oaAccountRefs.delete(profileId)
+  }
+}
+
+function addOaAccount(profileId: string) {
+  oaAccountRefs.get(profileId)?.openAdd()
+}
 
 /** 提示属于正在生效的那条隧道，不能挂在另一份未连接的配置下面 */
 const showWarnings = computed(
@@ -544,9 +567,8 @@ watch(
           </button>
         </div>
         <div class="list-body">
+          <template v-for="profile in vpn.profiles" :key="profile.id">
           <div
-            v-for="profile in vpn.profiles"
-            :key="profile.id"
             class="list-item"
             :class="{
               active: profile.id === vpn.selectedProfileId,
@@ -554,6 +576,7 @@ watch(
             }"
             @click="vpn.selectProfile(profile.id)"
           >
+            <div class="item-row">
             <div class="item-main">
               <VpnStatusDot
                 class="item-dot"
@@ -564,8 +587,24 @@ watch(
                 {{ profile.name }}
                 <em v-if="vpn.sharesTunnel(profile.id)" class="item-shared">共用通道</em>
               </span>
-              <span class="item-sub" :class="{ mono: profile.server }">{{ profile.server || '未填写服务器' }}</span>
+              <span
+                class="item-sub"
+                :class="{ mono: profile.server }"
+                :title="profile.server || '未填写服务器'"
+              >{{ profile.server || '未填写服务器' }}</span>
             </div>
+            <button
+              v-if="isOaProfile(profile)"
+              class="item-oa-add"
+              type="button"
+              title="添加 OA 账号"
+              aria-label="添加 OA 账号"
+              @click.stop="addOaAccount(profile.id)"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
             <button
               class="item-edit"
               type="button"
@@ -580,7 +619,13 @@ watch(
                 />
               </svg>
             </button>
+            </div>
+            <OaAccounts
+              v-if="isOaProfile(profile)"
+              :ref="(el) => setOaAccountsRef(profile.id, el)"
+            />
           </div>
+          </template>
           <div v-if="vpn.profiles.length === 0" class="list-empty">
             还没有配置，点上方「+ 新建」创建一个
           </div>
@@ -1055,15 +1100,20 @@ watch(
 }
 .list-item {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 8px 8px 12px;
+  flex-direction: column;
+  align-items: stretch;
   margin-bottom: 4px;
   border-radius: var(--radius-md);
   color: var(--text-secondary);
   user-select: none;
   cursor: pointer;
   transition: background 0.12s, color 0.12s, box-shadow 0.12s;
+}
+.item-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 8px 8px 12px;
 }
 .list-item:hover {
   background: var(--bg-hover);
@@ -1132,8 +1182,8 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: none;
   border-radius: 6px;
@@ -1160,6 +1210,35 @@ watch(
 .item-edit:disabled {
   opacity: 0;
   cursor: not-allowed;
+}
+.item-oa-add {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+.item-oa-add svg {
+  width: 14px;
+  height: 14px;
+}
+.list-item:hover .item-oa-add,
+.list-item.active .item-oa-add,
+.item-oa-add:focus-visible {
+  opacity: 1;
+}
+.item-oa-add:hover {
+  background: var(--primary-soft);
+  color: var(--primary);
 }
 .list-empty {
   padding: 20px 8px;

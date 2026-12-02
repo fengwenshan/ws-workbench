@@ -112,7 +112,7 @@
 - 只改一个平台的文件时不应触碰另一个平台文件；改共享层必须同时跑两个平台的测试。
 - 跨平台行为差异写在注释或设计文档里，不要在代码里用「如果是 Windows 再……」打补丁。
 - 已拆完的范本：`cleaner/installer_macos/`、`cleaner/installer_windows/`、`cleaner/running/`、`cleaner/trash_guard/`、`cleaner/sleep/`、`hosts/file/`、`clipboard/`、`storage/`、`crypto/`、`packer/svn_platform/`、`vpn/local_dns/`、`vpn/proxy/`。
-- 存量未拆清单见 [docs/development.md](docs/development.md)「平台代码分离」（`vpn/split/mod.rs`（`windows.rs` 已拆出，macOS 分支还在）、`vpn/route.rs`、`vpn/fulltunnel.rs`、`vpn/elevate.rs`、`vpn/worker.rs`、`vpn/credential.rs`、`vpn/script.rs`、`commands/openwith.rs`、`apps/finder.rs`、`process.rs` / `winps.rs`、`lib.rs` 的窗口/托盘/菜单、`cleaner/popup.rs`）。**下一次修改这些模块时必须按本规范拆分**，禁止在共享文件里继续新增平台分支。
+- 存量未拆清单见 [docs/development.md](docs/development.md)「平台代码分离」（`vpn/split/mod.rs`（`windows.rs` 已拆出，macOS 分支还在）、`vpn/route.rs`、`vpn/fulltunnel.rs`、`vpn/elevate.rs`、`vpn/worker.rs`、`vpn/credential.rs`、`vpn/script.rs`、`apps/finder.rs`、`process.rs` / `winps.rs`、`lib.rs` 的窗口/托盘/菜单、`cleaner/popup.rs`）。**下一次修改这些模块时必须按本规范拆分**，禁止在共享文件里继续新增平台分支。
 
 ### 当前平台验证不了的代码：TODO 标记
 

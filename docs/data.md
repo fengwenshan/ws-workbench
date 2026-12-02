@@ -10,6 +10,8 @@
 
 前端写 localStorage 也一律走 `safeStorage`：值经 `vault_encrypt` 变成密文再落盘。
 
+Risen OA 多账号单独存在 `<data_dir>/oa-accounts.json`：整份 JSON 用同一套 `v1.` 信封加密（`crypto::encrypt_str`），Unix 下权限 `0600`，先写 `.tmp` 再改名；前端只拿 `id / username / label / last_login_at`，密码不出后端。备份时和 `config.json`、`ws-workbench.db` 一起复制即可。登录期间收集的 CAS/OA cookie 只在内存里交给插件写入浏览器，不落盘、不写日志；应用不保存 cookie。
+
 数据库与设置文件统一放在「标准数据仓库」：优先 `app_data_dir`（macOS `~/Library/Application Support/com.ws.workbench`，Windows `%APPDATA%\com.ws.workbench`），不可写时按 `app_config_dir` → 主目录点目录 → `cwd/.config`（开发兜底）逐级回退，全部失败则退回进程内存，此时重启会丢数据。这个「实际数据目录」是唯一的落点：`config.json`、`ws-workbench.db`、附件与主密钥 `.vault_key` 一定在同一个目录里（设置存储用绝对路径打开它，不走插件默认的 `app_config_dir`）。
 
 旧版本的数据目录（产品名目录 `ws-workbench`、`~/.ws-workbench`、`%LOCALAPPDATA%\ws-workbench`）由 `storage` 模块在启动时自动识别并迁移：只搬 `config.json`、`ws-workbench.db`、`attachments/`、`clipboard-attachments/`、`vpn/` 这些业务数据，目标已有同名数据时不覆盖，搬空后删除旧目录；平台差异只在旧目录候选（`storage/macos.rs` / `storage/windows.rs`），搬运逻辑共享。

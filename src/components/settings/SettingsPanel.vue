@@ -20,6 +20,8 @@ const props = defineProps<{
   /** 左侧分区导航是否收起（再点一次「设置」图标切换，和项目树 / VPN 列表一致） */
   menuCollapsed?: boolean
   defaultUploadDir: string | null
+  /** 本机是否有 vpn.risencn.com:1218 配置：没有时资源卡不显示 Risen OA 插件 */
+  oaVpnConfigured: boolean
   /** 开发者模式开关（打开 = 接收内测版更新） */
   developerMode: boolean
   /** 当前工具页是否激活（App.vue 的 view === 'settings'）；设置页是 v-show 常驻挂载的 */
@@ -635,7 +637,11 @@ function formatBytes(bytes: number): string {
             {{ resourceBusy ? '检测中…' : '重新检测' }}
           </button>
         </div>
-        <ResourcePanel ref="resourcePanel" @busy="resourceBusy = $event" />
+        <ResourcePanel
+          ref="resourcePanel"
+          :oa-vpn-configured="oaVpnConfigured"
+          @busy="resourceBusy = $event"
+        />
       </div>
       </div>
     </section>
