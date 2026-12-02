@@ -199,11 +199,9 @@ async function doLogin(account: OaAccount, browserId: string) {
 
 <style scoped>
 .oa-sublist {
-  margin: 4px 4px 8px 16px;
-  padding: 8px;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  background: var(--bg-secondary);
+  margin: 0 8px 8px 20px;
+  padding: 4px 0 0 12px;
+  border-left: 1px solid var(--border-color);
   display: flex;
   flex-direction: column;
   gap: 4px;

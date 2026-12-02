@@ -560,6 +560,7 @@ watch(
             }"
             @click="vpn.selectProfile(profile.id)"
           >
+            <div class="item-row">
             <div class="item-main">
               <VpnStatusDot
                 class="item-dot"
@@ -586,8 +587,9 @@ watch(
                 />
               </svg>
             </button>
+            </div>
+            <OaAccounts v-if="isOaProfile(profile)" />
           </div>
-          <OaAccounts v-if="isOaProfile(profile)" />
           </template>
           <div v-if="vpn.profiles.length === 0" class="list-empty">
             还没有配置，点上方「+ 新建」创建一个
@@ -1063,15 +1065,20 @@ watch(
 }
 .list-item {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 8px 8px 12px;
+  flex-direction: column;
+  align-items: stretch;
   margin-bottom: 4px;
   border-radius: var(--radius-md);
   color: var(--text-secondary);
   user-select: none;
   cursor: pointer;
   transition: background 0.12s, color 0.12s, box-shadow 0.12s;
+}
+.item-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
 }
 .list-item:hover {
   background: var(--bg-hover);
