@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref, h } from 'vue'
-import { Button, Dropdown, Modal, Spin, message } from 'ant-design-vue'
+import { onMounted, ref } from 'vue'
+import { Button, Dropdown, Menu, Modal, Spin, message } from 'ant-design-vue'
 import { listBrowsers, type BrowserInfo } from '@/api/system'
 import {
   deleteOaAccount,
@@ -87,27 +87,8 @@ function remove(account: OaAccount) {
   })
 }
 
-function loginMenu(account: OaAccount) {
-  return {
-    items: [
-      { key: 'default', label: '默认浏览器（默认）' },
-      ...browsers.value.map((browser) => ({
-        key: browser.id,
-        label: browser.name,
-        icon: browser.icon
-          ? () =>
-              h('img', {
-                src: browser.icon!,
-                alt: '',
-                style: 'width:16px;height:16px;border-radius:4px;object-fit:cover',
-              })
-          : undefined,
-      })),
-    ],
-    onClick: ({ key }: { key: string | number }) => {
-      void doLogin(account, String(key))
-    },
-  }
+function onLoginMenuClick(account: OaAccount, info: { key: string | number }) {
+  void doLogin(account, String(info.key))
 }
 
 async function doLogin(account: OaAccount, browserId: string) {
@@ -171,11 +152,28 @@ async function doLogin(account: OaAccount, browserId: string) {
           <Dropdown.Button
             size="small"
             :trigger="['click']"
-            :menu="loginMenu(account)"
             :loading="loggingId === account.id"
             :disabled="!!loggingId && loggingId !== account.id"
             @click="doLogin(account, 'default')"
-          >登录</Dropdown.Button>
+          >
+            登录
+            <template #overlay>
+              <Menu @click="onLoginMenuClick(account, $event)">
+                <Menu.Item key="default">默认浏览器（默认）</Menu.Item>
+                <Menu.Item v-for="browser in browsers" :key="browser.id">
+                  <span class="oa-menu-item">
+                    <img
+                      v-if="browser.icon"
+                      :src="browser.icon"
+                      alt=""
+                      class="oa-menu-icon"
+                    />
+                    {{ browser.name }}
+                  </span>
+                </Menu.Item>
+              </Menu>
+            </template>
+          </Dropdown.Button>
           <Button size="small" @click="openEdit(account)">编辑</Button>
           <Button size="small" danger @click="remove(account)">删除</Button>
         </div>
@@ -282,6 +280,19 @@ async function doLogin(account: OaAccount, browserId: string) {
   margin: 0;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.oa-menu-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.oa-menu-icon {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  object-fit: cover;
 }
 
 .oa-actions {

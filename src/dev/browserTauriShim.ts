@@ -186,6 +186,14 @@ export function installBrowserTauriShim(): void {
     loaded_in: extensionLoaded ? ['chrome'] : [],
   })
   const browsers = [{ id: 'chrome', name: 'Google Chrome', icon: null, supports_extensions: true }]
+  let oaAccounts = [
+    {
+      id: 'oa-preview',
+      username: 'preview-user',
+      label: '',
+      last_login_at: null,
+    },
+  ]
 
   const handlers: Record<string, () => unknown> = {
     get_config: () => data.config,
@@ -225,6 +233,17 @@ export function installBrowserTauriShim(): void {
     list_open_with_apps: () => [],
     refresh_open_with_apps: () => [],
     list_browsers: () => browsers,
+    oa_accounts: () => oaAccounts,
+    oa_account_save: () => oaAccounts,
+    oa_account_delete: () => {
+      oaAccounts = []
+      return oaAccounts
+    },
+    oa_login: () => ({
+      browser: browsers[0],
+      opened: true,
+      open_error: null,
+    }),
     resource_list: () => [
       {
         id: 'dsh-open-workspace',

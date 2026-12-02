@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { h, onMounted, onUnmounted, ref } from "vue";
-import { Button, Dropdown, Modal, message } from "ant-design-vue";
+import { onMounted, onUnmounted, ref } from "vue";
+import { Button, Dropdown, Menu, Modal, message } from "ant-design-vue";
 import {
   browserExtensionInstall,
   browserExtensionLoaded,
@@ -103,25 +103,12 @@ async function install(resource: ResourceStatus) {
   }
 }
 
-function browserMenu(resource: ResourceStatus) {
-  return {
-    items: installCandidates(resource).map((browser) => ({
-      key: browser.id,
-      label: browser.name,
-      icon: browser.icon
-        ? () =>
-            h("img", {
-              src: browser.icon!,
-              alt: "",
-              style: "width:16px;height:16px;border-radius:4px;object-fit:cover",
-            })
-        : undefined,
-    })),
-    onClick: ({ key }: { key: string | number }) => {
-      const browser = browsers.value.find((item) => item.id === String(key));
-      if (browser) void installToBrowser(resource, browser);
-    },
-  };
+function onBrowserMenuClick(
+  resource: ResourceStatus,
+  info: { key: string | number },
+) {
+  const browser = browsers.value.find((item) => item.id === String(info.key));
+  if (browser) void installToBrowser(resource, browser);
 }
 
 function loadedNames(resource: ResourceStatus) {
@@ -374,13 +361,30 @@ defineExpose({ recheck, rechecking: loading });
                 <Dropdown
                   v-if="installCandidates(resource).length > 1"
                   :trigger="['click']"
-                  :menu="browserMenu(resource)"
                 >
                   <Button
                     :type="resource.update_available ? 'default' : 'primary'"
                     size="small"
                     :loading="busyId === resource.id"
                   >{{ resource.installed ? "安装到浏览器" : "安装" }}</Button>
+                  <template #overlay>
+                    <Menu @click="onBrowserMenuClick(resource, $event)">
+                      <Menu.Item
+                        v-for="browser in installCandidates(resource)"
+                        :key="browser.id"
+                      >
+                        <span class="browser-menu-item">
+                          <img
+                            v-if="browser.icon"
+                            :src="browser.icon"
+                            alt=""
+                            class="browser-menu-icon"
+                          />
+                          {{ browser.name }}
+                        </span>
+                      </Menu.Item>
+                    </Menu>
+                  </template>
                 </Dropdown>
                 <Button
                   v-else
@@ -576,6 +580,19 @@ defineExpose({ recheck, rechecking: loading });
 }
 .res-badge.is-muted {
   color: var(--text-muted);
+}
+
+.browser-menu-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.browser-menu-icon {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  object-fit: cover;
 }
 
 .res-actions {
