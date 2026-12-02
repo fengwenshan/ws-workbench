@@ -122,10 +122,6 @@ async function doLogin(account: OaAccount, browserId: string) {
 
 <template>
   <div v-if="accounts.length > 0 || loadError" class="oa-sublist">
-    <div class="oa-sub-head">
-      <span class="oa-sub-title">OA 账号</span>
-    </div>
-
     <p v-if="loadError" class="oa-hint is-error">
       读取失败：{{ loadError }}
       <button class="oa-link" @click="load">重试</button>
@@ -196,19 +192,6 @@ async function doLogin(account: OaAccount, browserId: string) {
   display: flex;
   flex-direction: column;
   gap: 4px;
-}
-
-.oa-sub-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 0 4px;
-}
-
-.oa-sub-title {
-  font-size: 12px;
-  color: var(--text-muted);
 }
 
 .oa-hint {
