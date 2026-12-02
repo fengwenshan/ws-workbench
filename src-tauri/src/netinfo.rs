@@ -180,7 +180,9 @@ fn format_mac(bytes: &[u8; 6]) -> String {
 
 /// 物理网卡名称前缀。macOS 是 en0 / en1，Linux 是 eth0 / wlan0 / wlp2s0 / enp3s0 这类。
 /// 仅用于「没有可用 IP 时要不要保留这行」的判断，不影响有 IP 的接口。
-#[cfg(unix)]
+///
+/// 跟着 `keep_interface` 一起在 `test` 下编入：`cargo test --lib` 在 Windows 上也要能过。
+#[cfg(any(unix, test))]
 fn looks_physical(name: &str) -> bool {
     const PREFIXES: &[&str] = &["en", "eth", "em", "wl", "wlan", "enp", "eno", "ens", "wlp"];
     PREFIXES.iter().any(|prefix| name.starts_with(prefix))

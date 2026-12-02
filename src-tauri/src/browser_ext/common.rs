@@ -528,6 +528,14 @@ mod tests {
         root
     }
 
+    /// 路径 → 可直接拼进 JSON 的字面量（带引号、反斜杠已转义）。
+    ///
+    /// Windows 路径是 `C:\...`，直接塞进 JSON 字符串会被当成 `\U` 这类非法转义，
+    /// serde 解析失败后检测就永远返回 false——单测必须按 JSON 规则写。
+    fn json_path(path: &Path) -> String {
+        serde_json::to_string(&path.to_string_lossy()).unwrap()
+    }
+
     fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
         use zip::write::SimpleFileOptions;
         let mut buffer = std::io::Cursor::new(Vec::new());
@@ -655,9 +663,10 @@ mod tests {
         let root = test_root("prefs");
         let managed = root.join("managed");
         std::fs::create_dir_all(&managed).unwrap();
-        let managed_json = managed.to_string_lossy().to_string();
+        // Windows 路径带反斜杠，直接塞进 JSON 会被当成非法转义；按 JSON 规则转义再拼
+        let managed_json = json_path(&managed);
         let body = format!(
-            r#"{{"extensions":{{"settings":{{"abc":{{"path":"{managed_json}","location":4,"disable_reasons":[]}}}}}}}}"#
+            r#"{{"extensions":{{"settings":{{"abc":{{"path":{managed_json},"location":4,"disable_reasons":[]}}}}}}}}"#
         );
         let profiles = root.join("Chrome");
         write_prefs(&profiles, "Default", "Secure Preferences", &body);
@@ -672,12 +681,12 @@ mod tests {
         let root = test_root("prefs2");
         let managed = root.join("managed");
         std::fs::create_dir_all(&managed).unwrap();
-        let managed_json = managed.to_string_lossy().to_string();
+        let managed_json = json_path(&managed);
         let store = format!(
-            r#"{{"extensions":{{"settings":{{"a":{{"path":"{managed_json}","location":5}}}}}}}}"#
+            r#"{{"extensions":{{"settings":{{"a":{{"path":{managed_json},"location":5}}}}}}}}"#
         );
         let disabled = format!(
-            r#"{{"extensions":{{"settings":{{"a":{{"path":"{managed_json}","location":4,"disable_reasons":[1]}}}}}}}}"#
+            r#"{{"extensions":{{"settings":{{"a":{{"path":{managed_json},"location":4,"disable_reasons":[1]}}}}}}}}"#
         );
         let profiles = root.join("Chrome");
         write_prefs(&profiles, "Default", "Preferences", &store);
@@ -708,8 +717,9 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .to_string();
+        let managed_json = serde_json::to_string(&canonical).unwrap();
         let body = format!(
-            r#"{{"extensions":{{"settings":{{"abc":{{"path":"{canonical}","location":4,"disable_reasons":[]}}}}}}}}"#
+            r#"{{"extensions":{{"settings":{{"abc":{{"path":{managed_json},"location":4,"disable_reasons":[]}}}}}}}}"#
         );
         write_prefs(&profiles, "Default", "Secure Preferences", &body);
         assert!(profile_contains_path(&[profiles], &dir, false));
@@ -723,9 +733,9 @@ mod tests {
         // 目录故意不创建：macOS 大小写不敏感文件系统会把 canonicalize 还原成真实大小写，
         // 这里要验证的是「不存在的 Windows 路径」的大小写比较分支。
         let managed = root.join("Managed");
-        let upper = managed.to_string_lossy().to_uppercase();
+        let managed_json = json_path(&managed).to_uppercase();
         let body = format!(
-            r#"{{"extensions":{{"settings":{{"a":{{"path":"{upper}","location":4,"disable_reasons":[]}}}}}}}}"#
+            r#"{{"extensions":{{"settings":{{"a":{{"path":{managed_json},"location":4,"disable_reasons":[]}}}}}}}}"#
         );
         let profiles = root.join("Chrome");
         write_prefs(&profiles, "Default", "Secure Preferences", &body);
