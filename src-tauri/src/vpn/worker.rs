@@ -1796,7 +1796,7 @@ fn run_session(session: &VpnSession, t0: Instant) -> i32 {
     // 这里还不知道这一趟要不要写 NRPT（分流计划要等隧道参数），所以按「会重写」
     // 的反面处理：先清干净，后面真要写再说 —— 这一步在 worker 启动阶段，早于
     // 隧道，不在用户等待的「点连接到能用」关键路径上。
-    crate::vpn::split::cleanup_stale(&session, false);
+    crate::vpn::split::cleanup_stale(&session, false, true);
     // 全局模式崩溃现场：macOS 的 DNS 被改到 VPN DNS、标记文件还在；Windows 的
     // 半默认路由还挂在 VPN 网卡上。先还原再连，否则会把残留状态当成「用户自己配的」。
     crate::vpn::fulltunnel::restore_stale(&session);

@@ -825,7 +825,13 @@ impl SplitTunnel {
         }
         // 写和校验在同一个 PowerShell 里完成（见 `apply_and_list_rules`）：现场出现过
         // 「写入返回成功、实际没生效」，这一步不能省，但也不用再单独起一次进程去读。
-        let (mut count, after) = crate::vpn::win_dns::apply_and_list_rules(&self.domains, servers)?;
+        // 写规则 + 读回 + 拍缓存快照 + 清缓存，一次进程做完：布线里紧接着就要扫缓存，
+        // 拆成两次只是多一次命令行启动（实机 09:55：这部分 3 秒里有 1 秒是第二次启动）。
+        let (mut count, after, cache) =
+            crate::vpn::win_dns::apply_list_and_snapshot(&self.domains, servers)?;
+        if !cache.is_null() {
+            self.pending_cache = Some(cache);
+        }
         self.nrpt_written = true;
         if count > 0 && !crate::vpn::win_dns::rules_cover(&wanted, &after) {
             session.append_log(&format!(
@@ -836,6 +842,31 @@ impl SplitTunnel {
         }
         Ok(count)
     }
+    /// 布线用的首批内网地址：优先用写 NRPT 那次顺手拍下的缓存快照。
+    ///
+    /// 没有快照（NRPT 走了别的分支、或热更新时跳过重写）才单独跑一次「扫描 + 清空」。
+    pub(super) fn windows_seed(&mut self, session: &VpnSession) -> Vec<Ipv4Addr> {
+        if let Some(value) = self.pending_cache.take() {
+            return apply_cache_entries(
+                value,
+                &self.rules,
+                &self.server_ips,
+                &self.dynamic,
+                &self.memo,
+                session,
+            );
+        }
+        match scan_cache_then_flush(&self.rules, &self.server_ips, &self.dynamic, &self.memo, session)
+        {
+            Ok(ips) => ips,
+            Err(e) => {
+                session.append_log(&format!("[分流] 扫描系统 DNS 缓存失败：{}", e));
+                flush_dns_cache();
+                Vec::new()
+            }
+        }
+    }
+
     /// 起后台解析线程（Windows，回退路径）。
     ///
     /// NRPT 把查询交给系统 DNS Client，用户态看不到应答，所以拿不到「应用刚解析了

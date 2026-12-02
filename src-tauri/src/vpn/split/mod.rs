@@ -56,8 +56,6 @@ use super::session::VpnSession;
 /// Windows 侧的按域名分流实现（NRPT / 缓存扫描 / 主动解析 / 动态 `/32`）。
 #[cfg(target_os = "windows")]
 mod windows;
-#[cfg(target_os = "windows")]
-use windows::*;
 
 /// 本机 DNS 转发器的监听地址按平台分（见 `super::local_dns`）：
 ///
@@ -729,6 +727,9 @@ pub struct SplitTunnel {
     /// Windows：是否已写好 NRPT 规则
     #[cfg(target_os = "windows")]
     nrpt_installed: bool,
+    /// Windows：写 NRPT 的那次脚本里顺手拍下的 DNS 缓存快照（布线取一次就清掉）
+    #[cfg(target_os = "windows")]
+    pending_cache: Option<serde_json::Value>,
     /// Windows：NRPT 不可用时退回了「只给隧道网卡配 DNS」
     #[cfg(target_os = "windows")]
     adapter_dns_fallback: bool,
@@ -793,7 +794,7 @@ impl SplitTunnel {
         // 会一直指向一个已经断掉的 DNS（macOS）或一条过期规则（Windows）。
         // 有域名规则时 Windows 侧不必单独清：写 NRPT 的脚本第一句就是删同前缀的旧规则，
         // 这里再起一次 PowerShell 只是让连接多花 1~2 秒。
-        cleanup_stale(session, needs_dns);
+        cleanup_stale(session, needs_dns, false);
 
         // 直连例外会跟着父级后缀进本机转发器，但不会被注入 `/32`；日志里点名，
         // 免得现场看到「这个域名的查询走了 VPN DNS」就以为分流没按规则走。
@@ -853,6 +854,8 @@ impl SplitTunnel {
             #[cfg(target_os = "windows")]
             nrpt_installed: false,
             #[cfg(target_os = "windows")]
+            pending_cache: None,
+            #[cfg(target_os = "windows")]
             adapter_dns_fallback: false,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             last_bypass_check: None,
@@ -895,20 +898,12 @@ impl SplitTunnel {
         // 顺序反了就是白干：Windows 没有本机转发器，系统 DNS 缓存是首批 /32 的
         // **唯一**来源；先 flush 等于把用户刚打开的那个内网域名抹掉，只能等他再
         // 访问一次（现场表现就是「通知说连上了，内网还要再等七八秒」）。
-        // Windows：扫缓存和清缓存合成一次 PowerShell（省一次进程启动）。顺序不变，
-        // 仍然「先把连接前应用解析过的名字捞出来，再清空缓存」。
+        // Windows：扫缓存和清缓存合成一次 PowerShell。顺序不变，仍然「先把连接前
+        // 应用解析过的名字捞出来，再清空缓存」。有域名规则时这一步已经在写 NRPT 的
+        // 那次脚本里一起做了（`windows_seed` 直接取现成的快照）。
         #[cfg(target_os = "windows")]
         let seed = if needs_dns {
-            match scan_cache_then_flush(&me.rules, &me.server_ips, &me.dynamic, &me.memo, session) {
-                Ok(ips) => ips,
-                Err(e) => {
-                    // 合成脚本整条挂掉时退回单独清空：拿不到种子只是少补几条 /32，
-                    // 缓存没清则会让旧答案继续生效（新规则等于没装）。
-                    session.append_log(&format!("[分流] 扫描 DNS 缓存失败：{}（改为单独清空缓存）", e));
-                    flush_dns_cache();
-                    Vec::new()
-                }
-            }
+            me.windows_seed(session)
         } else {
             flush_dns_cache();
             Vec::new()
@@ -1786,11 +1781,11 @@ fn dir_create(dir: &str) -> Result<(), String> {
 /// 的文件（端口每次连接随机，所以按格式辨认）—— 绝不能碰用户自己配的
 /// `/etc/resolver`；Windows 只删 `DisplayName` 带我们前缀的 NRPT 规则，
 /// 同样不碰用户/组策略下发的规则。
-pub fn cleanup_stale(session: &VpnSession, nrpt_will_be_rewritten: bool) {
+pub fn cleanup_stale(session: &VpnSession, nrpt_will_be_rewritten: bool, at_worker_start: bool) {
     #[cfg(target_os = "macos")]
     {
         // macOS 的解析器文件和 NRPT 无关：每次都按清单清理，写文件由转发器负责
-        let _ = nrpt_will_be_rewritten;
+        let _ = (nrpt_will_be_rewritten, at_worker_start);
         let manifest = session.dir.join(MANIFEST_FILE);
         if let Ok(text) = std::fs::read_to_string(&manifest) {
             let mut removed = 0usize;
@@ -1814,6 +1809,14 @@ pub fn cleanup_stale(session: &VpnSession, nrpt_will_be_rewritten: bool) {
     }
     #[cfg(target_os = "windows")]
     {
+        // worker 启动阶段这一次不跑 PowerShell：规则清理在两处已经覆盖到了 ——
+        // 有域名规则时写 NRPT 的脚本第一句就是删同前缀的旧规则；没有域名规则时
+        // `apply` 会带 `nrpt_will_be_rewritten=false` 再进一次这个函数。实机 09:55：
+        // worker 就绪 1.8 秒里约 1 秒是这一步的命令行启动。
+        if at_worker_start {
+            cleanup_ledger(session);
+            return;
+        }
         // 本次会重写 NRPT（有域名规则）时跳过：`build_apply_script` 的第一句就是
         // 删掉同前缀的旧规则，多起一次进程只是在连接路径上白花时间。
         if nrpt_will_be_rewritten {
@@ -3131,7 +3134,7 @@ mod tests {
             resp.extend_from_slice(&[10, 10, 3, 17]);
             let _ = upstream.send_to(&resp, from);
         });
-        let got = query_a_records(
+        let got = windows::query_a_records(
             "oa.example.com",
             &[SocketAddrV4::new(
                 match upstream_addr.ip() {

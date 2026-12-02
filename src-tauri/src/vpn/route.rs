@@ -754,6 +754,65 @@ pub fn delete_route(cidr: &str, target: &RouteTarget) -> Result<(), String> {
 /// 脚本的 disconnect 分支不会执行，这条主机路由会一直残留。残留路由绑定的源地址
 /// 在物理网卡地址变化后可能失效，内核发起连接时选不到本地地址，就会直接以
 /// `Can't assign requested address` 失败——连最初的 TCP 握手都做不了。
+
+/// Windows：删掉指向这个地址的 `/32` 主机路由（Win32 实现）。
+///
+/// 连接前要把上次留下的「VPN 服务器主机路由」清掉再让 vpnc 脚本重新加。原来是
+/// `Get-NetRoute` + `Remove-NetRoute` 的 PowerShell，实机 0.8 秒；这里读一次路由表、
+/// 按行调 `DeleteIpForwardEntry2`，毫秒级。worker 是提权进程，删路由本来就有权限。
+///
+/// 只删目的前缀正好是这个地址的行（不看下一跳）：与原来的脚本口径一致。
+#[cfg(target_os = "windows")]
+fn delete_host_route_native(ip: &str) -> Result<(), String> {
+    use ::windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_SUCCESS};
+    use ::windows::Win32::NetworkManagement::IpHelper::{
+        DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+    };
+    use ::windows::Win32::Networking::WinSock::AF_INET;
+
+    let Some(wanted) = parse_ipv4(ip) else {
+        return Ok(());
+    };
+    let wanted = std::net::Ipv4Addr::from(wanted);
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let rc = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+    if rc != ERROR_SUCCESS || table.is_null() {
+        return Err(format!("读取路由表失败：{:?}", rc));
+    }
+    let mut failure: Option<String> = None;
+    let rows = unsafe { &*table };
+    for i in 0..rows.NumEntries as usize {
+        let row = unsafe { &*rows.Table.as_ptr().add(i) };
+        if row.DestinationPrefix.PrefixLength != 32 {
+            continue;
+        }
+        if sockaddr_v4(&row.DestinationPrefix.Prefix) != Some(wanted) {
+            continue;
+        }
+        // 已经不在了不算失败（并发删除 / 上一趟没留下）
+        let rc = unsafe { DeleteIpForwardEntry2(row) };
+        if rc != ERROR_SUCCESS && rc != ERROR_NOT_FOUND {
+            failure = Some(format!("{:?}", rc));
+        }
+    }
+    unsafe { FreeMibTable(table as *const std::ffi::c_void) };
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// `SOCKADDR_INET` → IPv4；不是 IPv4 返回 `None`。
+#[cfg(target_os = "windows")]
+fn sockaddr_v4(addr: &::windows::Win32::Networking::WinSock::SOCKADDR_INET) -> Option<std::net::Ipv4Addr> {
+    use ::windows::Win32::Networking::WinSock::AF_INET;
+    if unsafe { addr.si_family } != AF_INET {
+        return None;
+    }
+    let bytes = unsafe { addr.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes();
+    Some(std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+}
+
 pub fn delete_host_route(ip: &str) -> Result<(), String> {
     if parse_ipv4(ip).is_none() {
         return Ok(());
@@ -774,6 +833,10 @@ pub fn delete_host_route(ip: &str) -> Result<(), String> {
         // `-Command` 因此返回退出码 1 而没有任何输出，日志里就成了一句
         // 「清理失败: PowerShell 执行失败: 」——明明只是本来就没有这条路由。
         // 这条日志每次连接都会打，最容易被误读成权限问题。
+        // 先走 Win32（毫秒级）；失败（权限异常 / 老系统 / 表读不到）再退回脚本。
+        if delete_host_route_native(ip).is_ok() {
+            return Ok(());
+        }
         let script = format!(
             "$r = @(Get-NetRoute -DestinationPrefix '{ip}/32' -PolicyStore ActiveStore \
              -ErrorAction SilentlyContinue); \
