@@ -1,0 +1,183 @@
+# Risen OA 多账号登录设计
+
+日期：2026-12-02
+状态：已实现（成功登录的 ticket 兑换待真机验证）
+关联：`docs/superpowers/plans/2026-12-02-risen-oa-login.md`
+
+## 1. 背景
+
+员工进 Risen OA 要先过 CAS 登录。现有 `risen-app-tools`（Electron）把账号密码保存在本地
+SQLite，由本地 Node 代理按 CAS 流程登录并把 cookie 留在代理里，供它自己的接口调用。
+ws-workbench 需要的是：左侧工具栏多一个「Risen OA」，右侧列出多个账号，选一个点登录，
+**在外部浏览器里直接是已登录的 OA**。
+
+用户确认的入口与落地页：
+
+- 登录页：`https://cas.risencn.com:9501/cas/login?service=https%3A%2F%2Foa.risencn.com%3A9508%2Ftypt%2Fapi%2Frisen%2Fhome%2Findex.do`
+- 成功后的页面：`https://oa.risencn.com:9508/typt/api/risen/home/index.do`
+
+关键约束：应用自己拿到 cookie 不等于浏览器已登录。CAS 的 service ticket 是一次性的，
+应用可以只登录到「拿到 ticket」为止，把带 ticket 的 URL 交给浏览器，浏览器自己完成
+SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cookie 搬进浏览器。
+
+## 2. 目标 / 非目标
+
+目标：
+
+- 左侧工具栏新增「Risen OA」入口，右侧是多账号列表。
+- 账号可添加 / 编辑 / 删除；密码加密落盘，列表接口不返回密码。
+- 选账号点「登录」：后端走 CAS（AES 加密账号密码 + 表单 + 302）拿到 service ticket，
+  立刻用检测到的浏览器打开 ticket URL；成功后刷新该账号的「上次登录」时间。
+- 多个浏览器时复用现有浏览器探测/选择器；只有一个直接打开。
+- 失败可见：账号密码错误、CAS 不可达（VPN 未连）、CAS 页面结构变化、浏览器打开失败。
+
+非目标：
+
+- 不在工作台内置 WebView 打开 OA（插件不生效；用户已选外部 Chrome）。
+- 不在应用里保存 OA cookie 或调用 OA 业务接口。
+- 不支持 360 的登录唤起（360 的浏览器探测下一期和插件一起做；ticket 方案本身与浏览器无关，
+  加 360 只需在 `browser_ext` 增加探测和打开）。
+- 不做自动登录/记住上次账号的静默登录。
+
+## 3. 登录流程
+
+```text
+用户点账号「登录」
+  ├─ 后端读账号（解密），不把密码返回前端
+  ├─ POST https://cas.risencn.com:9501/cas/doLogin
+  │    form: username=<AES-192-ECB 密文>&password=<AES-192-ECB 密文>
+  │    200 + {"error":"用户名或者密码错误"} → 直接返回错误
+  ├─ GET  /cas/login?service=<OA_SERVICE>（cookie jar 保存 JSESSIONID）
+  │    解析隐藏字段 lt / execution / locale / _eventId
+  ├─ POST /cas/login?service=<OA_SERVICE>
+  │    form: 隐藏字段 + usercode=<明文账号>
+  │          username=<AES 密文> + password=<AES 密文> + _eventId=submit
+  │    302 Location 必须含 ticket=ST-...，且 host 是 oa.risencn.com
+  └─ 立刻用浏览器打开 Location（浏览器兑换 ticket、写 cookie、进 OA 首页）
+```
+
+要点：
+
+- 应用**不跟随**最后的 302，否则 ticket 会被应用消费掉，浏览器就没得兑换了。
+- `doLogin` 预检只是为了把「用户名或者密码错误」翻译成可读错误；真正的登录在表单 POST。
+- AES：`AES-192-ECB / PKCS7 / base64`，key 是 OA 客户端里硬编码的
+  `杭州瑞成信息技术`（24 字节 UTF-8），与现有 Node 客户端保持一致。已用
+  `mib5ucBofSr6OhTiH4NGXw==`（明文 `testuser`）对齐 CryptoJS/OpenSSL 结果。
+- CAS 证书链正常（实测 `https://cas.risencn.com:9501/cas/login` 校验通过），不关 TLS 校验。
+- service 固定为用户确认的 `/typt/api/risen/home/index.do`；`Location` 里的 ticket URL
+  直接打开，浏览器落地就是 OA 首页。
+
+## 4. 账号存储
+
+- 文件：`<data_dir>/oa-accounts.json`，整份用 `crypto::encrypt_str` 的 `v1.` 信封加密；
+  原子写（`.tmp-<pid>` → rename），Unix 下 `0600`。
+- 结构：
+
+```json
+{"version":1,"accounts":[{"id":"...","username":"...","password":"...","label":"","last_login_at":null}]}
+```
+
+- 前端只能拿到 `OaAccountPublic { id, username, label, last_login_at }`；密码只在后端登录时使用。
+- 账号用户名唯一（忽略首尾空白，区分大小写与 OA 一致）；编辑时密码留空表示不修改。
+- 文件损坏/主密钥变化时返回明确错误，不静默清空，避免误删账号。
+
+## 5. 后端
+
+### 5.1 模块
+
+- `src-tauri/src/oa/mod.rs`：门面。
+- `src-tauri/src/oa/accounts.rs`：账号读写、校验、合并、加密落盘。
+- `src-tauri/src/oa/login.rs`：AES、CAS 表单解析、`checkLogin`、拿 ticket；纯逻辑可单测。
+- `src-tauri/src/commands/oa.rs`：命令层。
+- `src-tauri/src/browser_ext/`：新增 `open_url(browser_id, url)`（macOS / Windows 各实现）。
+
+### 5.2 命令
+
+| 命令 | 说明 |
+| --- | --- |
+| `oa_accounts()` | 账号列表（无密码） |
+| `oa_account_save(input)` | 新增（无 id）或编辑（有 id）；返回最新列表 |
+| `oa_account_delete(id)` | 删除；返回最新列表 |
+| `oa_login(account_id, browser_id)` | 登录拿 ticket → 打开浏览器；返回 `{browser, opened, open_error}` |
+
+`oa_login` 是 async；请求失败/超时/证书错误都带上下文。成功后在打开浏览器之后更新
+`last_login_at`（不阻塞打开）。
+
+### 5.3 HTTP 客户端
+
+`reqwest`（已有依赖，新增 `cookies` 特性）：
+`cookie_store(true)`、`redirect(Policy::none())`、30 秒超时、Chrome UA。
+构建前调用 `updates::ensure_crypto_provider()`（rustls ring provider）。
+
+## 6. 前端
+
+### 6.1 入口
+
+- `useWorkbenchLayout` 的 `AppView` 增加 `'oa'`；`selectTool('oa')`。
+- `App.vue` 图标栏在 LANLink 与「系统」之间加一个 24×24 描边图标，`aria-label="Risen OA"`；
+  `railSolo` 对 OA 生效（没有左侧模块栏）。
+- 内容区 `v-show="view === 'oa'"` 渲染 `OaPanel`。
+
+### 6.2 账号页（`src/components/oa/OaPanel.vue`）
+
+- 页头：标题「Risen OA」，右上「添加账号」（页面唯一主按钮）。
+- 账号卡片网格（`minmax(240px, 1fr)`）：首字母头像、账号、备注、上次登录时间、
+  [登录] [编辑] [删除]。
+- 空态：还没有账号，提示添加。
+- 登录：未检测到浏览器时禁用并提示；多个浏览器时「登录」挂 antd Dropdown（带图标）；
+  单个直接登录。登录中该行按钮 loading；成功 toast「已在 Google Chrome 打开 Risen OA」；
+  `opened=false` 时 toast 警告原因。
+- 添加/编辑弹窗：账号、密码（编辑态留空不修改）、备注；提交后刷新列表，错误留在弹窗里。
+- 删除二次确认。
+
+### 6.3 API
+
+`src/api/oa.ts`：`OaAccount`、`OaAccountInput`、`OaLoginResult`、`listOaAccounts`、
+`saveOaAccount`、`deleteOaAccount`、`loginOa`。
+
+## 7. 安全
+
+- 密码只存在加密文件和后端内存；前端列表、日志、错误文本里都不出现。
+- 不记录 ticket URL、CAS 表单字段、cookie；只记录 HTTP 状态与阶段名。
+- ticket 只交给浏览器，不落盘、不回传前端。
+- 校验 ticket URL 的 host 必须是 `oa.risencn.com`，避免把 CAS 返回的任意地址当命令打开。
+- 账号文件是用户隐私数据，必须走 `crypto::encrypt_str` 信封；不走明文、不走插件存储。
+- 登录失败不做自动重试，避免触发 CAS 风控；用户点一次登录只发一次 `doLogin` + 一次表单 POST。
+
+## 8. 错误处理
+
+| 场景 | 行为 |
+| --- | --- |
+| VPN 未连 / CAS 不可达 | 「连接 CAS 失败，请先连接 VPN 或检查网络」 |
+| 账号密码错误 | 直接返回 CAS 的「用户名或者密码错误」 |
+| CAS 登录页缺 `execution` | 「CAS 登录页结构变化，暂时无法登录」 |
+| 登录后没有 302 / 没有 ticket | 「CAS 没有返回 ticket，登录未完成」 |
+| 浏览器打开失败 | 返回 `open_error`，界面警告；账号已登录但需手动重试 |
+| 账号文件损坏 | 列表报错，不覆盖文件；可重试 |
+
+## 9. 测试与验收
+
+单测：
+
+- AES 向量：`testuser` → `mib5ucBofSr6OhTiH4NGXw==`（与 CryptoJS/OpenSSL 对齐）。
+- 隐藏字段解析：`<input>` 属性顺序、单双引号、空 value 跳过。
+- ticket 提取：绝对 / 相对 Location、缺 ticket、host 不是 `oa.risencn.com` 拒绝。
+- 账号合并：新增、重名拒绝、编辑留空不改密码、删除。
+
+真机 / 集成：
+
+- `#[ignore]` 的 CAS 可达性测试：GET 登录页 200 且能解析出 `execution`（需 VPN）。
+- macOS 实机：添加账号 → 点登录 → Chrome 打开 OA 首页且已登录 → 账号显示上次登录时间。
+- 密码错误、断 VPN 两条失败路径各走一次。
+- `pnpm build`、`cargo test --lib` 绿。
+
+## 10. 风险与后续
+
+1. ticket 兑换后是否能直接进 OA 主界面，需用真实账号实测；用户已确认 service 与落地页就是
+   `/typt/api/risen/home/index.do`，风险较低。若浏览器落在 CAS 登录页，说明 ticket 被绑定到
+   别的会话，需要改为「扩展写 cookie」方案（要插件源码与 `cookies` 权限）。
+2. CAS 页面字段（`lt` / `execution`）是服务端实现细节，改版需要同步解析。
+3. 账号密码加密 key 来自 OA 客户端且公开在 `risen-app-tools`，不是本应用新增的泄密点；
+   但不要把这段逻辑外传或写进日志。
+4. 360 浏览器下一期接入 `browser_ext`；ticket 方案与浏览器无关，只需补探测与打开。
+5. 自动登录/静默续期不做；每次点登录都重新走 CAS。

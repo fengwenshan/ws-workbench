@@ -38,15 +38,15 @@ fn chrome_program() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-pub fn open_extensions(browser: &BrowserInfo) -> Result<(), String> {
+pub fn open_url(browser: &BrowserInfo, url: &str) -> Result<(), String> {
     std::process::Command::new(&browser.program)
-        .arg("chrome://extensions")
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|err| format!("打开 Chrome 扩展页失败: {err}"))
+        .map_err(|err| format!("打开浏览器失败: {err}"))
 }
 
 fn chrome_profile_roots() -> Vec<PathBuf> {

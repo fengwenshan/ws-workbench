@@ -52,6 +52,11 @@ fn platform_detect() -> Vec<BrowserInfo> {
 
 /// 拉起某个浏览器的扩展管理页（目前只有 Chrome 实现了）。
 pub fn open_extensions(browser_id: &str) -> Result<(), String> {
+    open_url(browser_id, "chrome://extensions")
+}
+
+/// 用指定浏览器打开一个 URL（OA 登录的 ticket 也走这里）。
+pub fn open_url(browser_id: &str, url: &str) -> Result<(), String> {
     let browsers = detect_browsers(false);
     let browser = browsers
         .iter()
@@ -59,11 +64,11 @@ pub fn open_extensions(browser_id: &str) -> Result<(), String> {
         .ok_or_else(|| format!("未检测到浏览器 {browser_id}"))?;
     #[cfg(target_os = "macos")]
     {
-        macos::open_extensions(browser)
+        macos::open_url(browser, url)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::open_extensions(browser)
+        windows::open_url(browser, url)
     }
 }
 

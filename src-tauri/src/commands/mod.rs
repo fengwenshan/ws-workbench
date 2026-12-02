@@ -18,6 +18,8 @@ mod hosts;
 mod lanshare;
 // 「设置 → 资源」：DSH 插件等资源的检查/下载/安装/卸载
 pub(crate) mod resources;
+// Risen OA 多账号登录
+mod oa;
 // `pub(crate)`：cleaner 模块要复用 openwith 里的图标提取（mac_icon / windows_icons）
 pub(crate) mod openwith;
 mod project;
@@ -36,5 +38,6 @@ pub use lanshare::*;
 pub use openwith::*;
 pub use project::*;
 pub use resources::*;
+pub use oa::*;
 pub use quick::*;
 pub use system::*;

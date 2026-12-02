@@ -4,7 +4,7 @@ import { safeGet, safeSet } from './safeStorage'
 import { platform } from '@/platform'
 
 /** 工具页标识 */
-export type AppView = 'home' | 'proxy' | 'cleaner' | 'lanshare' | 'settings'
+export type AppView = 'home' | 'proxy' | 'cleaner' | 'lanshare' | 'oa' | 'settings'
 
 const PANE_WIDTH_KEY = 'ws-workbench:layout:tree-width'
 const TREE_COLLAPSED_KEY = 'ws-workbench:layout:tree-collapsed'

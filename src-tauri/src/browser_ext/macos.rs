@@ -35,16 +35,16 @@ fn chrome_bundle() -> Option<PathBuf> {
         .find(|path| path.is_dir())
 }
 
-/// 直接拉 Chrome 二进制并带上扩展页地址；已开实例会把它转发成一个新标签页。
-pub fn open_extensions(browser: &BrowserInfo) -> Result<(), String> {
+/// 直接拉 Chrome 二进制打开地址；已开实例会把它转发成一个新标签页。
+pub fn open_url(browser: &BrowserInfo, url: &str) -> Result<(), String> {
     std::process::Command::new(&browser.program)
-        .arg("chrome://extensions")
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|err| format!("打开 Chrome 扩展页失败: {err}"))
+        .map_err(|err| format!("打开浏览器失败: {err}"))
 }
 
 fn chrome_profile_roots() -> Vec<PathBuf> {

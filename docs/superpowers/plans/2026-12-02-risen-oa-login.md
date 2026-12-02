@@ -1,0 +1,77 @@
+# Risen OA 多账号登录 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
+
+**Goal:** 左侧新增「Risen OA」，右侧多账号列表；选账号一键走 CAS 拿 service ticket，在外部浏览器打开已登录的 OA。
+
+**Architecture:** 新增 `oa` 模块（账号加密存储 + CAS 登录），命令归 `commands/oa.rs`；前端新增 `OaPanel` 与工具栏入口；登录只负责拿 ticket，浏览器兑换 ticket 并持有 cookie。
+
+**Tech Stack:** Rust（reqwest + cookies、aes、serde）、Vue 3 + TypeScript + ant-design-vue 4。
+
+---
+
+## Task 1: CAS 登录纯逻辑
+
+**Files:**
+- Create: `src-tauri/src/oa/login.rs`（先写 `#[cfg(test)]`）
+- Modify: `src-tauri/src/lib.rs`（`mod oa;`）
+- Modify: `src-tauri/src/updates.rs`（`ensure_crypto_provider` 改 `pub(crate)`）
+- Modify: `src-tauri/Cargo.toml` / `Cargo.lock`（`reqwest` 加 `cookies`、`aes`）
+
+- [x] 写失败测试：
+  - `encrypt_credential("testuser") == "mib5ucBofSr6OhTiH4NGXw=="`（AES-192-ECB/PKCS7/base64，key 为 `杭州瑞成信息技术` 的 UTF-8）。
+  - `parse_hidden_fields` 支持属性换序、单/双引号、空 value 跳过。
+  - `ticket_from_location`: 绝对 / 相对、缺 ticket、host 非 `oa.risencn.com` 拒绝。
+- [x] 实现 `encrypt_credential`、`parse_hidden_fields`、`ticket_from_location`。
+- [x] `cargo test --lib oa::` 绿。
+
+## Task 2: CAS 请求流程
+
+**Files:**
+- Modify: `src-tauri/src/oa/login.rs`
+
+- [x] 常量：`CAS_BASE = https://cas.risencn.com:9501`、`OA_SERVICE = https://oa.risencn.com:9508/typt/api/risen/home/index.do`。
+- [x] `async fn login_ticket(username, password) -> Result<String, String>`：
+  - `reqwest::Client`：`cookie_store(true)`、`redirect(Policy::none())`、30s、Chrome UA；构建前 `ensure_crypto_provider`。
+  - `POST /cas/doLogin`：AES 账号密码；`error` 非空直接返回。
+  - `GET /cas/login?service=...`：解析隐藏字段，缺 `execution` 报结构变化。
+  - `POST /cas/login?service=...`：隐藏字段 + `usercode` 明文 + `username`/`password` 密文 + `_eventId=submit`。
+  - 3xx 取 `Location`，校验含 `ticket=ST-` 且 host 正确；200 返回「账号或密码错误」。
+- [x] 错误文本带阶段（连接 CAS / 登录页 / 提交登录 / ticket）。
+- [x] `#[ignore]` 真机测试：GET 登录页 200 且能解析出 `execution`（需 VPN）；手动跑通。
+
+## Task 3: 账号存储与命令
+
+**Files:**
+- Create: `src-tauri/src/oa/accounts.rs`、`src-tauri/src/oa/mod.rs`
+- Create: `src-tauri/src/commands/oa.rs`
+- Modify: `src-tauri/src/commands/mod.rs`、`src-tauri/src/lib.rs`
+
+- [x] 模型：`OaAccount`（含 password）、`OaAccountPublic`、`OaAccountInput`、`OaLoginResult`。
+- [x] 存储：`<data_dir>/oa-accounts.json`，`crypto::encrypt_str` / `decrypt_str`，原子写，Unix `0600`。
+- [x] 校验：账号/密码非空、用户名唯一、编辑留空不改密码；损坏文件报错不清空。
+- [x] 命令：`oa_accounts`、`oa_account_save`、`oa_account_delete`、`oa_login`；注册。
+- [x] `oa_login`：读账号 → `login_ticket().await` → 更新 `last_login_at` → `browser_ext::open_url`；返回 `opened` / `open_error`。
+- [x] `browser_ext::open_url(browser_id, url)`：macOS / Windows 平台实现，`open_extensions` 改为复用它。
+- [x] 单测：新增/重名/编辑/删除/密码不泄漏；`cargo test --lib` 绿。
+
+## Task 4: 前端账号页与入口
+
+**Files:**
+- Create: `src/api/oa.ts`
+- Create: `src/components/oa/OaPanel.vue`、`src/components/oa/OaAccountModal.vue`
+- Modify: `src/composables/useWorkbenchLayout.ts`（`AppView` 加 `'oa'`）
+- Modify: `src/App.vue`（工具栏图标、`railSolo`、内容区）
+
+- [x] `api/oa.ts`：列表 / 保存 / 删除 / 登录，类型与后端字段对齐。
+- [x] `OaPanel`：页头 + 添加账号（唯一主按钮）、账号卡片网格、空态、登录（多浏览器 Dropdown、单浏览器直接）、编辑、删除、上次登录、错误提示。
+- [x] `OaAccountModal`：账号 / 密码 / 备注；编辑留空不改密码；提交错误留在弹窗。
+- [x] `App.vue`：LANLink 与系统之间加 OA 图标，`aria-label="Risen OA"`，`v-show` 内容区，`railSolo` 覆盖 OA。
+- [x] `pnpm build` 绿。
+
+## Task 5: 文档与验收
+
+- [x] `docs/features.md` 新增 Risen OA 小节；`docs/data.md` 记录 `oa-accounts.json` 加密存储。
+- [x] `pnpm build`、`cargo test --lib` 绿。
+- [ ] macOS 实机：添加账号 → 登录 → Chrome 落在 OA 首页且已登录 → 上次登录刷新。
+- [x] 失败路径：错误密码（实机验证「用户名或者密码错误」）；断开 VPN / 浏览器打开失败待补测。

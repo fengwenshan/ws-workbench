@@ -10,6 +10,7 @@ mod filecrypto;
 mod util;
 mod commands;
 mod browser_ext;
+mod oa;
 mod cleaner;
 /// 剪贴板历史（macOS / Windows）
 mod clipboard;
@@ -1442,6 +1443,10 @@ pub fn run() {
             commands::browser_extension_update,
             commands::browser_extension_loaded,
             commands::open_browser_extensions,
+            commands::oa_accounts,
+            commands::oa_account_save,
+            commands::oa_account_delete,
+            commands::oa_login,
             commands::check_dir,
             commands::app_name,
             commands::dev_build,
