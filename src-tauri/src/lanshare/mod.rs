@@ -335,6 +335,9 @@ pub(crate) struct Inner {
     pub chat: Option<ChatStore>,
     /// 测试用：app 为 None 时把进度事件记在这里，测试断言事件内容
     pub recorded_progress: Vec<SendProgress>,
+    /// 已经为「读不到物理网卡」记过一条 warn：定期重试时不再重复刷日志，
+    /// 等真的读到 MAC 了再复位
+    pub identity_warned: bool,
     pub offer_timeout: Duration,
     pub session_ttl: Duration,
 }
@@ -372,6 +375,7 @@ impl Inner {
             sessions: HashMap::new(),
             chat: None,
             recorded_progress: Vec::new(),
+            identity_warned: false,
             offer_timeout: OFFER_TIMEOUT,
             session_ttl: SESSION_TTL,
         }
@@ -850,14 +854,28 @@ impl LanShareState {
     /// 占位值）会一直用到下次冷启动。发现线程检测到本机地址集合变化时会再调一次。
     pub fn refresh_identity(&self, app: &AppHandle) -> bool {
         let Some(mac) = identity::primary_mac() else {
-            let current = lock_inner(&self.inner).settings.fingerprint.clone();
-            logs::warn(format!(
-                "未读取到物理网卡 MAC，设备 ID 暂用 {current}；网络就绪后会自动重试"
-            ));
+            // 只在第一次失败时记一条：发现线程会把这里当兜底定期重试，每 30 秒刷一行日志没有意义
+            let (warned, current) = {
+                let mut inner = lock_inner(&self.inner);
+                let warned = inner.identity_warned;
+                inner.identity_warned = true;
+                (warned, inner.settings.fingerprint.clone())
+            };
+            if !warned {
+                // 分开两种失败：读不到网卡列表（系统调用 / 权限）vs 枚举到了但挑不出合格网卡
+                let detail = match crate::netinfo::NetworkInfo::current() {
+                    Ok(info) => format!("枚举到 {} 块网卡但没有可用 MAC", info.interfaces.len()),
+                    Err(err) => format!("读取网卡列表失败：{err}"),
+                };
+                logs::warn(format!(
+                    "未读取到物理网卡 MAC（{detail}），设备 ID 暂用 {current}；网络就绪后会自动重试"
+                ));
+            }
             return false;
         };
         let settings = {
             let mut inner = lock_inner(&self.inner);
+            inner.identity_warned = false;
             if inner.settings.fingerprint == mac {
                 return false;
             }

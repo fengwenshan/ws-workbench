@@ -25,6 +25,12 @@ use super::{
     DISCOVERY_PORT, MULTICAST_GROUP,
 };
 
+/// 身份没解析出来（指纹还是 UUID）时多久重试一次。
+///
+/// 启动早于网络就绪时读不到 MAC，而"网络就绪"不一定伴随本机地址集合变化
+/// （例如开机时 en0 已存在但还没拿到 IP，之后也没有新增地址），只靠换网检测会漏。
+const IDENTITY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 /// 多久检查一次本机 IPv4 集合。与 announce 同节拍即可：
 /// `getifaddrs` 是纯系统调用，3 秒一次的成本可以忽略。
 const NET_CHECK_INTERVAL: Duration = Duration::from_secs(3);
@@ -153,6 +159,8 @@ fn run(
     let mut addresses = local_ipv4_addresses();
     let mut senders_at = Instant::now();
     let mut addresses_at = Instant::now();
+    // 身份兜底的下一次尝试时间（见 IDENTITY_RETRY_INTERVAL）
+    let mut identity_retry_at = Instant::now() + IDENTITY_RETRY_INTERVAL;
     // 单播回包 / 心跳用的 socket：不绑网卡，让系统按目的地址选出口
     // （组播在 VPN、防火墙场景下经常只有一个方向通，单播能补上另一个方向）
     let unicast = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
@@ -172,6 +180,22 @@ fn run(
                 // 地址集合变了通常意味着「网络刚就绪」或「换了网络」：这时设备身份也该重算。
                 // 启动早于 Wi-Fi 拿到 IP 时 `primary_mac()` 会取不到 MAC，旧指纹（含历史占位值）
                 // 就会一直用下去，所以在发现线程里补这一次。
+                if let Some(app) = app.as_ref() {
+                    if app.state::<super::LanShareState>().refresh_identity(app) {
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        // 身份兜底：指纹还不是 MAC（UUID 回退态）就定期重试，直到读到物理网卡为止。
+        // 只在退化状态才跑，正常机器上不会走到这里。
+        if Instant::now() >= identity_retry_at {
+            identity_retry_at = Instant::now() + IDENTITY_RETRY_INTERVAL;
+            let unresolved = {
+                let guard = lock_inner(&inner);
+                super::identity::normalize_mac(&guard.settings.fingerprint).is_none()
+            };
+            if unresolved {
                 if let Some(app) = app.as_ref() {
                     if app.state::<super::LanShareState>().refresh_identity(app) {
                         dirty = true;

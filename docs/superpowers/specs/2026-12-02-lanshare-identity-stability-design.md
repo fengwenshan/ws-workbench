@@ -56,7 +56,11 @@ Windows 侧 `HardwareInterface` 已经表达"物理网卡"，`platform_interface
 
 - `LanShareSettings::ensure_fingerprint()`：指纹为空**或为占位 MAC** 时重新生成 UUID（并回写）。
 - `LanShareState::refresh_identity(app)`：读 MAC → 与当前指纹比较 → 变更则回写并推快照。
-  - 读不到 MAC 时 `logs::warn` 一行（含当前指纹），不阻断启动、不加界面常驻文案。
+  - 读不到 MAC 时 `logs::warn` 一行（含当前指纹与失败细节：读不到网卡列表 / 枚举到 N 块但无可用 MAC），
+    同一次退化状态只记一条；不阻断启动、不加界面常驻文案。
+- **退化态定期重试**：指纹还不是 MAC（UUID 回退态）时，发现线程每 30 秒重试一次 `refresh_identity`。
+  只在换网（IPv4 集合变化）时重算不够——开机时 en0 可能已存在但没有 IP，之后也没有新增地址，
+  现场就是「启动那一刻读不到，之后再也不重试」。
   - 调用点：① `start()`（`logs::init` 之后，启动即有记录）；② 发现线程检测到本机 IPv4 集合变化时
     （换网 / 开机后 Wi-Fi 才拿到地址），最多每 3 秒一次判断，只有真变化才写盘。
 - 身份变化后对端会先看到一个"新设备"，但这是从占位值恢复成真实身份的必要代价；占位值本来也无法当稳定 ID。
