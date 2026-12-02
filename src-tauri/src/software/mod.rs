@@ -78,4 +78,4 @@ pub fn browsers() -> Vec<InstalledApp> {
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{editor_bundle, mac_icon};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{locate_360se, real_executable, windows_app_meta, windows_icons};
+pub(crate) use windows::{locate_360se, real_executable, windows_icons};

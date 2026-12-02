@@ -1498,7 +1498,7 @@ pub fn run() {
             commands::cleaner_related_files,
             commands::cleaner_force_quit,
             commands::cleaner_delete_related,
-            // 「系统」页新增页签：屏幕休眠 / 弹窗拦截（仅 Windows）
+            // 「系统」页新增页签：屏幕休眠
             commands::keepawake_status,
             commands::keepawake_start,
             commands::keepawake_stop,
@@ -1507,24 +1507,6 @@ pub fn run() {
             commands::sleep_triggers_add,
             commands::sleep_triggers_remove,
             commands::sleep_triggers_set_enabled,
-            commands::popup_status,
-            commands::popup_settings_get,
-            commands::popup_settings_set,
-            commands::popup_start,
-            commands::popup_stop,
-            commands::popup_recent,
-            commands::popup_clear,
-            commands::popup_dismiss,
-            commands::popup_ignore,
-            commands::popup_ignored,
-            commands::popup_rules,
-            commands::popup_rule_add,
-            commands::popup_rule_remove,
-            commands::popup_rule_toggle,
-            commands::popup_app_toggle,
-            commands::popup_rule_apply,
-            commands::popup_windows,
-            commands::popup_app_meta,
             // 托盘快捷面板：隐藏 / 随页签内容调整高度 / 底部「显示主界面」「退出」
             commands::quick_panel_hide,
             commands::quick_panel_resize,
@@ -1641,18 +1623,6 @@ pub fn run() {
 
             // 系统清理的列表缓存与扫描标记（设计 3.3）：只有进程内状态，无需落盘
             app.manage(cleaner::CleanerState::new());
-
-            // 弹窗拦截：上次退出时开着就自动恢复，规则立即生效（火绒式的常驻开关）。
-            // 启动线程里做，别让磁盘读取和 EnumWindows 占住 setup 主线程。
-            #[cfg(target_os = "windows")]
-            if cleaner::popup::settings_get().enabled {
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    if let Err(err) = cleaner::popup::start(handle) {
-                        eprintln!("弹窗拦截自动开启失败: {err}");
-                    }
-                });
-            }
 
             // 剪贴板历史：运行时状态（变化序列号 / 采集锁 / 当前快捷键）；
             // 采集线程与全局快捷键在 macOS / Windows 启用

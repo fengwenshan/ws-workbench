@@ -284,64 +284,6 @@ pub fn browsers() -> Vec<InstalledApp> {
         .collect()
 }
 
-/// 从可执行文件里顺带读到的展示信息：文件描述 + 图标。
-#[derive(Debug, Clone)]
-pub(crate) struct WindowsAppMeta {
-    pub name: String,
-    pub icon: Option<String>,
-}
-
-/// 批量取「可执行文件路径 → 展示名 + 64px 图标」，弹窗拦截的规则/记录列表用。
-pub(crate) fn windows_app_meta(
-    paths: &[&Path],
-) -> std::collections::HashMap<PathBuf, WindowsAppMeta> {
-    use std::collections::HashMap;
-
-    let mut metas: HashMap<PathBuf, WindowsAppMeta> = HashMap::new();
-    if paths.is_empty() {
-        return metas;
-    }
-    let list = paths
-        .iter()
-        .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(",");
-    let script = WINDOWS_ICON_SCRIPT.replace("{LIST}", &list);
-
-    #[derive(serde::Deserialize)]
-    struct MetaEntry {
-        path: String,
-        #[serde(default)]
-        png: String,
-        #[serde(default)]
-        desc: String,
-    }
-
-    let Ok(value) = crate::winps::run_json(&script) else {
-        return metas;
-    };
-    for entry in crate::winps::parse_list::<MetaEntry>(value) {
-        let path = PathBuf::from(&entry.path);
-        let fallback = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().to_string())
-            .unwrap_or_else(|| entry.path.clone());
-        let name = entry.desc.trim().to_string();
-        metas.insert(
-            path,
-            WindowsAppMeta {
-                name: if name.is_empty() { fallback } else { name },
-                icon: if entry.png.is_empty() {
-                    None
-                } else {
-                    Some(format!("data:image/png;base64,{}", entry.png))
-                },
-            },
-        );
-    }
-    metas
-}
-
 /// 从一组可执行文件里批量取 64px 图标，返回「可执行文件路径 → data URL」。
 pub(crate) fn windows_icons(paths: &[&Path]) -> std::collections::HashMap<PathBuf, String> {
     use std::collections::HashMap;
@@ -439,19 +381,6 @@ mod tests {
             .expect("explorer.exe 应该能取到图标");
         assert!(icon.starts_with("data:image/png;base64,"), "实际: {}", icon);
         assert!(icon.len() > 200, "图标数据太短: {}", icon.len());
-    }
-
-    /// 弹窗拦截用同一段脚本多取一个 `FileDescription` 当作应用展示名
-    #[test]
-    fn app_meta_reads_display_name_and_icon() {
-        let exe = system_exe("explorer.exe").expect("系统里应该有 explorer.exe");
-        let metas = windows_app_meta(&[exe.as_path()]);
-        let meta = metas
-            .get(exe.as_path())
-            .expect("explorer.exe 应该能取到展示信息");
-        assert!(!meta.name.trim().is_empty(), "展示名不能为空");
-        let icon = meta.icon.as_deref().expect("explorer.exe 应该有图标");
-        assert!(icon.starts_with("data:image/png;base64,"), "实际: {icon}");
     }
 
     /// 取不到图标时安静返回空表，不影响菜单

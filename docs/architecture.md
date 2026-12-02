@@ -11,8 +11,8 @@ src-tauri/src/
     system.rs      打开目录/终端/编辑器、平台与网络信息
     attachments.rs 附件加解密、上传目录解析、笔记内联图片
     cleaner.rs     系统工具命令（列表/卸载/残留）
-    cleaner_sleep.rs / cleaner_popup.rs
-                   屏幕休眠 / 弹窗拦截（仅 Windows）的命令入口
+    cleaner_sleep.rs
+                   屏幕休眠的命令入口
     quick.rs       托盘快捷面板：隐藏、按页签内容调整高度、底部「显示主界面 / 退出」
     clipboard.rs   剪贴板历史命令层：changeCount 采集 / 运行时状态 / 面板显隐
     hosts.rs       Hosts 在线编辑：读取 / 保存 / 备份列表 / 还原（整文件写入）
@@ -45,13 +45,12 @@ src-tauri/src/
                    settings.rs 设置持久化（lan_share.json）、discovery.rs UDP 组播发现、
                    server.rs 接收 HTTP 服务（prepare 等待确认 / upload 流式落盘）、
                    client.rs 发送端（探活 / prepare-upload / 分块上传 / 进度事件）
-  cleaner/         系统工具：安装列表/卸载/关联文件/残留扫描 + 屏幕休眠、弹窗拦截的后端
+  cleaner/         系统工具：安装列表/卸载/关联文件/残留扫描 + 屏幕休眠的后端
     related.rs     卸载窗口关联文件清单组装（分组 / 默认勾选 / 使用情况文案）
     installer_macos/ / installer_windows/  卸载实现，按平台拆
     running/       运行检测、优雅退出与强制退出（macos.rs / windows.rs 各一份）
     sleep/         防休眠（macos.rs IOKit 断言 / windows.rs SetThreadExecutionState；triggers/ 同结构）
     trash_guard/   删除安全层（白名单 + 废纸篓 + 提权删除），平台实现已拆
-    popup.rs       弹窗拦截（仅 Windows：规则匹配 + EnumWindows 轮询 + 启发式打分）
   vpn/
     models.rs      规则、规则集、VPN 配置、状态
     mod.rs         模块导出与数据目录名
@@ -91,20 +90,20 @@ src/
                    VpnStatusDot / VpnLogDrawer / VpnInstallGuide
     settings/      SettingsPanel
     cleaner/       CleanerPanel / InstalledAppsPanel / MemoryPanel / AppIcon /
-                   PopupPanel / SleepPanel / StartupPanel / DefaultAppsPanel
+                   SleepPanel / StartupPanel / DefaultAppsPanel
     hosts/         HostsEditor（整文件在线编辑 + 备份还原，编辑区是 Monaco）
     clipboard/     ClipboardManager（「系统 → 剪贴板」管理页签）
     lanshare/      LanSharePanel（局域网分享工具页：开关 / 设备卡片 / 待接收 / 发送进度）
   composables/     useConfig / usePack / useVpn / useCleaner / useApps / useUpdater /
                    useWorkbenchLayout / useEntitySelection / useProjectForm /
-                   useDeleteConfirm / safeStorage / useKeepAwake / useStartup / usePopup /
+                   useDeleteConfirm / safeStorage / useKeepAwake / useStartup /
                    useDefaultApps / useHosts / useClipboardHistory
   api/             后端命令的类型化封装（config / project / system / attachments / apps / cleaner /
-                   sleep / startup / popup / defaultapps / clipboard / hosts / lanshare）
+                   sleep / startup / defaultapps / clipboard / hosts / lanshare）
   editor/          Monaco 集成（hosts 语言 / 主题 / worker，首次打开 Hosts 页签才加载）
   utils/           通用小工具（time / dialog / path / error / hostsTokens / note-text /
                    note-assets / note-clipboard）
-  types/           前后端共享的数据结构（含 cleaner / sleep / startup / popup / defaultapps / hosts / clipboard）
+  types/           前后端共享的数据结构（含 cleaner / sleep / startup / defaultapps / hosts / clipboard）
   quick/           托盘快捷面板（独立入口：quick.html + main.ts + QuickPanel.vue）
   clipboard/       剪贴板历史面板（独立入口：clipboard.html + main.ts + ClipboardPanel.vue）
 scripts/release.mjs  构建、上传、更新清单合并
