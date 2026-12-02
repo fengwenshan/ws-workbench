@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { Button, Dropdown, Menu, Modal, message } from "ant-design-vue";
+import { Button, Modal, message } from "ant-design-vue";
 import {
   browserExtensionInstall,
   browserExtensionLoaded,
+  browserExtensionStatus,
   browserExtensionUpdate,
   listBrowsers,
   listOpenWithApps,
@@ -41,10 +42,9 @@ const deepseekIcon = ref<string | null>(null);
 let loaded = false;
 
 const guideOpen = ref(false);
-const guideBrowser = ref<BrowserInfo | null>(null);
 const guidePath = ref("");
 const guideWaiting = ref(false);
-const guideLoaded = ref(false);
+const moreOpen = ref(false);
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollToken = 0;
 
@@ -93,12 +93,30 @@ function isExtension(resource: ResourceStatus) {
   return resource.kind === "chrome-extension";
 }
 
-/** 还没加载这个扩展的浏览器；用于「安装到浏览器」 */
+/** 能加载解压扩展的浏览器：弹窗与「更多…」都按这台机器的实际情况列 */
+const guideBrowsers = computed(() =>
+  browsers.value.filter((browser) => browser.supports_extensions),
+);
+
+const extensionResource = computed(
+  () => resources.value.find((resource) => isExtension(resource)) ?? null,
+);
+
+/** 已经加载了插件的浏览器；弹窗里这些行不显示扩展页地址，只显示「已安装」 */
+const guideLoadedIds = computed(() => extensionResource.value?.loaded_in ?? []);
+
+/** 还没加载这个扩展的浏览器；用于「安装到浏览器」按钮的显隐 */
 function installCandidates(resource: ResourceStatus) {
-  return browsers.value.filter(
-    (browser) => browser.supports_extensions && !resource.loaded_in.includes(browser.id),
+  return guideBrowsers.value.filter(
+    (browser) => !resource.loaded_in.includes(browser.id),
   );
 }
+
+const loadedBrowserNames = computed(() =>
+  guideBrowsers.value
+    .filter((browser) => guideLoadedIds.value.includes(browser.id))
+    .map((browser) => browser.name),
+);
 
 async function install(resource: ResourceStatus) {
   busyId.value = resource.id;
@@ -115,14 +133,6 @@ async function install(resource: ResourceStatus) {
   }
 }
 
-function onBrowserMenuClick(
-  resource: ResourceStatus,
-  info: { key: string | number },
-) {
-  const browser = browsers.value.find((item) => item.id === String(info.key));
-  if (browser) void installToBrowser(resource, browser);
-}
-
 function loadedNames(resource: ResourceStatus) {
   return resource.loaded_in
     .map((id) => browsers.value.find((browser) => browser.id === id)?.name ?? id)
@@ -135,25 +145,34 @@ function replaceResource(status: ResourceStatus) {
   else resources.value.push(status);
 }
 
-async function installToBrowser(resource: ResourceStatus, browser: BrowserInfo) {
+/** 点「安装」：先把包下载到托管目录，再弹窗让用户按浏览器逐个打开扩展页 */
+async function installToBrowser(resource: ResourceStatus) {
   if (busyId.value) return;
+  const candidate = installCandidates(resource)[0] ?? guideBrowsers.value[0];
+  if (!candidate) {
+    message.warning("没检测到能加载扩展的浏览器");
+    return;
+  }
   busyId.value = resource.id;
   emit("busy", true);
   try {
-    const result = await browserExtensionInstall(browser.id);
+    const result = await browserExtensionInstall(candidate.id);
     replaceResource(result.status);
-    guideBrowser.value = result.browser;
     guidePath.value = result.install_path;
-    guideLoaded.value = false;
-    guideWaiting.value = true;
-    guideOpen.value = true;
-    startPolling(result.browser);
+    openGuide(result.install_path);
   } catch (err) {
-    message.error(`安装失败: ${err}`);
+    message.error(`下载失败: ${err}`);
   } finally {
     busyId.value = "";
     emit("busy", false);
   }
+}
+
+/** 包已经在本地、只是还没在浏览器里加载：直接弹窗，不再重复下载 */
+function openGuide(path = extensionResource.value?.install_path ?? "") {
+  guidePath.value = path;
+  guideOpen.value = true;
+  startPolling();
 }
 
 function stopPolling() {
@@ -165,33 +184,48 @@ function stopPolling() {
   guideWaiting.value = false;
 }
 
-function startPolling(browser: BrowserInfo) {
+/** 弹窗开着时每 2 秒看一遍还没加载的浏览器，加载了就刷新卡片并把那一行改成「已安装」 */
+function startPolling() {
   stopPolling();
   const token = ++pollToken;
   const deadline = Date.now() + POLL_TIMEOUT;
   guideWaiting.value = true;
 
+  const pending = () =>
+    guideBrowsers.value.filter(
+      (browser) => !guideLoadedIds.value.includes(browser.id),
+    );
+
   const tick = async () => {
     if (token !== pollToken) return;
-    try {
-      if (await browserExtensionLoaded(browser.id)) {
-        if (token !== pollToken) return;
-        guideLoaded.value = true;
+    let changed = false;
+    for (const browser of pending()) {
+      try {
+        if (await browserExtensionLoaded(browser.id)) {
+          changed = true;
+          message.success(`已安装到 ${browser.name}`);
+        }
+      } catch {
+        // 读不到 profile 就继续等，超时后自然停下
+      }
+    }
+    if (token !== pollToken) return;
+    if (changed) {
+      try {
+        replaceResource(await browserExtensionStatus());
+      } catch {
+        // 状态没刷新成功就等下一轮
+      }
+      if (pending().length === 0) {
         guideWaiting.value = false;
-        message.success(`已安装到 ${browser.name}`);
-        await load(false);
         return;
       }
-    } catch {
-      // 读不到配置就继续等，超时后自然停下
     }
     if (Date.now() > deadline) {
       guideWaiting.value = false;
       return;
     }
-    if (token === pollToken) {
-      pollTimer = setTimeout(tick, POLL_INTERVAL);
-    }
+    pollTimer = setTimeout(tick, POLL_INTERVAL);
   };
   pollTimer = setTimeout(tick, POLL_INTERVAL);
 }
@@ -329,7 +363,11 @@ defineExpose({ recheck, rechecking: loading });
           </div>
         </div>
 
-        <p class="res-desc">{{ resource.description }}</p>
+        <p v-if="isExtension(resource) && resource.loaded_in.length > 0" class="res-desc">
+          已在 {{ loadedNames(resource) }} 启用
+          <a class="res-more" @click="moreOpen = true">更多…</a>
+        </p>
+        <p v-else class="res-desc">{{ resource.description }}</p>
 
         <div class="res-foot">
           <span class="res-badge" :class="statusClass(resource)">
@@ -364,43 +402,13 @@ defineExpose({ recheck, rechecking: loading });
                 @click="updateExtension(resource)"
               >更新</Button>
 
-              <template v-if="!resource.update_available && installCandidates(resource).length > 0">
-                <Dropdown
-                  v-if="installCandidates(resource).length > 1"
-                  :trigger="['click']"
-                >
-                  <Button
-                    :type="resource.update_available ? 'default' : 'primary'"
-                    size="small"
-                    :loading="busyId === resource.id"
-                  >{{ resource.installed ? "安装到浏览器" : "安装" }}</Button>
-                  <template #overlay>
-                    <Menu @click="onBrowserMenuClick(resource, $event)">
-                      <Menu.Item
-                        v-for="browser in installCandidates(resource)"
-                        :key="browser.id"
-                      >
-                        <span class="browser-menu-item">
-                          <img
-                            v-if="browser.icon"
-                            :src="browser.icon"
-                            alt=""
-                            class="browser-menu-icon"
-                          />
-                          {{ browser.name }}
-                        </span>
-                      </Menu.Item>
-                    </Menu>
-                  </template>
-                </Dropdown>
-                <Button
-                  v-else
-                  :type="resource.update_available ? 'default' : 'primary'"
-                  size="small"
-                  :loading="busyId === resource.id"
-                  @click="installToBrowser(resource, installCandidates(resource)[0])"
-                >{{ resource.installed ? "安装到浏览器" : "安装" }}</Button>
-              </template>
+              <Button
+                v-if="!resource.update_available && installCandidates(resource).length > 0"
+                type="primary"
+                size="small"
+                :loading="busyId === resource.id"
+                @click="resource.installed ? openGuide() : installToBrowser(resource)"
+              >{{ resource.installed ? "安装到浏览器" : "安装" }}</Button>
 
               <Button
                 v-if="resource.installed"
@@ -414,22 +422,39 @@ defineExpose({ recheck, rechecking: loading });
         </div>
 
         <p v-if="resource.error" class="res-error">{{ resource.error }}</p>
-        <p
-          v-else-if="isExtension(resource) && resource.loaded_in.length > 0"
-          class="res-note is-ok"
-        >已在 {{ loadedNames(resource) }} 启用</p>
         <p v-else-if="resource.note && resource.available" class="res-note">{{ resource.note }}</p>
       </article>
     </div>
 
     <ChromeExtensionGuide
       :open="guideOpen"
-      :browser="guideBrowser"
+      :browsers="guideBrowsers"
+      :loaded-ids="guideLoadedIds"
       :path="guidePath"
       :waiting="guideWaiting"
-      :loaded="guideLoaded"
+      @open-page="startPolling"
       @close="closeGuide"
     />
+
+    <Modal
+      :open="moreOpen"
+      title="Risen OA 浏览器插件"
+      :footer="null"
+      :width="420"
+      @cancel="moreOpen = false"
+    >
+      <div class="more-list">
+        <div v-for="browser in guideBrowsers" :key="browser.id" class="more-row">
+          <img v-if="browser.icon" :src="browser.icon" alt="" class="more-icon" />
+          <span v-else class="more-icon more-icon-text">{{ browser.name.slice(0, 1) }}</span>
+          <span class="more-name">{{ browser.name }}</span>
+          <span class="res-badge" :class="guideLoadedIds.includes(browser.id) ? 'is-ok' : 'is-muted'">
+            <span class="res-dot"></span>
+            {{ guideLoadedIds.includes(browser.id) ? "已安装" : "未安装" }}
+          </span>
+        </div>
+      </div>
+    </Modal>
   </section>
 </template>
 
@@ -589,17 +614,48 @@ defineExpose({ recheck, rechecking: loading });
   color: var(--text-muted);
 }
 
-.browser-menu-item {
-  display: inline-flex;
-  align-items: center;
+/* 「已在 xx 启用 更多…」里的链接 */
+.res-more {
+  margin-left: 4px;
+  color: var(--primary);
+  cursor: pointer;
+}
+
+.more-list {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
-.browser-menu-icon {
+.more-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+}
+
+.more-icon {
   width: 16px;
   height: 16px;
-  border-radius: 4px;
-  object-fit: cover;
+  flex: none;
+  object-fit: contain;
+}
+
+.more-icon-text {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.more-name {
+  flex: 1;
+  font-size: 13px;
+  color: var(--text-primary);
 }
 
 .res-actions {
@@ -621,8 +677,5 @@ defineExpose({ recheck, rechecking: loading });
 }
 .res-note {
   color: var(--warning-text);
-}
-.res-note.is-ok {
-  color: var(--success-text);
 }
 </style>

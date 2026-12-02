@@ -43,13 +43,23 @@ pub fn detect_browsers(force: bool) -> Vec<BrowserInfo> {
     browsers
 }
 
+/// 某个浏览器的扩展管理页地址（地址由平台文件给，360 安全浏览器是 `se://extensions/`）。
+///
+/// 资源卡的「安装到浏览器」弹窗要把地址显示出来，和 `open_extensions` 用同一份映射。
+pub fn extension_url(browser_id: &str) -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        macos::extension_url(browser_id)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::extension_url(browser_id)
+    }
+}
+
 /// 拉起某个浏览器的扩展管理页（地址由平台文件给，360 安全浏览器是 `se://extensions/`）。
 pub fn open_extensions(browser_id: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let url = macos::extension_url(browser_id);
-    #[cfg(target_os = "windows")]
-    let url = windows::extension_url(browser_id);
-    open_url(browser_id, url)
+    open_url(browser_id, extension_url(browser_id))
 }
 
 /// 用指定浏览器打开一个 URL（OA 登录的 ticket 也走这里）。

@@ -514,21 +514,50 @@ pub async fn resource_list(app: AppHandle, force: bool) -> Result<Vec<ResourceSt
 
 /// 探测本机浏览器；资源卡的选择器与状态文案用。
 #[tauri::command]
-pub async fn list_browsers(force: bool) -> Vec<BrowserInfo> {
-    tauri::async_runtime::spawn_blocking(move || crate::browser_ext::detect_browsers(force))
-        .await
-        .unwrap_or_default()
+pub async fn list_browsers(force: bool) -> Vec<BrowserEntry> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::browser_ext::detect_browsers(force)
+            .iter()
+            .map(BrowserEntry::from)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 前端用的浏览器条目：在探测结果上补一个扩展管理页地址，
+/// 「安装到浏览器」弹窗要按浏览器显示各家的 scheme。
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowserEntry {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub supports_extensions: bool,
+    pub extension_url: String,
+}
+
+impl From<&BrowserInfo> for BrowserEntry {
+    fn from(browser: &BrowserInfo) -> Self {
+        Self {
+            id: browser.id.clone(),
+            name: browser.name.clone(),
+            icon: browser.icon.clone(),
+            supports_extensions: browser.supports_extensions,
+            extension_url: crate::browser_ext::extension_url(&browser.id).to_string(),
+        }
+    }
 }
 
 /// 一次「安装到浏览器」的结果：包已就绪，浏览器/目录不自动打开，由前端弹窗引导。
 #[derive(Debug, Clone, Serialize)]
 pub struct BrowserInstallResult {
-    pub browser: BrowserInfo,
+    pub browser: BrowserEntry,
     pub install_path: String,
     pub status: ResourceStatus,
 }
 
-/// 下载 / 更新插件包，然后打开该浏览器的扩展页与托管目录。
+/// 下载插件包（各浏览器共用同一个解压目录），返回包目录与最新状态；
+/// 装到哪个浏览器由前端弹窗让用户逐个打开扩展页。
 #[tauri::command]
 pub async fn browser_extension_install(
     app: AppHandle,
@@ -550,7 +579,7 @@ pub async fn browser_extension_install(
         let loaded = |id: &str, path: &Path| crate::browser_ext::is_loaded(id, path);
         let status = crate::browser_ext::extension_status(&data_dir, &browsers, false, &loaded);
         Ok(BrowserInstallResult {
-            browser,
+            browser: BrowserEntry::from(&browser),
             install_path: dir.to_string_lossy().into_owned(),
             status: chrome_extension_status(&status),
         })
@@ -569,6 +598,17 @@ pub async fn browser_extension_update(app: AppHandle) -> Result<ResourceStatus, 
     })
     .await
     .map_err(|err| format!("更新浏览器插件失败: {err}"))?
+}
+
+/// 轮询用：重新读一遍「哪些浏览器已加载」，不联网、不重新下载。
+#[tauri::command]
+pub async fn browser_extension_status(app: AppHandle) -> Result<ResourceStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = crate::config::data_dir(&app)?;
+        Ok(extension_status_now(&data_dir, false))
+    })
+    .await
+    .map_err(|err| format!("读取浏览器插件状态失败: {err}"))?
 }
 
 /// 轮询用：该浏览器是否已加载托管目录里的扩展。

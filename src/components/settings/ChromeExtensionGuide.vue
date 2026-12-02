@@ -1,9 +1,10 @@
 <script setup lang="ts">
 /**
- * 浏览器插件加载引导。
+ * 「安装到浏览器」弹窗。
  *
- * 解压加载必须由用户在浏览器扩展页点「加载已解压的扩展程序」，应用只能把目录和
- * 扩展页准备好；装没装上看 ResourcePanel 的轮询结果。
+ * 插件包是同一个解压目录，各浏览器都在自己的扩展页里「加载已解压的扩展程序」；
+ * 这里按本机探测到的浏览器逐个给出扩展页地址与打开按钮，已经加载过的浏览器
+ * 只显示「已安装」，不再给地址。装没装上由 ResourcePanel 轮询 profile 判断。
  */
 import { computed } from 'vue'
 import { Button, Modal, Spin, message } from 'ant-design-vue'
@@ -11,49 +12,31 @@ import { openBrowserExtensions, openDir, type BrowserInfo } from '@/api/system'
 
 const props = defineProps<{
   open: boolean
-  browser: BrowserInfo | null
+  /** 本机支持扩展的浏览器（顺序即检测顺序） */
+  browsers: BrowserInfo[]
+  /** 已经加载了插件的浏览器 id */
+  loadedIds: string[]
+  /** 插件包解压目录 */
   path: string
+  /** 有浏览器刚点过「打开扩展页」，正在等 profile 里出现插件 */
   waiting: boolean
-  loaded: boolean
 }>()
 
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{
+  close: []
+  /** 点过「打开扩展页」：父组件据此开始轮询加载状态 */
+  'open-page': [browser: BrowserInfo]
+}>()
 
-const title = computed(() =>
-  props.browser ? `在 ${props.browser.name} 中安装` : '安装到浏览器',
+const title = '安装到浏览器'
+
+const loadedCount = computed(
+  () => props.browsers.filter((browser) => props.loadedIds.includes(browser.id)).length,
 )
 
-const steps = computed(() => {
-  if (props.browser?.id === 'chrome') {
-    return [
-      '打开扩展管理页：地址栏输入 chrome://extensions，或点右上角 ⋮ → 扩展程序 → 管理扩展程序。',
-      '打开右上角「开发者模式」。',
-      '点「加载已解压的扩展程序」，选择下面的目录。',
-      '首次会提示「开发者模式扩展程序」，点「保留」。',
-    ]
-  }
-  if (props.browser?.id === '360se') {
-    return [
-      '打开扩展管理页：地址栏输入 se://extensions/。',
-      '打开「开发者模式」。',
-      '点「加载已解压的扩展程序」，选择下面的目录。',
-      '首次会提示「开发者模式扩展程序」，点「保留」。',
-    ]
-  }
-  if (props.browser?.id === 'edge') {
-    return [
-      '打开扩展管理页：地址栏输入 edge://extensions/，或点右上角 … → 扩展 → 管理扩展。',
-      '打开「开发人员模式」。',
-      '点「加载解压缩的扩展」，选择下面的目录。',
-      '首次会提示「关闭开发人员模式扩展」，点「保留」。',
-    ]
-  }
-  return [
-    '打开浏览器的扩展管理页。',
-    '打开「开发者模式」。',
-    '点「加载已解压的扩展程序」，选择下面的目录。',
-  ]
-})
+function isLoaded(browser: BrowserInfo): boolean {
+  return props.loadedIds.includes(browser.id)
+}
 
 async function copyPath() {
   try {
@@ -72,10 +55,10 @@ async function openFolder() {
   }
 }
 
-async function openPage() {
-  if (!props.browser) return
+async function openPage(browser: BrowserInfo) {
   try {
-    await openBrowserExtensions(props.browser.id)
+    await openBrowserExtensions(browser.id)
+    emit('open-page', browser)
   } catch (err) {
     message.error(`打开扩展页失败: ${err}`)
   }
@@ -83,51 +66,120 @@ async function openPage() {
 </script>
 
 <template>
-  <Modal
-    :open="open"
-    :title="title"
-    :footer="null"
-    :width="560"
-    @cancel="emit('close')"
-  >
-    <ol class="guide-steps">
-      <li v-for="(step, index) in steps" :key="index">{{ step }}</li>
-    </ol>
+  <Modal :open="open" :title="title" :footer="null" :width="620" @cancel="emit('close')">
+    <p class="guide-hint">
+      在扩展页打开「开发者模式」，点「加载已解压的扩展程序」，选择下面的目录。
+    </p>
+
+    <div class="guide-list">
+      <div v-for="browser in browsers" :key="browser.id" class="guide-row">
+        <img v-if="browser.icon" :src="browser.icon" alt="" class="guide-icon" />
+        <span v-else class="guide-icon guide-icon-text">{{ browser.name.slice(0, 1) }}</span>
+        <span class="guide-name">{{ browser.name }}</span>
+        <template v-if="isLoaded(browser)">
+          <span class="guide-state is-ok">已安装</span>
+        </template>
+        <template v-else>
+          <code class="guide-url mono">{{ browser.extension_url }}</code>
+          <Button size="small" @click="openPage(browser)">打开扩展页</Button>
+        </template>
+      </div>
+    </div>
 
     <div class="guide-path">
       <code class="mono">{{ path }}</code>
       <Button size="small" @click="copyPath">复制路径</Button>
+      <Button size="small" @click="openFolder">打开目录</Button>
     </div>
 
     <div class="guide-foot">
-      <div class="guide-actions">
-        <Button size="small" @click="openFolder">打开插件目录</Button>
-        <Button size="small" @click="openPage">打开扩展页</Button>
-      </div>
-      <span v-if="loaded" class="guide-state is-ok">已加载</span>
-      <span v-else-if="waiting" class="guide-state">
+      <span v-if="waiting" class="guide-wait">
         <Spin size="small" />
         等待检测到插件加载…
       </span>
+      <span v-else-if="loadedCount > 0" class="guide-state is-ok">
+        已在 {{ loadedCount }} 个浏览器启用
+      </span>
+      <span v-else></span>
       <Button type="primary" size="small" @click="emit('close')">完成</Button>
     </div>
   </Modal>
 </template>
 
 <style scoped>
-.guide-steps {
-  margin: 0;
-  padding-left: 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.guide-hint {
+  margin: 0 0 12px;
   font-size: 12px;
   line-height: 1.6;
   color: var(--text-secondary);
 }
 
+.guide-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.guide-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+}
+
+.guide-icon {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  object-fit: contain;
+}
+
+.guide-icon-text {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.guide-name {
+  flex: none;
+  width: 132px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.guide-url {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.guide-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.guide-state.is-ok {
+  color: var(--success-text);
+}
+
 .guide-path {
-  margin-top: 16px;
+  margin-top: 12px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -153,22 +205,11 @@ async function openPage() {
   gap: 12px;
 }
 
-.guide-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.guide-state {
+.guide-wait {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 12px;
   color: var(--text-muted);
-  white-space: nowrap;
-}
-
-.guide-state.is-ok {
-  color: var(--success-text);
 }
 </style>

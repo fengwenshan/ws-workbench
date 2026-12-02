@@ -81,6 +81,8 @@ export interface BrowserInfo {
   icon: string | null
   /** 能否加载解压扩展（Chromium 内核的 Chrome / Edge / 360 安全浏览器）；Safari / Firefox 只用于登录打开 */
   supports_extensions: boolean
+  /** 该浏览器的扩展管理页地址（chrome://extensions、se://extensions/、edge://extensions/） */
+  extension_url: string
 }
 
 /** 「安装到浏览器」的结果 */
@@ -114,6 +116,11 @@ export function browserExtensionInstall(browserId: string): Promise<BrowserInsta
 /** 只更新包，不打开浏览器 */
 export function browserExtensionUpdate(): Promise<ResourceStatus> {
   return invoke<ResourceStatus>('browser_extension_update')
+}
+
+/** 重新读一遍「哪些浏览器已加载」，不联网、不下载 */
+export function browserExtensionStatus(): Promise<ResourceStatus> {
+  return invoke<ResourceStatus>('browser_extension_status')
 }
 
 /** 该浏览器是否已加载托管目录里的插件 */

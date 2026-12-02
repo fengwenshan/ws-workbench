@@ -173,7 +173,7 @@ export function installBrowserTauriShim(): void {
     id: 'risen-oa-chrome',
     name: 'Risen OA 浏览器插件',
     kind: 'chrome-extension',
-    description: '在 Chrome 里使用 Risen OA 浏览器插件',
+    description: '用于 Risen OA，在浏览器扩展页加载后生效',
     available: true,
     installed: extensionInstalled,
     installed_version: extensionInstalled ? '0.0.1' : null,
@@ -185,7 +185,10 @@ export function installBrowserTauriShim(): void {
     icon: null,
     loaded_in: extensionLoaded ? ['chrome'] : [],
   })
-  const browsers = [{ id: 'chrome', name: 'Google Chrome', icon: null, supports_extensions: true }]
+  const browsers = [
+    { id: 'chrome', name: 'Google Chrome', icon: null, supports_extensions: true, extension_url: 'chrome://extensions' },
+    { id: '360se', name: '360安全浏览器', icon: null, supports_extensions: true, extension_url: 'se://extensions/' },
+  ]
   let oaAccounts = [
     {
       id: 'oa-preview',
@@ -279,6 +282,7 @@ export function installBrowserTauriShim(): void {
       }
     },
     browser_extension_update: () => chromeResource(),
+    browser_extension_status: () => chromeResource(),
     browser_extension_loaded: () => {
       extensionPolls += 1
       if (extensionPolls >= 2) extensionLoaded = true

@@ -1444,6 +1444,7 @@ pub fn run() {
             commands::list_browsers,
             commands::browser_extension_install,
             commands::browser_extension_update,
+            commands::browser_extension_status,
             commands::browser_extension_loaded,
             commands::open_browser_extensions,
             commands::oa_accounts,
