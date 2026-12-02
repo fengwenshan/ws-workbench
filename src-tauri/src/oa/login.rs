@@ -4,6 +4,7 @@
 //! 因此应用**不能**跟随最后的 302，否则 ticket 会被应用消费掉。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
@@ -11,11 +12,18 @@ use aes::Aes192;
 use base64::Engine as _;
 use reqwest::redirect::Policy;
 use reqwest::Client;
+use reqwest::Url;
+
+use crate::oa::cookies::{CapturingJar, CookiePayload};
 
 pub const CAS_BASE: &str = "https://cas.risencn.com:9501";
 /// 用户确认的登录 service，也是成功后的落地页
 pub const OA_SERVICE: &str = "https://oa.risencn.com:9508/typt/api/risen/home/index.do";
 pub const OA_HOST: &str = "oa.risencn.com";
+/// 老 OA 服务：`/risen/email/account/findCountById.do` 在 90 端口
+const OA_LEGACY_BASE: &str = "https://oa.risencn.com:90";
+/// 项目管理系统 SSO 入口
+const RSPRJ_API: &str = "https://oa.risencn.com:9508/rsprj/api";
 
 /// OA 客户端里硬编码的 AES key（24 字节 UTF-8，AES-192）；不是本应用新增的密钥。
 const AES_KEY: &[u8] = "杭州瑞成信息技术".as_bytes();
@@ -140,6 +148,19 @@ fn client() -> Result<Client, String> {
         .map_err(|err| format!("创建 CAS 请求失败: {err}"))
 }
 
+fn client_with_jar() -> Result<(Client, CapturingJar), String> {
+    crate::updates::ensure_crypto_provider();
+    let jar = CapturingJar::new();
+    let client = Client::builder()
+        .cookie_provider(Arc::new(jar.clone()))
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(30))
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|err| format!("创建 CAS 请求失败: {err}"))?;
+    Ok((client, jar))
+}
+
 async fn check_login(
     cas_base: &str,
     client: &Client,
@@ -184,18 +205,18 @@ pub async fn login_ticket(username: &str, password: &str) -> Result<String, Stri
     login_ticket_at(CAS_BASE, OA_SERVICE, username, password).await
 }
 
-/// 可注入 CAS 地址/service 的实现，供本地 mock 测完整 ticket 流程。
-async fn login_ticket_at(
+/// 可注入 CAS 地址/service 的登录实现：返回 CAS 的跳转地址（含 ticket）。
+async fn login_location_at(
     cas_base: &str,
     service: &str,
     username: &str,
     password: &str,
+    client: &Client,
 ) -> Result<String, String> {
     if username.trim().is_empty() || password.is_empty() {
         return Err("账号或密码为空".to_string());
     }
-    let client = client()?;
-    check_login(cas_base, &client, username, password).await?;
+    check_login(cas_base, client, username, password).await?;
 
     let page = client
         .get(format!("{cas_base}/cas/login"))
@@ -205,12 +226,12 @@ async fn login_ticket_at(
         .map_err(|err| format!("连接 CAS 失败，请检查网络（公司内网可直接登录，否则先连接 VPN）: {err}"))?;
     let status = page.status();
     if status.is_redirection() {
-        let location = page
+        return page
             .headers()
             .get("location")
             .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| "CAS 已经登录但没返回跳转地址".to_string())?;
-        return ticket_from_location(location);
+            .map(str::to_string)
+            .ok_or_else(|| "CAS 已经登录但没返回跳转地址".to_string());
     }
     if !status.is_success() {
         return Err(format!("打开 CAS 登录页失败（HTTP {status}）"));
@@ -234,12 +255,12 @@ async fn login_ticket_at(
         .map_err(|err| format!("提交 CAS 登录失败，请检查网络（公司内网可直接登录，否则先连接 VPN）: {err}"))?;
     let status = response.status();
     if status.is_redirection() {
-        let location = response
+        return response
             .headers()
             .get("location")
             .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| "CAS 登录后没有返回跳转地址".to_string())?;
-        return ticket_from_location(location);
+            .map(str::to_string)
+            .ok_or_else(|| "CAS 登录后没有返回跳转地址".to_string());
     }
     if status.is_success() {
         return Err("CAS 没有返回 ticket，请检查账号密码或稍后再试".to_string());
@@ -247,6 +268,99 @@ async fn login_ticket_at(
     Err(format!("CAS 登录失败（HTTP {status}）"))
 }
 
+/// 可注入 CAS 地址/service 的实现，供本地 mock 测完整 ticket 流程。
+async fn login_ticket_at(
+    cas_base: &str,
+    service: &str,
+    username: &str,
+    password: &str,
+) -> Result<String, String> {
+    let client = client()?;
+    let location = login_location_at(cas_base, service, username, password, &client).await?;
+    ticket_from_location(&location)
+}
+
+/// 跟随 302 直到拿到最终 200 响应体；所有 Set-Cookie 由 jar 捕获。
+async fn follow_to_body(client: &Client, start: &str, max_hops: usize) -> Result<String, String> {
+    let mut current = Url::parse(start).map_err(|err| format!("跳转地址非法: {err}"))?;
+    for _ in 0..max_hops {
+        let response = client
+            .get(current.clone())
+            .send()
+            .await
+            .map_err(|err| format!("登录跳转请求失败: {err}"))?;
+        let status = response.status();
+        if status.is_redirection() {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| "登录跳转没有 Location".to_string())?;
+            current = current
+                .join(location)
+                .map_err(|err| format!("登录跳转地址非法: {err}"))?;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("登录跳转失败（HTTP {status}）"));
+        }
+        return response
+            .text()
+            .await
+            .map_err(|err| format!("读取登录响应失败: {err}"));
+    }
+    Err("登录跳转次数过多".to_string())
+}
+
+fn extract_uuid(body: &str) -> String {
+    let marker = "data:{uuid:\"";
+    let Some(start) = body.find(marker) else {
+        return String::new();
+    };
+    let rest = &body[start + marker.len()..];
+    let Some(end) = rest.find('"') else {
+        return String::new();
+    };
+    let uuid = &rest[..end];
+    if uuid.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_') {
+        uuid.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// 完整登录：CAS 登录后继续走 Node 端的 `loginV3` / `loginV4` 两段 SSO 交换，
+/// 收集 `/typt`、`/rsprj`、CAS 和全局 cookie。返回的列表交给扩展写入浏览器。
+pub async fn login_cookies(username: &str, password: &str) -> Result<Vec<CookiePayload>, String> {
+    let (client, jar) = client_with_jar()?;
+    let location =
+        login_location_at(CAS_BASE, OA_SERVICE, username, password, &client).await?;
+    let ticket_url = ticket_from_location(&location)?;
+    eprintln!("[oa] ticket 已获取，开始跟随 SSO");
+
+    let body = follow_to_body(&client, &ticket_url, 10).await?;
+    let uuid = extract_uuid(&body);
+    if uuid.is_empty() {
+        return Err("CAS 登录后没有拿到用户 uuid，无法同步全部 cookie".to_string());
+    }
+    eprintln!("[oa] uuid 已解析，开始 loginV3");
+    follow_to_body(
+        &client,
+        &format!("{OA_LEGACY_BASE}/risen/email/account/findCountById.do?uuid={uuid}"),
+        10,
+    )
+    .await
+    .map_err(|err| format!("同步 OA 登录态失败: {err}"))?;
+
+    eprintln!("[oa] loginV3 完成，开始 loginV4");
+    follow_to_body(&client, RSPRJ_API, 10)
+        .await
+        .map_err(|err| format!("同步项目管理系统登录态失败: {err}"))?;
+
+    let cookies = jar.snapshot();
+    eprintln!("[oa] cookie 收集完成: {} 条", cookies.len());
+    Ok(cookies)
+}
 
 #[cfg(test)]
 mod tests {
@@ -283,6 +397,14 @@ mod tests {
         assert!(!fields.contains_key("username"));
         assert!(!fields.contains_key("password"));
         assert!(!fields.contains_key("placeholder"));
+    }
+
+    #[test]
+    fn extract_uuid_reads_login_page_marker() {
+        let body = r#"<script>var data:{uuid:"ACT_A879722954BC4FC9A499F0C6FD3859FF"};</script>"#;
+        assert_eq!(extract_uuid(body), "ACT_A879722954BC4FC9A499F0C6FD3859FF");
+        assert_eq!(extract_uuid("no marker"), "");
+        assert_eq!(extract_uuid(r#"data:{uuid:"bad-uuid"}"#), "");
     }
 
     #[test]

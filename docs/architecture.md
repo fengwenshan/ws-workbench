@@ -33,7 +33,8 @@ src-tauri/src/
   apps/            外部应用定位（finder / registry；AppId 目录表）
   software/        本机软件探测：editors()（打开方式）/ browsers()（登录、扩展安装），
                    macos.rs 按 .app 包找、windows.rs 走注册表/.cmd/常见目录；图标提取也在这里
-  oa/              Risen OA：accounts.rs 多账号加密存储、login.rs CAS 表单与 service ticket
+  oa/              Risen OA：accounts.rs 多账号加密存储、login.rs CAS + 完整 cookie 登录、
+                   cookies.rs cookie 捕获、bridge.rs 一次性 loopback 交给扩展
   browser_ext/     浏览器扩展托管目录、Chrome profile 加载检测、按浏览器打开地址
   clipboard/       剪贴板历史：mod.rs 共享采集/分类/快捷键/面板门面，
                    macos.rs / windows.rs / unsupported.rs 平台实现；

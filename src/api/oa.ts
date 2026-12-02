@@ -28,6 +28,12 @@ export interface OaLoginResult {
   browser: BrowserInfo
   opened: boolean
   open_error: string | null
+  /** cookies：完整登录 + 插件写入；ticket：旧方式，只把 ticket 交给浏览器 */
+  mode: 'cookies' | 'ticket'
+  /** 插件是否真的确认写入了 cookie（仅 cookies 模式有意义） */
+  synced: boolean
+  /** 同步失败原因；成功或 ticket 模式为 null */
+  sync_error: string | null
 }
 
 export function listOaAccounts(): Promise<OaAccount[]> {

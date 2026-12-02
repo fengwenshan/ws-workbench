@@ -1,7 +1,7 @@
 # Risen OA 多账号登录设计
 
 日期：2026-12-02
-状态：已实现（成功登录的 ticket 兑换待真机验证）
+状态：已实现（Chrome + 插件完整 cookie 同步已真机验证；其它浏览器回退 ticket）
 关联：`docs/superpowers/plans/2026-12-02-risen-oa-login.md`
 
 ## 1. 背景
@@ -19,7 +19,8 @@ ws-workbench 需要的是：把 Risen OA 多账号登录挂在 VPN 配置里—�
 
 关键约束：应用自己拿到 cookie 不等于浏览器已登录。CAS 的 service ticket 是一次性的，
 应用可以只登录到「拿到 ticket」为止，把带 ticket 的 URL 交给浏览器，浏览器自己完成
-SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cookie 搬进浏览器。
+SSO 并写 HttpOnly cookie。这是**回退路径**；Chrome + Risen OA 插件可用时走 §7 的完整
+cookie 同步，项目管理系统等子系统才不会再跳登录页。
 
 ## 2. 目标 / 非目标
 
@@ -27,8 +28,8 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 
 - 只有 `vpn.risencn.com:1218` 这份 VPN 配置的详情页出现 Risen OA 账号区（添加 / 编辑 / 删除 / 登录）；不单独占左侧工具栏。
 - 账号可添加 / 编辑 / 删除；密码加密落盘，列表接口不返回密码。
-- 选账号点「登录」：后端走 CAS（AES 加密账号密码 + 表单 + 302）拿到 service ticket，
-  立刻用检测到的浏览器打开 ticket URL；成功后刷新该账号的「上次登录」时间。
+- 选账号点「登录」：Chrome + 插件可用时完整登录并同步全部 cookie（§7）；否则回退到
+  CAS ticket 方式。成功后刷新该账号的「上次登录」时间。
 - 登录按钮是分体按钮：左半边用系统默认浏览器打开，右半边菜单选探测到的浏览器；探测不到具体浏览器时默认浏览器仍可用。
 - 失败可见：账号密码错误、CAS 不可达（VPN 未连）、CAS 页面结构变化、浏览器打开失败。
 
@@ -40,7 +41,7 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
   加 360 只需在 `browser_ext` 增加探测和打开）。
 - 不做自动登录/记住上次账号的静默登录。
 
-## 3. 登录流程
+## 3. 回退登录流程（ticket）
 
 ```text
 用户点账号「登录」
@@ -102,7 +103,7 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 | `oa_accounts()` | 账号列表（无密码） |
 | `oa_account_save(input)` | 新增（无 id）或编辑（有 id）；返回最新列表 |
 | `oa_account_delete(id)` | 删除；返回最新列表 |
-| `oa_login(account_id, browser_id)` | 登录拿 ticket → 打开浏览器；`browser_id = "default"` 走系统默认浏览器，否则按探测结果打开；返回 `{browser, opened, open_error}` |
+| `oa_login(account_id, browser_id)` | Chrome + 插件可用时完整登录并同步 cookie；否则回退 ticket；`browser_id = "default"` 先解析系统默认浏览器（macOS LaunchServices；Windows 待接），否则按探测结果；返回 `{browser, opened, open_error, mode, synced, sync_error}` |
 
 `oa_login` 是 async；请求失败/超时/证书错误都带上下文。成功后在打开浏览器之后更新
 `last_login_at`（不阻塞打开）。
@@ -147,6 +148,8 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 - 密码只存在加密文件和后端内存；前端列表、日志、错误文本里都不出现。
 - 不记录 ticket URL、CAS 表单字段、cookie；只记录 HTTP 状态与阶段名。
 - ticket 只交给浏览器，不落盘、不回传前端。
+- 完整登录收集的 cookie 只在内存里经一次性 loopback 交给扩展，不落盘、不写日志；扩展只收
+  cookie，不收账号密码。
 - 校验 ticket URL 的 host 必须是 `oa.risencn.com`，避免把 CAS 返回的任意地址当命令打开。
 - 账号文件是用户隐私数据，必须走 `crypto::encrypt_str` 信封；不走明文、不走插件存储。
 - 登录失败不做自动重试，避免触发 CAS 风控；用户点一次登录只发一次 `doLogin` + 一次表单 POST。
@@ -189,3 +192,59 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
    但不要把这段逻辑外传或写进日志。
 4. 360 浏览器下一期接入 `browser_ext`；ticket 方案与浏览器无关，只需补探测与打开。
 5. 自动登录/静默续期不做；每次点登录都重新走 CAS。
+
+## 11. 完整 cookie 同步（Chrome + Risen OA 插件）
+
+> 2026-12-02 追加。§3 的 ticket 流程保留为回退路径；Chrome 且插件已加载时走本节。
+
+### 11.1 问题
+
+只把 `/typt` 的 service ticket 交给浏览器时，浏览器只有 `/typt` 的 cookie。项目管理系统
+（`/rsprj`）和 CAS 全局会话的 cookie 是 Node 登录流程里的 `loginV3` / `loginV4` 两段
+302 交换建立的，只存在于应用的 HTTP jar 里；点项目管理系统会因缺 `/rsprj` 会话被 CAS
+重定向回登录页。
+
+### 11.2 流程
+
+```text
+用户点登录
+  ├─ 解析浏览器：default → 系统默认（macOS LaunchServices）
+  ├─ Chrome 且插件已加载 → 完整登录
+  │    ├─ check_login + GET/POST /cas/login → 302 ticket
+  │    ├─ 跟随 ticket → /typt，解析 data:{uuid:"..."}
+  │    ├─ GET oa:90 /risen/email/account/findCountById.do?uuid=...
+  │    ├─ GET /rsprj/api
+  │    ├─ jar 导出所有 cookie（域/路径/secure/httpOnly/expiry/sameSite）
+  │    ├─ 启动 127.0.0.1 随机端口的一次性服务（uuid token，15 秒退出）
+  │    ├─ 打开 chrome-extension://<id>/tabs/bridge.html?port&token&target
+  │    ├─ 扩展取 cookie，逐条 chrome.cookies.set，POST /done
+  │    └─ 扩展 window.location.replace(OA_SERVICE)
+  └─ 其它浏览器 / 插件未加载 → §3 ticket 回退
+```
+
+### 11.3 扩展边界
+
+- 扩展只新增一个 `tabs/bridge.tsx` 页面和 `cookies` 权限；
+- 扩展不接收账号密码，不包含 CAS / AES / `loginV3` / `loginV4` 代码；
+- 目标地址只允许 `https://oa.risencn.com:9508/`，防止被当成任意跳转器；
+- 写失败时 `POST /failed?error=...`，应用把原因带回前端。
+
+### 11.4 安全
+
+- 只监听 `127.0.0.1`，随机端口，token 一次性、15 秒后服务退出；
+- cookie 只在内存，不落盘、不写日志；应用日志只记条数与阶段；
+- 扩展 ID 由托管目录绝对路径的 SHA-256 前 16 字节映射 a-p 得到（Chrome 未打包扩展规则）；
+- 账号密码仍只在 Rust 应用里使用；扩展解包只能看到 `chrome.cookies.set`。
+
+### 11.5 回退与限制
+
+- 非 Chrome、插件未加载、插件 0.0.1（无 bridge 页）→ ticket 回退，toast 明确提示项目管理系统可能需重新登录；
+- 0.0.2 新增 `cookies` 权限；从 0.0.1 升级的机器如果 Chrome 未应用新权限，需要重启 Chrome；
+- Windows 的扩展 ID 路径格式与默认浏览器识别待实机验证（`TODO(platform-verify:windows)`）。
+
+### 11.6 验证
+
+- `cargo test --lib`：cookie jar、扩展 ID、uuid 解析、mock CAS ticket 全绿；
+- macOS 实机：默认 Chrome + 0.0.2 插件 → 点登录 → 日志 `cookie 收集完成: 7 条`、`cookie 同步: 成功`；
+  浏览器落在 OA 首页；直接打开 `/rsprj/web/` 得到「瑞成项目管理平台」而不是 CAS 登录页。
+- 失败路径：插件未加载 / 旧版插件 → 回退 ticket，toast 提示。

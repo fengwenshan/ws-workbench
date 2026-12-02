@@ -111,7 +111,47 @@ pub(crate) fn editor_bundle(id: &str) -> Option<PathBuf> {
         .and_then(mac_bundle_path)
 }
 
+/// LaunchServices 里默认 http/https 处理器的 bundle id → 本应用的浏览器 id。
+fn browser_id_for_bundle(bundle: &str) -> Option<&'static str> {
+    match bundle {
+        "com.google.chrome" => Some("chrome"),
+        "com.microsoft.edgemac" => Some("edge"),
+        "com.apple.safari" => Some("safari"),
+        "org.mozilla.firefox" => Some("firefox"),
+        "company.thebrowser.Browser" => Some("arc"),
+        "com.brave.Browser" => Some("brave"),
+        _ => None,
+    }
+}
+
+/// 从 LaunchServices 的 secure plist 读默认浏览器；读不到就返回 None。
+fn default_browser_id() -> Option<&'static str> {
+    let home = std::env::var_os("HOME")?;
+    let path = PathBuf::from(home)
+        .join("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
+    let value = plist::Value::from_file(path).ok()?;
+    let handlers = value.as_dictionary()?.get("LSHandlers")?.as_array()?;
+    for scheme in ["https", "http"] {
+        for handler in handlers {
+            let Some(dict) = handler.as_dictionary() else {
+                continue;
+            };
+            if dict.get("LSHandlerURLScheme").and_then(|v| v.as_string()) != Some(scheme) {
+                continue;
+            }
+            let Some(bundle) = dict.get("LSHandlerRoleAll").and_then(|v| v.as_string()) else {
+                continue;
+            };
+            if let Some(id) = browser_id_for_bundle(bundle) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 pub fn browsers() -> Vec<InstalledApp> {
+    let default_id = default_browser_id();
     BROWSER_CATALOG
         .iter()
         .filter_map(|spec| {
@@ -125,7 +165,7 @@ pub fn browsers() -> Vec<InstalledApp> {
                 spec.name,
                 program,
                 mac_icon(&bundle),
-                false,
+                default_id == Some(spec.id),
                 spec.supports_extensions,
             ))
         })
@@ -212,6 +252,14 @@ pub(crate) fn mac_icon(bundle: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_launch_services_bundle_ids() {
+        assert_eq!(browser_id_for_bundle("com.google.chrome"), Some("chrome"));
+        assert_eq!(browser_id_for_bundle("com.apple.safari"), Some("safari"));
+        assert_eq!(browser_id_for_bundle("org.mozilla.firefox"), Some("firefox"));
+        assert_eq!(browser_id_for_bundle("unknown.browser"), None);
+    }
 
     #[test]
     fn mac_scan_lists_installed_apps_with_valid_icons() {

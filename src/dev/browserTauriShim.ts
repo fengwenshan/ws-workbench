@@ -243,6 +243,9 @@ export function installBrowserTauriShim(): void {
       browser: browsers[0],
       opened: true,
       open_error: null,
+      mode: 'cookies',
+      synced: true,
+      sync_error: null,
     }),
     resource_list: () => [
       {

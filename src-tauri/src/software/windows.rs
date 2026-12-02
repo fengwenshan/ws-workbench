@@ -212,6 +212,7 @@ pub fn browsers() -> Vec<InstalledApp> {
         .into_iter()
         .map(|(id, name, program, supports_extensions)| {
             let icon = icons.get(&program).cloned();
+            // TODO(platform-verify:windows): 默认浏览器 https UserChoice 尚未映射到 is_default，default 登录会回退 ticket；验证步骤：Windows 设 Chrome 为默认后点登录，期望走 cookies 桥；期望：/rsprj/web/ 不跳登录页。
             InstalledApp::new(id, name, program, icon, false, supports_extensions)
         })
         .collect()

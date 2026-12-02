@@ -51,6 +51,11 @@ tauri-plugin-process = "2.3.1"
 # updater 插件关掉了 reqwest 的默认特性，改用 rustls 的 no-provider，
 # 运行时必须由我们自己装 ring provider（见 updates::ensure_crypto_provider），
 # 否则构建 HTTP 客户端会 panic；版本和特性都跟插件保持一致，避免拉第二份实现。
+cookie_store = "0.22"
+cookie = "0.18"
+sha2 = "0.10"
+dunce = "1"
+url = "2"
 reqwest = { version = "0.13", default-features = false, features = ["stream", "cookies", "form", "query"] }
 # Risen OA 登录：CAS 表单里的账号密码是 AES-ECB/PKCS7 加密的（与 OA 现有客户端一致）
 aes = "0.8"

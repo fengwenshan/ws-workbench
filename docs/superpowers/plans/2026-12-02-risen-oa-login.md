@@ -74,3 +74,15 @@
 - [x] `pnpm build`、`cargo test --lib` 绿。
 - [ ] macOS 实机：添加账号 → 登录 → Chrome 落在 OA 首页且已登录 → 上次登录刷新。
 - [x] 失败路径：错误密码（实机验证「用户名或者密码错误」）；断开 VPN / 浏览器打开失败待补测。
+
+## Task 6: Chrome 完整 cookie 同步
+
+- [x] `oa/cookies.rs`：`CapturingJar` 实现 reqwest CookieStore，`snapshot()` 导出域/路径/属性；单测覆盖 host-only / Domain / SameSite / path 匹配。
+- [x] `oa/login.rs`：完整 CAS → ticket → uuid → `loginV3`（oa:90）→ `loginV4`（`/rsprj/api`），共 7 条 cookie；保留 ticket 回退。
+- [x] `oa/bridge.rs`：127.0.0.1 随机端口 + 一次性 token 服务，`/cookies` 下发、`/done` / `/failed` 确认；扩展 ID 按路径 SHA-256 计算。
+- [x] `commands/oa.rs`：Chrome + 插件已加载走 cookie 同步；其它回退 ticket；`mode / synced / sync_error` 返回前端。
+- [x] `software/macos.rs`：从 LaunchServices 识别默认浏览器，`default` 能解析到 Chrome。
+- [x] 扩展 `risen-oa-chrome`：`cookies` 权限 + `127.0.0.1` host 权限 + `tabs/bridge.tsx`；版本 0.0.2。
+- [x] 实机：默认 Chrome + 0.0.2 插件 → 登录日志 `cookie 收集完成: 7 条`、`cookie 同步: 成功`；OA 首页打开；`/rsprj/web/` 显示「瑞成项目管理平台」。
+- [x] `pnpm build`、`cargo test --lib` 绿。
+- [ ] Windows：扩展 ID、默认浏览器、完整登录实机验证（`TODO(platform-verify:windows)`）。

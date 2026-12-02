@@ -106,10 +106,20 @@ async function doLogin(account: OaAccount, browserId: string) {
   loggingId.value = account.id
   try {
     const result = await loginOa(account.id, browserId)
-    if (result.opened) {
-      message.success(`已在 ${result.browser.name} 打开 Risen OA`)
-    } else {
+    if (!result.opened) {
       message.warning(result.open_error || '登录完成，但浏览器没有打开')
+    } else if (result.mode === 'cookies' && result.synced) {
+      message.success(`已在 ${result.browser.name} 登录并同步 OA 登录状态`)
+    } else if (result.mode === 'cookies') {
+      message.warning(
+        result.sync_error
+          ? `插件写入登录状态失败: ${result.sync_error}`
+          : '已打开 OA，但没等到插件同步登录状态；请确认插件已更新并加载',
+      )
+    } else {
+      message.warning(
+        `已用 ${result.browser.name} 打开 OA；完整登录需要 Chrome + Risen OA 插件，项目管理系统可能需要重新登录`,
+      )
     }
     await load()
   } catch (err) {
