@@ -47,6 +47,7 @@ pub async fn oa_login(
             PathBuf::new(),
             None,
             false,
+            false,
         )
     } else {
         crate::browser_ext::detect_browsers(true)

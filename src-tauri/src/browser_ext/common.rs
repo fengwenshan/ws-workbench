@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
-
 /// 资源 id，同时是托管目录名
 pub const EXT_ID: &str = "risen-oa-chrome";
 /// Gitee `dist` 分支上的固定包名
@@ -22,38 +20,6 @@ const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PREFS_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ICON_BYTES: u64 = 256 * 1024;
-
-/// 探测到的一个浏览器。
-#[derive(Debug, Clone, Serialize)]
-pub struct BrowserInfo {
-    pub id: String,
-    pub name: String,
-    /// `data:image/png;base64,...`
-    pub icon: Option<String>,
-    /// 可执行文件；不发给前端
-    #[serde(skip)]
-    pub program: PathBuf,
-    /// 是否支持加载 Chrome 扩展（目前只有 Chrome；Safari/Firefox 只用于登录打开）
-    pub supports_extensions: bool,
-}
-
-impl BrowserInfo {
-    pub fn new(
-        id: &str,
-        name: &str,
-        program: PathBuf,
-        icon: Option<String>,
-        supports_extensions: bool,
-    ) -> Self {
-        Self {
-            id: id.to_string(),
-            name: name.to_string(),
-            icon,
-            program,
-            supports_extensions,
-        }
-    }
-}
 
 /// 扩展卡的本地状态（`installed` 只代表已下载，`loaded_in` 才是浏览器里真的加载了）。
 #[derive(Debug, Clone)]
@@ -510,7 +476,7 @@ pub fn profile_contains_path(roots: &[PathBuf], managed: &Path, case_insensitive
 /// 组装扩展状态；`is_loaded(browser_id, managed_dir)` 由平台层提供。
 pub fn extension_status(
     data_dir: &Path,
-    browsers: &[BrowserInfo],
+    browsers: &[crate::software::InstalledApp],
     force: bool,
     is_loaded: &dyn Fn(&str, &Path) -> bool,
 ) -> ExtensionStatus {

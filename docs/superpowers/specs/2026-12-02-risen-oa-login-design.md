@@ -89,7 +89,10 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 - `src-tauri/src/oa/accounts.rs`：账号读写、校验、合并、加密落盘。
 - `src-tauri/src/oa/login.rs`：AES、CAS 表单解析、`checkLogin`、拿 ticket；纯逻辑可单测。
 - `src-tauri/src/commands/oa.rs`：命令层。
-- `src-tauri/src/browser_ext/`：新增 `open_url(browser_id, url)`（macOS / Windows 各实现）。
+- `src-tauri/src/software/`：本机软件探测，`editors()` 给打开方式、`browsers()` 给登录/扩展；
+  macOS / Windows 各自实现路径、图标与 `.cmd` 解析。
+- `src-tauri/src/browser_ext/`：按浏览器打开地址（`open_url`）与 Chrome profile 加载检测；
+  浏览器列表本身来自 `software::browsers()`。
 
 ### 5.2 命令
 

@@ -20,7 +20,7 @@ mod lanshare;
 pub(crate) mod resources;
 // Risen OA 多账号登录
 mod oa;
-// `pub(crate)`：cleaner 模块要复用 openwith 里的图标提取（mac_icon / windows_icons）
+// `pub(crate)`：openwith 只保留启动；图标提取已抽到 software
 pub(crate) mod openwith;
 mod project;
 mod quick;

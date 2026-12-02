@@ -11,6 +11,7 @@ mod util;
 mod commands;
 mod browser_ext;
 mod oa;
+mod software;
 mod cleaner;
 /// 剪贴板历史（macOS / Windows）
 mod clipboard;

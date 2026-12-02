@@ -13,9 +13,10 @@ mod windows;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 compile_error!("浏览器插件目前只实现 macOS 与 Windows");
 
-pub use common::{
-    ensure_latest, extension_status, managed_dir, uninstall, BrowserInfo, ExtensionStatus, EXT_ID,
-};
+pub use common::{ensure_latest, extension_status, managed_dir, uninstall, ExtensionStatus, EXT_ID};
+pub use crate::software::InstalledApp as BrowserInfo;
+
+use crate::software::InstalledApp;
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -24,7 +25,7 @@ use std::sync::Mutex;
 pub const DEFAULT_BROWSER_ID: &str = "default";
 
 /// 浏览器探测要起 `sips` / PowerShell 取图标，结果进程内缓存。
-static CACHE: Mutex<Option<Vec<BrowserInfo>>> = Mutex::new(None);
+static CACHE: Mutex<Option<Vec<InstalledApp>>> = Mutex::new(None);
 
 /// 探测本机浏览器；`force=true` 忽略缓存（资源卡「重新检测」）。
 pub fn detect_browsers(force: bool) -> Vec<BrowserInfo> {
@@ -35,22 +36,11 @@ pub fn detect_browsers(force: bool) -> Vec<BrowserInfo> {
             }
         }
     }
-    let browsers = platform_detect();
+    let browsers = crate::software::browsers();
     if let Ok(mut cache) = CACHE.lock() {
         *cache = Some(browsers.clone());
     }
     browsers
-}
-
-fn platform_detect() -> Vec<BrowserInfo> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::detect()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        windows::detect()
-    }
 }
 
 /// 拉起某个浏览器的扩展管理页（目前只有 Chrome 实现了）。

@@ -225,7 +225,7 @@ pub fn list_apps(emit: &(dyn Fn(CleanerProgress) + Sync)) -> Result<Vec<Installe
         .into_iter()
         .collect();
     let refs: Vec<&Path> = unique.iter().map(|path| path.as_path()).collect();
-    let icon_map = crate::commands::openwith::windows_icons(&refs);
+    let icon_map = crate::software::windows_icons(&refs);
 
     emit(CleanerProgress::new(
         "list_apps",

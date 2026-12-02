@@ -126,7 +126,9 @@ sha256:   9da952b04152d4677778c295d354fdced9c3463295975a3a9535ffcfad7df102
 
 ### 7.1 模块边界
 
-- `src-tauri/src/browser_ext/mod.rs`：门面，按平台再导出，只做分发。
+- `src-tauri/src/software/`：`browsers()` 统一探测 Chrome / Edge / Safari / Firefox / Arc / Brave
+  与图标；macOS / Windows 各自实现。
+- `src-tauri/src/browser_ext/mod.rs`：门面，按平台再导出，只做分发；浏览器列表来自 `software::browsers()`。
 - `src-tauri/src/browser_ext/common.rs`：`BrowserInfo`、build-info 解析、远端查询 / 下载、
   zip 校验解压、目录布局、本地状态、图标读取、加载检测（给定 profile 根目录）、浏览器探测缓存；
   不出现 `target_os` 分支。

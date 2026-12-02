@@ -405,7 +405,7 @@ pub fn app_meta(paths: Vec<String>) -> std::collections::HashMap<String, PopupAp
         let refs: Vec<std::path::PathBuf> =
             missing.iter().map(std::path::PathBuf::from).collect();
         let borrowed: Vec<&std::path::Path> = refs.iter().map(|path| path.as_path()).collect();
-        let found = crate::commands::openwith::windows_app_meta(&borrowed);
+        let found = crate::software::windows_app_meta(&borrowed);
         let mut cache = APP_META_CACHE
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
