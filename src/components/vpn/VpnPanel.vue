@@ -169,6 +169,22 @@ function isOaProfile(profile: VpnProfile) {
   return profile.server.trim().toLowerCase() === OA_VPN_SERVER
 }
 
+type OaAccountsHandle = { openAdd: () => void }
+const oaAccountRefs = new Map<string, OaAccountsHandle>()
+
+function setOaAccountsRef(profileId: string, el: unknown) {
+  const handle = el as OaAccountsHandle | null
+  if (handle && typeof handle.openAdd === 'function') {
+    oaAccountRefs.set(profileId, handle)
+  } else {
+    oaAccountRefs.delete(profileId)
+  }
+}
+
+function addOaAccount(profileId: string) {
+  oaAccountRefs.get(profileId)?.openAdd()
+}
+
 /** 提示属于正在生效的那条隧道，不能挂在另一份未连接的配置下面 */
 const showWarnings = computed(
   () => selectedOwnsTunnel.value && warnings.value.length > 0 && !warningsDismissed.value,
@@ -571,8 +587,24 @@ watch(
                 {{ profile.name }}
                 <em v-if="vpn.sharesTunnel(profile.id)" class="item-shared">共用通道</em>
               </span>
-              <span class="item-sub" :class="{ mono: profile.server }">{{ profile.server || '未填写服务器' }}</span>
+              <span
+                class="item-sub"
+                :class="{ mono: profile.server }"
+                :title="profile.server || '未填写服务器'"
+              >{{ profile.server || '未填写服务器' }}</span>
             </div>
+            <button
+              v-if="isOaProfile(profile)"
+              class="item-oa-add"
+              type="button"
+              title="添加 OA 账号"
+              aria-label="添加 OA 账号"
+              @click.stop="addOaAccount(profile.id)"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
             <button
               class="item-edit"
               type="button"
@@ -588,7 +620,10 @@ watch(
               </svg>
             </button>
             </div>
-            <OaAccounts v-if="isOaProfile(profile)" />
+            <OaAccounts
+              v-if="isOaProfile(profile)"
+              :ref="(el) => setOaAccountsRef(profile.id, el)"
+            />
           </div>
           </template>
           <div v-if="vpn.profiles.length === 0" class="list-empty">
@@ -1077,7 +1112,7 @@ watch(
 .item-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   padding: 8px 8px 8px 12px;
 }
 .list-item:hover {
@@ -1147,8 +1182,8 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: none;
   border-radius: 6px;
@@ -1175,6 +1210,35 @@ watch(
 .item-edit:disabled {
   opacity: 0;
   cursor: not-allowed;
+}
+.item-oa-add {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+.item-oa-add svg {
+  width: 14px;
+  height: 14px;
+}
+.list-item:hover .item-oa-add,
+.list-item.active .item-oa-add,
+.item-oa-add:focus-visible {
+  opacity: 1;
+}
+.item-oa-add:hover {
+  background: var(--primary-soft);
+  color: var(--primary);
 }
 .list-empty {
   padding: 20px 8px;

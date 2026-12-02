@@ -58,6 +58,8 @@ function onSaved(list: OaAccount[]) {
   accounts.value = list
 }
 
+defineExpose({ openAdd })
+
 function initial(account: OaAccount) {
   return (account.label || account.username).trim().slice(0, 1).toUpperCase()
 }
@@ -119,26 +121,14 @@ async function doLogin(account: OaAccount, browserId: string) {
 </script>
 
 <template>
-  <div class="oa-sublist">
+  <div v-if="accounts.length > 0 || loadError" class="oa-sublist">
     <div class="oa-sub-head">
       <span class="oa-sub-title">OA 账号</span>
-      <Button
-        size="small"
-        type="text"
-        class="oa-add"
-        aria-label="添加 OA 账号"
-        @click="openAdd"
-      >+</Button>
     </div>
 
-    <p v-if="loading && accounts.length === 0" class="oa-hint">读取中…</p>
-    <p v-else-if="loadError" class="oa-hint is-error">
+    <p v-if="loadError" class="oa-hint is-error">
       读取失败：{{ loadError }}
       <button class="oa-link" @click="load">重试</button>
-    </p>
-    <p v-else-if="accounts.length === 0" class="oa-hint">
-      还没有账号
-      <button class="oa-link" @click="openAdd">添加</button>
     </p>
 
     <div v-else class="oa-rows">
@@ -188,13 +178,14 @@ async function doLogin(account: OaAccount, browserId: string) {
       </div>
     </div>
 
-    <OaAccountModal
-      :open="modalOpen"
-      :account="editing"
-      @close="modalOpen = false"
-      @saved="onSaved"
-    />
   </div>
+
+  <OaAccountModal
+    :open="modalOpen"
+    :account="editing"
+    @close="modalOpen = false"
+    @saved="onSaved"
+  />
 </template>
 
 <style scoped>
@@ -217,16 +208,6 @@ async function doLogin(account: OaAccount, browserId: string) {
 
 .oa-sub-title {
   font-size: 12px;
-  color: var(--text-muted);
-}
-
-.oa-add {
-  width: 20px;
-  min-width: 20px;
-  height: 20px;
-  padding: 0;
-  font-size: 16px;
-  line-height: 1;
   color: var(--text-muted);
 }
 
