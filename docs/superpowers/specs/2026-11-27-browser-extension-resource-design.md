@@ -161,9 +161,10 @@ pub struct BrowserInfo {
   Safari / Firefox 不会出现在「安装到浏览器」里。
 - `id` 稳定，后续加 360 时只追加 `"360se"` / `"360chrome"`，前端按 `id` 取引导文案。
 - 一个都没探测到：`resource_list` 不返回该资源行，界面整卡隐藏。
-- 隐藏插件：本机没有 server 为 `vpn.risencn.com:1218` 的 VPN 配置时，前端也不渲染该行
-  （`oaVpnConfigured` 由 `config.vpn_profiles` 推导）；添加配置后立即出现，VPN 连接状态不影响。
-  后端仍会返回该行，隐藏只是界面层，不影响直接调用安装命令。
+- 隐藏插件：本机没有 server 为 `vpn.risencn.com:1218` 的 VPN 配置、且插件未下载时，前端不渲染该行
+  （`oaVpnConfigured` 由 `config.vpn_profiles` 推导，`installed` 由资源状态给出）。
+  已下载 / 已安装过的插件即使删掉 VPN 配置也保留卡片（方便更新 / 卸载）；卸载后且没有这份配置才隐藏。
+  添加配置后立即出现，VPN 连接状态不影响。后端仍会返回该行，隐藏只是界面层，不影响直接调用安装命令。
 
 ### 7.3 数据模型
 

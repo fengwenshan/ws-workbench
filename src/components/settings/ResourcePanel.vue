@@ -27,9 +27,11 @@ const emit = defineEmits<{
 
 const resources = ref<ResourceStatus[]>([]);
 const visibleResources = computed(() =>
-  resources.value.filter(
-    (resource) => resource.kind !== "chrome-extension" || props.oaVpnConfigured,
-  ),
+  resources.value.filter((resource) => {
+    if (resource.kind !== "chrome-extension") return true;
+    // 没有 OA VPN 配置时默认隐藏；已经装过 / 正在装的插件保留，别让人找不到卸载入口
+    return props.oaVpnConfigured || resource.installed;
+  }),
 );
 const browsers = ref<BrowserInfo[]>([]);
 const loading = ref(false);
