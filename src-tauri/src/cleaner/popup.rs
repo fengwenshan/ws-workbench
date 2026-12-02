@@ -226,6 +226,16 @@ impl WindowFeatures {
         clean_text(&self.title, 120)
     }
 
+    /// 是否有用户能看见、能点的面积。
+    ///
+    /// 0×0 / 单边为 0 的窗口是消息窗口、隐藏辅助窗口那类脚手架。关掉它们不会
+    /// 「关掉一个弹窗」，只会让宿主程序的窗口 API 失灵：tao 的事件循环消息窗口
+    /// 一被 WM_CLOSE，宿主进程的拖动标题栏、最大化、托盘取矩形就全都报
+    /// `failed to send message to the webview`。
+    pub fn is_visible_area(&self) -> bool {
+        self.width > 0 && self.height > 0
+    }
+
     /// 是否可以当「主窗口」候选：无 owner、非工具窗口、有标题、面积够大。
     ///
     /// 每个进程只保护面积最大的那个，避免把应用自己的主界面给拦掉；托盘类
@@ -476,9 +486,15 @@ const PROTECTED_PROCESSES: [&str; 22] = [
     "ws-workbench.exe",
 ];
 
-/// 永远不自动处理的窗口类：桌面 / 任务栏 / 托盘 / 开始菜单等外壳窗口。
+/// 永远不自动处理的窗口类：桌面 / 任务栏 / 托盘 / 开始菜单等外壳窗口，
+/// 以及「辅助窗口」——不可见、零尺寸、只用来收消息的窗口。
+///
+/// 最后三个是 Tauri 生态的脚手架窗口：`tao thread event target` 是事件循环
+/// 用来跨线程发消息的消息窗口，另外两个是托盘与全局快捷键插件的消息窗口。
+/// 它们 0×0、不可见、无标题，看着像弹窗，但一关掉宿主进程的窗口 API 就全废
+/// （拖动标题栏、最大化、托盘取图标矩形都会报 failed to send message to the webview）。
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-const PROTECTED_CLASSES: [&str; 8] = [
+const PROTECTED_CLASSES: [&str; 11] = [
     "progman",
     "workerw",
     "shell_traywnd",
@@ -487,6 +503,9 @@ const PROTECTED_CLASSES: [&str; 8] = [
     "trayclockwclass",
     "tasklistthumbbar",
     "windows.ui.core.corewindow",
+    "tao thread event target",
+    "tray_icon_app",
+    "global_hotkey_app",
 ];
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -498,6 +517,9 @@ fn is_protected_process(process: &str) -> bool {
     {
         return true;
     }
+    if is_own_app_process(&lower) {
+        return true;
+    }
     // 本应用自己的进程名可能带平台后缀（ws-workbench-dev.exe），按当前 exe 名再兜一层
     std::env::current_exe()
         .ok()
@@ -506,6 +528,20 @@ fn is_protected_process(process: &str) -> bool {
                 .map(|name| name.to_string_lossy().to_ascii_lowercase())
         })
         .is_some_and(|own| own == lower)
+}
+
+/// 是不是本产品家族的进程（`ws-workbench.exe` / `ws-workbench-dev.exe` / 以后其它变体）。
+///
+/// 只保护自己那一个 exe 名是不够的：装好的发布版开着弹窗拦截时，会把开发版
+/// 的事件循环消息窗口当成弹窗关掉，开发版的标题栏随即拖不动、托盘面板也定位不了。
+/// 同一个产品的不同构建互相之间绝不能动手。
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_own_app_process(process: &str) -> bool {
+    let stem = process
+        .strip_suffix(".exe")
+        .unwrap_or(process)
+        .to_ascii_lowercase();
+    stem == "ws-workbench" || stem.starts_with("ws-workbench-")
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -537,6 +573,11 @@ pub fn should_intercept(
 ) -> InterceptPlan {
     if !settings.smart {
         return InterceptPlan::Skip("智能拦截未开启");
+    }
+    // 零尺寸窗口用户根本看不见（tao 的事件循环消息窗口就是 0×0），
+    // 关掉它只会毁掉别的程序的窗口 API，不可能是用户想关的弹窗
+    if !features.is_visible_area() {
+        return InterceptPlan::Skip("零尺寸窗口");
     }
     if score < settings.min_score {
         return InterceptPlan::Skip("可疑分未达阈值");
@@ -1368,7 +1409,10 @@ pub fn windows() -> Vec<PopupWindow> {
                 score: score_reasons.0,
                 reasons: score_reasons.1,
                 main: features.is_main,
-                blockable: !protected && !ignored_process && !features.is_main,
+                blockable: !protected
+                    && !ignored_process
+                    && !features.is_main
+                    && features.is_visible_area(),
                 ignored: ignored_process,
                 ruled: rules.iter().any(|rule| {
                     rule_matches(rule, &features.process, &features.class_name, &features.title)
@@ -1692,6 +1736,12 @@ mod imp {
                     for (features, handle) in windows {
                         // 应用主窗口永远不动：即便规则是 scope=app / 类名恰好相同
                         if features.is_main {
+                            continue;
+                        }
+                        // 零尺寸的辅助窗口（事件循环消息窗 / 托盘消息窗）不碰：
+                        // 用户看不见，关掉只会毁掉宿主程序的窗口 API。规则也一样，
+                        // 因为「关一个看不见的窗口」不可能是用户的意图。
+                        if !features.is_visible_area() {
                             continue;
                         }
                         if is_protected_process(&features.process)
@@ -2243,6 +2293,10 @@ mod tests {
         features
     }
 
+    fn reasons_for_gate() -> Vec<String> {
+        vec!["无标题无图标".into(), "工具窗口且不可激活".into()]
+    }
+
     fn intercept_settings() -> PopupSettings {
         PopupSettings {
             enabled: true,
@@ -2315,8 +2369,64 @@ mod tests {
     }
 
     #[test]
-    fn gate_protects_system_processes_and_shell_classes() {
+    fn gate_skips_zero_size_helper_windows() {
         let mut features = features_for_gate();
+        features.width = 0;
+        features.height = 0;
+        // 分数/原因都够也不许动：tao 的事件循环消息窗口就是这种 0×0 窗口
+        assert_eq!(
+            should_intercept(&features, 30, &reasons_for_gate(), &intercept_settings(), &[], 0),
+            InterceptPlan::Skip("零尺寸窗口")
+        );
+
+        // 只缺一边也不行
+        let mut thin = features_for_gate();
+        thin.width = 480;
+        thin.height = 0;
+        assert_eq!(
+            should_intercept(&thin, 30, &reasons_for_gate(), &intercept_settings(), &[], 0),
+            InterceptPlan::Skip("零尺寸窗口")
+        );
+
+        // 有面积就恢复成可拦截
+        let normal = features_for_gate();
+        assert_eq!(
+            should_intercept(&normal, 30, &reasons_for_gate(), &intercept_settings(), &[], 0),
+            InterceptPlan::Intercept("close")
+        );
+    }
+
+    #[test]
+    fn own_app_builds_never_touch_each_other() {
+        // 发布版开着弹窗拦截时会扫到开发版的事件循环消息窗口，必须整个家族都保护
+        for name in [
+            "ws-workbench.exe",
+            "ws-workbench-dev.exe",
+            "WS-WORKBENCH-DEV.EXE",
+            "ws-workbench-uninstall.exe",
+        ] {
+            assert!(is_protected_process(name), "{name} 应该受保护");
+        }
+        for name in ["notepad.exe", "wsworkbench.exe", "some-ws-workbench.exe"] {
+            assert!(!is_protected_process(name), "{name} 不该受保护");
+        }
+    }
+
+    #[test]
+    fn helper_window_classes_are_protected() {
+        for class_name in [
+            "Tao Thread Event Target",
+            "tray_icon_app",
+            "global_hotkey_app",
+            "Shell_TrayWnd",
+        ] {
+            assert!(is_protected_class(class_name), "{class_name} 应该受保护");
+        }
+        assert!(!is_protected_class("AdvertPopupWnd"));
+    }
+
+    #[test]
+    fn gate_protects_system_processes_and_shell_classes() {        let mut features = features_for_gate();
         let (_, reasons) = score_window(&features);
 
         features.process = "explorer.exe".into();
