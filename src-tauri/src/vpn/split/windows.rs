@@ -219,8 +219,12 @@ pub(super) fn resolve_loop(
 }
 
 /// 第一轮补扫最多等多久就先置就绪。
+///
+/// 600 毫秒：第 0 轮的首批地址来自原生缓存直查（毫秒级），而第 1 轮是后台那条
+/// PowerShell 全表扫描（实机约 1 秒）。等它跑完再弹通知，等于让用户为一圈后台
+/// 补扫多等 1 秒；先置就绪，补扫结果照样会随后补注入（最多晚几百毫秒）。
 #[cfg(target_os = "windows")]
-const READY_ESCAPE_AFTER: std::time::Duration = std::time::Duration::from_millis(1200);
+const READY_ESCAPE_AFTER: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// 兜底：第一轮补扫没在 [`READY_ESCAPE_AFTER`] 内跑完，就先按已注入的地址置就绪。
 ///
@@ -432,8 +436,99 @@ pub(super) fn scan_cache_then_flush(
     ))
 }
 
-/// 缓存条目 → 「该进隧道的地址」，顺手记下子域名（两条路径共用）。
+// `dnsapi.dll` 的两个函数：只声明用得到的两个，不引 `windows` crate 的 Dns 模块。
+//
+// 为什么不用 crate 的绑定：打开 `Win32_NetworkManagement_Dns` feature 后，单测
+// 二进制在启动阶段就 `STATUS_ENTRYPOINT_NOT_FOUND`（加载器解析导入表失败，整份
+// 测试都跑不起来），为此只在这里手写两个声明，导入表里就只有这两个导出。
 #[cfg(target_os = "windows")]
+#[link(name = "dnsapi")]
+extern "system" {
+    fn DnsQuery_W(
+        name: *const u16,
+        wtype: u16,
+        options: u32,
+        extra: *const std::ffi::c_void,
+        results: *mut *mut DnsRecord,
+        reserved: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn DnsFree(records: *const std::ffi::c_void, free_type: i32);
+}
+
+/// `DNS_RECORD` 的前半段（x64：`Data` 之前固定 32 字节）。
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct DnsRecord {
+    next: *mut DnsRecord,
+    name: *mut u8,
+    wtype: u16,
+    wlength: u16,
+    flags: u32,
+    ttl: u32,
+    reserved: u32,
+    /// 联合体：A 记录时头 4 字节就是地址
+    data: DnsRecordData,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DnsRecordData {
+    a_ip: u32,
+}
+
+#[cfg(target_os = "windows")]
+const DNS_TYPE_A: u16 = 1;
+/// 只查本地缓存，不向服务器发查询（文档化的 `DNS_QUERY_NO_WIRE_QUERY`）
+#[cfg(target_os = "windows")]
+const DNS_QUERY_NO_WIRE_QUERY: u32 = 0x0000_0010;
+/// 不走 NetBIOS 名字解析
+#[cfg(target_os = "windows")]
+const DNS_QUERY_NO_NETBT: u32 = 0x0000_0080;
+#[cfg(target_os = "windows")]
+const DNS_FREE_TYPE_RECORD_LIST: i32 = 1;
+
+/// 从系统 DNS 缓存里读一个名字的 A 记录，**不发网络查询**。
+///
+/// `DNS_QUERY_NO_WIRE_QUERY` 是文档化的标志（「只用本地缓存」），名字不在缓存里时
+/// 直接返回 `DNS_ERROR_RCODE_NAME_ERROR`，所以既不会拖慢连接也不会误触发查询。
+///
+/// 用来替掉布线时那次 `Get-DnsClientCache` 全表导出：那个 PowerShell 实机 1 秒，
+/// 而这里按名字查已知子域是毫秒级。
+#[cfg(target_os = "windows")]
+fn dns_cache_lookup(name: &str) -> Option<Ipv4Addr> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut records: *mut DnsRecord = std::ptr::null_mut();
+    let options = DNS_QUERY_NO_WIRE_QUERY | DNS_QUERY_NO_NETBT;
+    let rc = unsafe {
+        DnsQuery_W(
+            wide.as_ptr(),
+            DNS_TYPE_A,
+            options,
+            std::ptr::null(),
+            &mut records,
+            std::ptr::null_mut(),
+        )
+    };
+    // 0 = ERROR_SUCCESS；负数（DNS_ERROR_*）表示缓存里没有或查询失败
+    if rc != 0 || records.is_null() {
+        return None;
+    }
+    let mut found = None;
+    let mut cur = records;
+    while !cur.is_null() {
+        let record = unsafe { &*cur };
+        if record.wtype == DNS_TYPE_A {
+            let bytes = record.data.a_ip.to_ne_bytes();
+            found = Some(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]));
+            break;
+        }
+        cur = record.next;
+    }
+    unsafe { DnsFree(records as *const std::ffi::c_void, DNS_FREE_TYPE_RECORD_LIST) };
+    found
+}
+/// 缓存条目 → 「该进隧道的地址」，顺手记下子域名（两条路径共用）。
 fn apply_cache_entries(
     value: serde_json::Value,
     rules: &[DomainRule],
@@ -825,13 +920,13 @@ impl SplitTunnel {
         }
         // 写和校验在同一个 PowerShell 里完成（见 `apply_and_list_rules`）：现场出现过
         // 「写入返回成功、实际没生效」，这一步不能省，但也不用再单独起一次进程去读。
-        // 写规则 + 读回 + 拍缓存快照 + 清缓存，一次进程做完：布线里紧接着就要扫缓存，
-        // 拆成两次只是多一次命令行启动（实机 09:55：这部分 3 秒里有 1 秒是第二次启动）。
-        let (mut count, after, cache) =
-            crate::vpn::win_dns::apply_list_and_snapshot(&self.domains, servers)?;
-        if !cache.is_null() {
-            self.pending_cache = Some(cache);
+        // 先把「连接前应用已经解析过」的地址从系统缓存里直接读出来（原生查询，
+        // 毫秒级）。脚本随后的 NRPT 写入会清空缓存，晚一步这些地址就没了 ——
+        // Windows 没有本机转发器，系统缓存是首批 `/32` 的唯一来源。
+        if self.pre_connect_seed.is_none() {
+            self.pre_connect_seed = Some(self.collect_cached_seed(session));
         }
+        let (mut count, after) = crate::vpn::win_dns::apply_and_list_rules(&self.domains, servers)?;
         self.nrpt_written = true;
         if count > 0 && !crate::vpn::win_dns::rules_cover(&wanted, &after) {
             session.append_log(&format!(
@@ -842,19 +937,54 @@ impl SplitTunnel {
         }
         Ok(count)
     }
-    /// 布线用的首批内网地址：优先用写 NRPT 那次顺手拍下的缓存快照。
+    /// 连接前系统缓存里已经有的内网地址：已知子域 + 规则域名逐个直查缓存。
+    ///
+    /// 原来这一步是 `Get-DnsClientCache` 全表导出（实机 1 秒）；改成按名字查缓存
+    /// 之后是毫秒级，而且只读我们要的那几十个名字。过滤 / 记 memo / 打日志都复用
+    /// `apply_cache_entries`，行为与全表扫描一致。
+    fn collect_cached_seed(&mut self, session: &VpnSession) -> Vec<Ipv4Addr> {
+        let mut names: Vec<String> = self.domains.clone();
+        for sub in session.known_subs() {
+            if !names.iter().any(|item| item == &sub) {
+                names.push(sub);
+            }
+        }
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let started = std::time::Instant::now();
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        for name in &names {
+            if let Some(ip) = dns_cache_lookup(name) {
+                entries.push(serde_json::json!({ "Entry": name, "Data": ip.to_string() }));
+            }
+        }
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let out = apply_cache_entries(
+            serde_json::Value::Array(entries),
+            &self.rules,
+            &self.server_ips,
+            &self.dynamic,
+            &self.memo,
+            session,
+        );
+        session.append_log(&format!(
+            "[分流] 连接前缓存里有 {} 个内网地址可用（{} 个已知域名，{} 毫秒）",
+            out.len(),
+            names.len(),
+            started.elapsed().as_millis()
+        ));
+        out
+    }
+
+    /// 布线用的首批内网地址：优先用 `apply_nrpt` 里预取好的结果。
     ///
     /// 没有快照（NRPT 走了别的分支、或热更新时跳过重写）才单独跑一次「扫描 + 清空」。
     pub(super) fn windows_seed(&mut self, session: &VpnSession) -> Vec<Ipv4Addr> {
-        if let Some(value) = self.pending_cache.take() {
-            return apply_cache_entries(
-                value,
-                &self.rules,
-                &self.server_ips,
-                &self.dynamic,
-                &self.memo,
-                session,
-            );
+        if let Some(seed) = self.pre_connect_seed.take() {
+            return seed;
         }
         match scan_cache_then_flush(&self.rules, &self.server_ips, &self.dynamic, &self.memo, session)
         {
@@ -1119,6 +1249,27 @@ fn teardown_routes_script(cidrs: &[String], index: u32) -> String {
 mod tests {
     use super::*;
     // ---- 原生路由下发（Win32）----
+
+    /// 手写的 `DNS_RECORD` 必须和系统结构对齐：`Data` 在 x64 上固定在第 32 字节。
+    /// 这里写错不会编译失败，只会读到垃圾地址（把用户流量导到不存在的内网 IP）。
+    #[test]
+    fn dns_record_layout_matches_the_system_struct() {
+        assert_eq!(std::mem::size_of::<DnsRecordData>(), 4);
+        assert_eq!(std::mem::offset_of!(DnsRecord, wtype), 16);
+        assert_eq!(std::mem::offset_of!(DnsRecord, data), 32);
+    }
+
+    /// 只查本地缓存：不发查询，所以随便一个不存在的名字也必须立刻返回 `None`。
+    #[test]
+    fn cache_lookup_never_hits_the_network() {
+        let started = std::time::Instant::now();
+        assert_eq!(dns_cache_lookup("ws-workbench-never-cached.invalid"), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "只查缓存不该慢：{:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn cidr_parsing_masks_host_bits() {

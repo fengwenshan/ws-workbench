@@ -201,59 +201,6 @@ pub fn apply_and_list_rules(
     Ok((added, rules))
 }
 
-/// 写 NRPT、读回规则、顺手拍一份 DNS 缓存快照再清空 —— 全部一次 PowerShell。
-///
-/// 布线里这三件事本来就是「写规则 → 扫缓存 → 清缓存」的固定顺序（缓存必须在清空
-/// 之前读，否则连接前用户已经打开过的内网域名会一起被抹掉），拆成两次进程只是
-/// 多花一次命令行启动（实机 09:55：NRPT 2 秒 + 扫缓存 1 秒）。
-pub fn apply_list_and_snapshot(
-    domains: &[String],
-    servers: &[Ipv4Addr],
-) -> Result<(usize, Vec<(String, Vec<Ipv4Addr>)>, serde_json::Value), String> {
-    if domains.is_empty() {
-        return Ok((0, Vec::new(), serde_json::Value::Null));
-    }
-    if servers.is_empty() {
-        return Err("服务端没有下发 DNS，无法为内网域名配置解析".to_string());
-    }
-    if !ensure_dns_client() {
-        return Err("DNS Client 服务（Dnscache）没有运行，NRPT 规则不会生效".to_string());
-    }
-    let text = winps::run(&build_apply_list_snapshot_script(domains, servers))?;
-    let value = winps::parse_json(&text)?;
-    let added = value
-        .get("added")
-        .and_then(|count| count.as_u64())
-        .unwrap_or(0) as usize;
-    let rules = value
-        .get("rules")
-        .cloned()
-        .map(parse_rules_value)
-        .unwrap_or_default();
-    let cache = value.get("cache").cloned().unwrap_or(serde_json::Value::Null);
-    Ok((added, rules, cache))
-}
-
-/// 生成「清旧规则 → 写新规则 → 读回 → 拍缓存快照 → 清缓存」的单脚本，输出一个 JSON。
-fn build_apply_list_snapshot_script(domains: &[String], servers: &[Ipv4Addr]) -> String {
-    // `build_apply_script` 以裸 `$added` 结尾（把数字打到 stdout），这里换成 JSON 输出
-    let head = build_apply_script(domains, servers);
-    let head = head.trim_end_matches("$added");
-    format!(
-        "{head}\
-         $cache = @(Get-DnsClientCache -ErrorAction SilentlyContinue | \
-           Where-Object {{ $_.Type -eq 1 }} | Select-Object Entry,Data); \
-         Clear-DnsClientCache -ErrorAction SilentlyContinue; \
-         ConvertTo-Json -InputObject ([pscustomobject]@{{ \
-           added = $added; \
-           rules = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | \
-             Where-Object {{ $_.DisplayName -like '{prefix}*' }} | ForEach-Object {{ \
-               [pscustomobject]@{{ ns = [string]$_.Namespace; \
-                 servers = @($_.NameServers | ForEach-Object {{ [string]$_ }}) }} }}); \
-           cache = $cache }}) -Compress",
-        prefix = RULE_PREFIX
-    )
-}
 /// 生成「清掉旧规则 → 写新规则 → 读回生效情况」的单脚本，输出一个 JSON 对象。
 fn build_apply_and_list_script(domains: &[String], servers: &[Ipv4Addr]) -> String {
     // `build_apply_script` 以裸 `$added` 结尾（把数字打到 stdout），这里换成 JSON 输出
@@ -261,6 +208,7 @@ fn build_apply_and_list_script(domains: &[String], servers: &[Ipv4Addr]) -> Stri
     let head = head.trim_end_matches("$added");
     format!(
         "{head}\
+         Clear-DnsClientCache -ErrorAction SilentlyContinue; \
          ConvertTo-Json -InputObject ([pscustomobject]@{{ \
            added = $added; \
            rules = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | \
@@ -618,27 +566,17 @@ mod tests {
     }
 
 
-    /// 融合脚本的顺序必须是「写规则 → 读缓存 → 清缓存」：反过来读到的就是空表，
-    /// 连接前应用已经解析过的内网域名会一起被抹掉（Windows 没有本机转发器，
-    /// 系统缓存是首批 `/32` 的唯一来源）。
+    /// 写规则之后必须清缓存：不清的话旧答案继续生效，等于新规则没装。
+    /// 缓存**读取**已经挪到 Rust 里（`split::windows::dns_cache_lookup`），
+    /// 脚本不再导出整张表（那个 PowerShell 实机 1 秒）。
     #[test]
-    fn snapshot_script_orders_apply_then_snapshot_then_clear() {
-        let script = build_apply_list_snapshot_script(
-            &["risencn.com".to_string()],
-            &[Ipv4Addr::new(223, 5, 5, 5)],
-        );
+    fn apply_script_clears_cache_after_writing_rules() {
+        let script = build_apply_and_list_script(&["risencn.com".to_string()], &[Ipv4Addr::new(223, 5, 5, 5)]);
         let apply = script.find("Add-DnsClientNrptRule").expect("脚本要写规则");
-        let scan = script.find("Get-DnsClientCache").expect("脚本要读缓存");
-        let clear = script
-            .find("Clear-DnsClientCache")
-            .expect("脚本要清缓存");
-        assert!(apply < scan, "写规则要在读缓存之前");
-        assert!(scan < clear, "读缓存要在清缓存之前");
-        // 输出里既要规则也要缓存，调用方一次拿全
-        assert!(script.contains("rules = @("));
-        assert!(script.contains("cache = $cache"));
-        // 结尾不能是裸 `$added`，否则输不出 JSON
-        assert!(!script.trim_end().ends_with("$added"));
+        let clear = script.find("Clear-DnsClientCache").expect("脚本要清缓存");
+        assert!(apply < clear, "清缓存要在写规则之后");
+        assert!(!script.contains("Get-DnsClientCache"), "不再导出整张缓存表");
+        assert!(!script.trim_end().ends_with("$added"), "结尾要输出 JSON");
     }
     #[test]
     fn apply_script_can_point_at_the_local_forwarder() {

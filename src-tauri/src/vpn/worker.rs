@@ -366,17 +366,21 @@ impl Worker {
                 }
                 "done" => {
                     self.script_done = value.trim() == "connect";
-                    self.log(&format!(
-                        "[脚本] 配置阶段结束：{}（{}）",
-                        value,
-                        if self.script_done {
-                            "接口地址/MTU 已完成，可以装路由"
-                        } else {
-                            "非 connect，不触发接管"
-                        }
-                    ));
                     if self.script_done {
-                        self.mark("隧道配置完成（脚本）");
+                        // 脚本只回报参数就退出，地址 / MTU / 防环主机路由由这里直接
+                        // 用本平台 API 配（见 `vpn::tunnelcfg`）：脚本里那三条命令行
+                        // 各起一个进程，实机 0.8 秒，全在连接路径上。
+                        self.configure_tunnel_interface();
+                        self.log(&format!(
+                            "[脚本] 配置阶段结束：{}（接口地址/MTU 已由 worker 配好，可以装路由）",
+                            value
+                        ));
+                        self.mark("隧道配置完成");
+                    } else {
+                        self.log(&format!(
+                            "[脚本] 配置阶段结束：{}（非 connect，不触发接管）",
+                            value
+                        ));
                     }
                 }
                 "error" => {
@@ -1080,6 +1084,42 @@ impl Worker {
     }
 
     // ======================= 网络快照 =======================
+
+    /// 把隧道接口配上地址和 MTU，并补一条到 VPN 服务器的防环主机路由。
+    ///
+    /// 脚本「只回报、不动手」之后，这一步是连接路径上唯一的位置：早于装路由、
+    /// 早于写 NRPT。失败会退回命令行，最坏等于改动前的行为。
+    fn configure_tunnel_interface(&mut self) {
+        let cfg = super::tunnelcfg::TunnelConfig {
+            if_index: self.status.tun_index,
+            alias: self.status.tun_dev.clone(),
+            ip: self.status.vpn_ip.clone(),
+            mask: self.status.vpn_mask.clone(),
+            mtu: self.status.mtu,
+            server_ip: self.vpn_server_ips.first().cloned().unwrap_or_default(),
+            server_gateway: self.snapshot.default_gateway.clone(),
+            server_if_index: self.snapshot.default_if_index,
+        };
+        if cfg.ip.is_empty() {
+            self.log("[隧道] 服务端没下发隧道地址，跳过接口配置");
+            return;
+        }
+        let started = std::time::Instant::now();
+        match super::tunnelcfg::configure(&cfg) {
+            Ok(()) => self.log(&format!(
+                "[隧道] 接口 {} 已配置：{} / MTU {}（{} 毫秒）",
+                cfg.if_index,
+                cfg.ip,
+                cfg.mtu,
+                started.elapsed().as_millis()
+            )),
+            Err(e) => self.log(&format!(
+                "[隧道] 接口配置原生路径没走通，已退回命令行：{}（{} 毫秒）",
+                e,
+                started.elapsed().as_millis()
+            )),
+        }
+    }
 
     fn take_snapshot(&mut self) {
         // 三张表一次取回：分开在 Windows 上要起三次 PowerShell（实机 4.6 秒，

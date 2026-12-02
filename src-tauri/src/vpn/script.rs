@@ -217,37 +217,15 @@ if (reason == "connect") {
         }
     }
 
-    // Configure the interface address only. The default route and DNS are owned
-    // by the worker (routing injection / full-tunnel), not by this script.
-    if (ip4 !== "") {
-        mustRun("set-address",
-            "netsh interface ip set address " + tunRef + " static " + ip4 + " " + mask4 + " store=active");
-    } else {
+    // The interface address, MTU and the host route to the VPN server used to be
+    // configured here with three child processes (netsh twice + route, ~0.8 s on
+    // the connect path). They are now applied by the worker through Win32 right
+    // after this script reports done (see vpn::tunnelcfg), which is milliseconds.
+    // This script only reports the parameters above and exits immediately.
+    if (ip4 === "") {
         // The cscript smoke test runs connect with all addresses empty so it
         // cannot touch the host network. A real openconnect run always has ip4.
         diag("WARN INTERNAL_IP4_ADDRESS is empty; address configuration skipped");
-    }
-
-    if (mtu !== "") {
-        run("netsh interface ipv4 set subinterface " + tunRef + " mtu=" + mtu + " store=active");
-        if (lastExitCode !== 0) {
-            diag("WARN set MTU failed, exit " + lastExitCode + " (continuing)");
-        }
-    }
-
-    // Host route to the VPN server itself, reached via the physical gateway, so
-    // tunnel traffic is not swallowed by the tunnel and cannot loop. A stale
-    // route may make this fail with "already exists"; that is not fatal.
-    if (vpngw !== "" && ORIGINAL_GW !== "") {
-        if (vpngw.indexOf(":") >= 0) {
-            run("netsh interface ipv6 add route " + vpngw + "/128 \"" + ORIGINAL_GW + "\" store=active");
-        } else {
-            run("route add " + vpngw + " mask 255.255.255.255 " + ORIGINAL_GW);
-        }
-        if (lastExitCode !== 0) {
-            diag("WARN host route to VPN server failed, exit " + lastExitCode +
-                " (may already exist; continuing)");
-        }
     }
 
     report("done", "connect");
@@ -485,11 +463,23 @@ mod tests {
     }
 
     #[test]
-    fn windows_script_sets_address_and_mtu() {
+    fn windows_script_reports_interface_params_instead_of_configuring() {
         let script = windows_script(&ctx());
-        // 退化后脚本仍负责配接口地址与 MTU
-        assert!(script.contains("netsh interface ip set address"));
-        assert!(script.contains("mtu="));
+        // 参数照旧回报：worker 靠这几行直接配接口（vpn::tunnelcfg）
+        for key in ["ip4", "mask", "mtu", "vpngw"] {
+            assert!(
+                script.contains(&format!("report(\"{}\",", key)),
+                "{} 必须回报给 worker",
+                key
+            );
+        }
+        // connect 分支不再自己动手：地址 / MTU / 防环主机路由各起一个进程（实机 0.8 秒）
+        let from = script.find(r#"if (reason == "connect")"#).expect("有 connect 分支");
+        let rest = &script[from..];
+        let connect = &rest[..rest.find("if (reason == \"disconnect\")").expect("后面是 disconnect")];
+        assert!(!connect.contains("netsh interface ip set address"), "connect 不许再配地址");
+        assert!(!connect.contains("set subinterface"), "connect 不许再配 MTU");
+        assert!(!connect.contains("route add"), "connect 不许再加主机路由");
     }
 
     #[test]
@@ -511,8 +501,9 @@ mod tests {
     #[test]
     fn windows_script_never_writes_persistent_config() {
         let script = windows_script(&ctx());
-        assert!(script.contains("store=active"));
+        // 脚本已经一条改配置的命令都不发；真要有也只能落到 ActiveStore
         assert!(!script.contains("store=persistent"));
+        assert!(!script.contains("store=active"));
     }
 
     #[test]
@@ -523,10 +514,11 @@ mod tests {
     }
 
     #[test]
-    fn windows_script_adds_host_route_to_avoid_loop() {
+    fn windows_script_reports_vpngw_for_the_worker_host_route() {
         let script = windows_script(&ctx());
-        assert!(script.contains("route add \" + vpngw + \" mask 255.255.255.255 "));
-        assert!(script.contains(r#"var ORIGINAL_GW = "192.168.1.1";"#));
+        // 防环主机路由改由 worker 用 Win32 下发；脚本只负责把服务器地址报上去
+        assert!(script.contains(r#"report("vpngw", vpngw);"#));
+        assert!(!script.contains("route add"));
     }
 
     #[test]

@@ -727,9 +727,9 @@ pub struct SplitTunnel {
     /// Windows：是否已写好 NRPT 规则
     #[cfg(target_os = "windows")]
     nrpt_installed: bool,
-    /// Windows：写 NRPT 的那次脚本里顺手拍下的 DNS 缓存快照（布线取一次就清掉）
+    /// Windows：写 NRPT 之前（清缓存之前）从系统缓存读到的内网地址，布线首批注入用
     #[cfg(target_os = "windows")]
-    pending_cache: Option<serde_json::Value>,
+    pre_connect_seed: Option<Vec<Ipv4Addr>>,
     /// Windows：NRPT 不可用时退回了「只给隧道网卡配 DNS」
     #[cfg(target_os = "windows")]
     adapter_dns_fallback: bool,
@@ -854,7 +854,7 @@ impl SplitTunnel {
             #[cfg(target_os = "windows")]
             nrpt_installed: false,
             #[cfg(target_os = "windows")]
-            pending_cache: None,
+            pre_connect_seed: None,
             #[cfg(target_os = "windows")]
             adapter_dns_fallback: false,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
