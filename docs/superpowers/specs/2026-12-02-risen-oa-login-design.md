@@ -118,17 +118,16 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 ### 6.1 入口
 
 - 不再有独立的 OA 工具栏 / 页面（`AppView` 不加 `'oa'`）。
-- `VpnPanel` 在 `vpn.selectedProfile.server.trim().toLowerCase() === "vpn.risencn.com:1218"`
-  时，在详情区渲染 `<OaAccounts compact />`：位置在连接状态 / 告警之后，连接器与代理模式之前；
-  其它 VPN 配置不显示。
+- `VpnPanel` 在左侧配置列表里，给 server 为 `vpn.risencn.com:1218` 的那份配置追加强制展开的二级列表
+  `<OaAccounts />`（没有展开/收起控件）；不占右侧详情，其它 VPN 配置没有这一层。
 - 不要求 VPN 已连接：在公司内网直接登录；不在内网且未连 VPN 时由 CAS 请求返回网络错误，
   提示「先连接 VPN 后重试」。登录不会自动拨 VPN。
 
 ### 6.2 账号区（`src/components/oa/OaAccounts.vue`）
 
-- 标题「Risen OA」+「添加账号」（VPN 页已有连接主按钮，这里的添加用普通按钮，不抢主按钮）。
-- 账号卡片网格（`minmax(260px, 1fr)`）：首字母头像、账号、备注、上次登录时间、
-  [登录] [编辑] [删除]。
+- 二级列表标题「OA 账号」+ 小号「+」；不占页面主按钮。
+- 账号行：首字母头像、账号（完整账号和上次登录放在 tooltip）、[登录]（默认浏览器）、
+  「⋯」菜单（用其他浏览器登录 / 编辑 / 删除）。
 - 空态：还没有账号，提示添加。
 - 登录：分体按钮（antd `Dropdown.Button`）——主按钮用系统默认浏览器，右侧箭头菜单列出
   「默认浏览器」+ 探测到的浏览器（带图标）。默认浏览器始终可用；登录中该行按钮 loading；

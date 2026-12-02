@@ -60,12 +60,12 @@
 **Files:**
 - Create: `src/api/oa.ts`
 - Create: `src/components/oa/OaAccounts.vue`、`src/components/oa/OaAccountModal.vue`
-- Modify: `src/components/vpn/VpnPanel.vue`（仅在 `server == vpn.risencn.com:1218` 的详情里渲染）
+- Modify: `src/components/vpn/VpnPanel.vue`（在 `server == vpn.risencn.com:1218` 的配置项下渲染二级列表）
 
 - [x] `api/oa.ts`：列表 / 保存 / 删除 / 登录，类型与后端字段对齐。
 - [x] `OaAccounts`：标题 + 添加账号、账号卡片网格、空态、登录（默认浏览器 + 浏览器菜单）、编辑、删除、上次登录、错误提示；添加按钮用普通按钮（VPN 页已有连接主按钮）。
 - [x] `OaAccountModal`：账号 / 密码 / 备注；编辑留空不改密码；提交错误留在弹窗。
-- [x] `VpnPanel`：只在 `vpn.selectedProfile.server.trim().toLowerCase() === "vpn.risencn.com:1218"` 时显示账号区；不要求 VPN 已连接；不再保留独立的 OA 工具栏页面。
+- [x] `VpnPanel`：在左侧配置列表里，给 `server == vpn.risencn.com:1218` 的配置追加强制展开的「OA 账号」二级列表（没有折叠）；不占右侧详情，不要求 VPN 已连接。
 - [x] `pnpm build` 绿。
 
 ## Task 5: 文档与验收

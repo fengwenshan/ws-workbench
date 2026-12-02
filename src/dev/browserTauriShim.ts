@@ -59,8 +59,8 @@ function fixtures() {
       vpn_profiles: [
         {
           id: 'vpn-preview',
-          name: '公司内网',
-          server: 'vpn.example.com:443',
+          name: 'OA VPN',
+          server: 'vpn.risencn.com:1218',
           username: 'you',
           password: '',
           password_encrypted: true,
