@@ -11,6 +11,7 @@ import { usePack } from "@/composables/usePack";
 import { useUpdater } from "@/composables/useUpdater";
 import { useVpn } from "@/composables/useVpn";
 import { useLanShareUnread } from "@/composables/useLanShareUnread";
+import { useWhatsNew } from "@/composables/useWhatsNew";
 import { useWorkbenchLayout, PANE_RESIZE_KEY } from "@/composables/useWorkbenchLayout";
 import { useEntitySelection } from "@/composables/useEntitySelection";
 import { useProjectForm, type CreateTab } from "@/composables/useProjectForm";
@@ -38,6 +39,7 @@ import VpnStatusDot from "@/components/vpn/VpnStatusDot.vue";
 import SettingsPanel from "@/components/settings/SettingsPanel.vue";
 import CleanerPanel from "@/components/cleaner/CleanerPanel.vue";
 import LanSharePanel from "@/components/lanshare/LanSharePanel.vue";
+import WhatsNewPanel from "@/components/update/WhatsNewPanel.vue";
 import QuickOpenPalette from "@/components/QuickOpenPalette.vue";
 import AttachmentPreview from "@/components/AttachmentPreview.vue";
 import { detectVcsMany } from "@/api/project";
@@ -139,6 +141,27 @@ const {
   onPaneResizerKeydown,
 } = useWorkbenchLayout();
 
+// 更新安装前写入的一次性标记：重启后进入「本次更新」页，展示后即清除
+const { entry: whatsNew, load: loadWhatsNew, dismiss: dismissWhatsNew } = useWhatsNew();
+let whatsNewChecked = false;
+
+async function maybeShowWhatsNew() {
+  if (whatsNewChecked) return;
+  whatsNewChecked = true;
+  await loadWhatsNew();
+  if (whatsNew.value) view.value = "whats-new";
+}
+
+watch(loading, (value) => {
+  if (!value) void maybeShowWhatsNew();
+});
+
+function closeWhatsNew() {
+  dismissWhatsNew();
+  // 不动 treeCollapsed：更新前树是收起的，回项目页也应该保持收起
+  view.value = "home";
+}
+
 // 左栏宽度与拖拽能力给各模块的 PaneResizer 共用，切工具时宽度保持一致
 provide(PANE_RESIZE_KEY, {
   start: startPaneResize,
@@ -149,6 +172,7 @@ provide(PANE_RESIZE_KEY, {
 // 左侧没有模块栏时（收起的项目树 / VPN 列表 / 系统 / LANLink / 设置 模块栏），rail 自己就是整张卡片，四角都要圆
 const railSolo = computed(
   () =>
+    view.value === "whats-new" ||
     (view.value === "home" && treeCollapsed.value) ||
     (view.value === "proxy" && vpnMenuCollapsed.value) ||
     (view.value === "cleaner" && cleanerMenuCollapsed.value) ||
@@ -585,12 +609,13 @@ const updateBusy = computed(
     updateStatus.value === "preparing",
 );
 
-// 只有出现新版本时才在标题栏原位置显示蓝色「更新」；平时这块留空；开发构建永不显示
+// 只有出现新版本时才在标题栏显示更新入口；平时这块留空；开发构建永不显示
 const updateActionable = computed(
   () =>
     !devBuild.value &&
     (updateStatus.value === "available" ||
       updateStatus.value === "downloading" ||
+      updateStatus.value === "ready" ||
       updateStatus.value === "preparing" ||
       updateStatus.value === "installed" ||
       // 下载/安装失败但版本信息还在时保留按钮，给一个「重试」入口
@@ -599,9 +624,11 @@ const updateActionable = computed(
 
 const updateButtonLabel = computed(() => {
   if (updateStatus.value === "downloading") {
-    return `下载中 ${Math.floor(updatePercentage.value)}%`;
+    const percent = Math.floor(updatePercentage.value);
+    return percent > 0 ? `正在下载 ${percent}%` : "正在下载…";
   }
-  if (updateStatus.value === "preparing") return "准备中";
+  if (updateStatus.value === "ready") return "重启更新";
+  if (updateStatus.value === "preparing") return "安装中…";
   if (updateStatus.value === "installed") return "重启生效";
   if (updateStatus.value === "error") return "重试";
   return "更新";
@@ -609,10 +636,13 @@ const updateButtonLabel = computed(() => {
 
 const updateButtonTitle = computed(() => {
   if (updateStatus.value === "available" && updateInfo.value) {
-    return `有新版本 v${updateInfo.value.version}，点击更新`;
+    return `发现新版本 v${updateInfo.value.version}，正在后台下载`;
   }
+  if (updateStatus.value === "downloading") {
+    return "正在后台下载更新，下载完成后点「重启更新」即可安装";
+  }
+  if (updateStatus.value === "ready") return "更新包已下载，点击安装并重启";
   if (updateStatus.value === "installed") return "重启应用以完成更新";
-  if (updateStatus.value === "downloading") return "正在下载更新";
   if (updateStatus.value === "preparing") return "正在断开 VPN 并准备安装";
   if (updateStatus.value === "error") return updateError.value;
   return "更新";
@@ -626,33 +656,32 @@ async function installPendingUpdate() {
 }
 
 async function handleUpdateAction() {
-  if (updateStatus.value === "available") {
-    // VPN 连着时更新必须先断开：不先问一句，用户会觉得隧道莫名其妙掉了
-    if (vpn.isConnected || vpn.phaseBusy || vpn.connecting) {
-      Modal.confirm({
-        title: "更新前先断开 VPN",
-        content: vpn.isConnected
-          ? "VPN 已连接。安装更新会先断开 VPN（还原路由和 DNS），然后退出并重启应用。"
-          : "VPN 正在连接。安装更新会先取消这次连接，然后退出并重启应用。",
-        okText: "继续更新",
-        cancelText: "取消",
-        onOk: () => installPendingUpdate(),
-      });
-      return;
-    }
-    await installPendingUpdate();
-    return;
-  }
-
-  // 上一次下载失败，重试时直接从已找到的版本继续
-  if (updateStatus.value === "error" && updateInfo.value) {
-    await installPendingUpdate();
-    return;
-  }
-
+  // 下载中 / 安装中按钮是禁用的，这里再挡一次，避免键盘等路径重复触发
+  if (updateStatus.value === "downloading" || updateStatus.value === "preparing") return;
   if (updateStatus.value === "installed") {
     await restartApp();
+    return;
   }
+  const actionable =
+    updateStatus.value === "ready" ||
+    updateStatus.value === "available" ||
+    (updateStatus.value === "error" && updateInfo.value !== null);
+  if (!actionable) return;
+
+  // 安装前会先断开 VPN：不先问一句，用户会觉得隧道莫名其妙掉了
+  if (vpn.isConnected || vpn.phaseBusy || vpn.connecting) {
+    Modal.confirm({
+      title: "更新前先断开 VPN",
+      content: vpn.isConnected
+        ? "VPN 已连接。安装更新会先断开 VPN（还原路由和 DNS），然后退出并重启应用。"
+        : "VPN 正在连接。安装更新会先取消这次连接，然后退出并重启应用。",
+      okText: "继续更新",
+      cancelText: "取消",
+      onOk: () => installPendingUpdate(),
+    });
+    return;
+  }
+  await installPendingUpdate();
 }
 
 /** 设置页开关开发者模式：先落盘，再按新通道立刻检查一次 */
@@ -785,7 +814,7 @@ async function handlePack(project: ProjectConfig, asZip: boolean = false) {
           {{ updateButtonLabel }}
         </button>
         <span
-          v-if="isPrerelease"
+          v-if="isPrerelease && updateActionable"
           class="titlebar-dev-tag titlebar-beta-tag"
           :title="betaTagTitle"
           >{{ betaTagLabel }}</span
@@ -962,6 +991,17 @@ async function handlePack(project: ProjectConfig, asZip: boolean = false) {
 
       <!-- 工作区：按工具切换内容 -->
       <main class="workspace" :class="{ 'tree-collapsed': treeCollapsed }">
+        <!-- 更新重启后的一次性「本次更新」页：左侧不选中、树收起 -->
+        <div v-show="view === 'whats-new'" class="workspace-body whats-new-body">
+          <WhatsNewPanel
+            v-if="whatsNew"
+            :version="whatsNew.version"
+            :notes="whatsNew.notes"
+            :date="whatsNew.date"
+            @close="closeWhatsNew"
+          />
+        </div>
+
         <!-- 项目工具 -->
         <div v-show="view === 'home'" class="workspace-body home-body">
           <div class="config-section">
@@ -1459,6 +1499,13 @@ async function handlePack(project: ProjectConfig, asZip: boolean = false) {
 .home-body {
   overflow: hidden;
   margin: 0 4px 8px 0;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+}
+/* 本次更新：左侧只有 rail，卡片自己补 4px 间隙 */
+.whats-new-body {
+  margin: 0 4px 8px;
   background: var(--bg-primary);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-lg);

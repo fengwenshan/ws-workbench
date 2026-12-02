@@ -8,6 +8,7 @@
 pnpm build                                  # vue-tsc --noEmit + vite build
 pnpm exec tauri build                       # 打当前平台安装包
 node scripts/release.mjs                    # 构建 + 发布
+node scripts/release.mjs --notes            # 正式版合并前：按上个正式版 tag 汇总并提交到 beta
 node scripts/release.mjs --no-publish       # 只构建，产物落在 release/
 node scripts/release.mjs --dmg              # macOS 额外生成 dmg（Intel / Apple Silicon 各一份）
 node scripts/release.mjs --target aarch64-apple-darwin --dmg   # Apple Silicon 版
@@ -71,15 +72,23 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=
 
 - **beta 版本号**：`tauri.conf.json` 的 `version` 是 base（如 `1.0.25`），每次发布自动加成
   `1.0.25-beta.N`（N 取 Gitee 上已有的最大值 + 1），构建时用 `tauri build --config` 注入。
-- **发布 beta**：先把 `beta` 分支推到远程，再在本地跑 `pnpm release:beta`（GITEE_TOKEN 放 `env.local` 里，
-  也可以临时用 `GITEE_TOKEN=... pnpm release:beta`）。脚本会构建当前平台、签名、把产物和
-  `updates/beta/latest.json` 只发到 Gitee（代码仍推 GitHub `beta`；安装包和清单不发 GitHub、不触发 GitHub 构建）。
+- **发布 beta**：先在本地 `beta` 上提交并推送功能代码，再跑 `pnpm release:beta`（GITEE_TOKEN 放 `env.local` 里，
+  也可以临时用 `GITEE_TOKEN=... pnpm release:beta`）。脚本会先按上一个 tag 到 HEAD 生成 `CHANGELOG.md`
+  条目，提交为 `docs(release): 更新 v... 内测更新日志` 并推送到 `origin beta`，然后构建当前平台、签名、把产物和
+  `updates/beta/latest.json` 只发到 Gitee（安装包和清单不发 GitHub、不触发 GitHub 构建）。
   Windows 的 exe/msi、Mac 的 Intel 版在各自机器上 checkout 同一个提交，用同一个
-  `--version` 再跑一次，清单会按平台补齐。
-- **beta 分支发布规则（先推远程，再本地打包）**：顺序固定——先把代码推到 `beta` 远程，再在本地/各平台构建，最后把产物上传到 Gitee 同名发行版。每次推送到 beta 的代码都必须对应一个可安装的 beta 发行版，不允许停在「只有代码、没有包」；构建失败时用同一个 `--version <base>-beta.<N>` 补发，不能重新分配 N。
-  1. 推送前：工作区干净、当前在 `beta` 分支；`src-tauri/tauri.conf.json` 的 `version`（base）必须大于最新正式版。先跑 `cd src-tauri && cargo test`、`pnpm build`。
-  2. **先发布 beta 远程环境**：`git fetch origin beta`，有远端新提交先 rebase，再 `git push origin beta`。Gitee 仓库只有 `master`，发行版和 tag 建在 `master` 上，tag 不会指向 beta 提交；产物对应的是构建时的 beta HEAD，清单写在 Gitee `master` 的 `updates/beta/latest.json`。
-  3. **再本地构建并上传**：第一条命令会分配 beta 号，记下日志里的 `<base>-beta.<N>`；后续平台必须用同一个 `--version`。
+  `--version` 再跑一次，清单会按平台补齐；此时日志条目已经存在，不会重复提交。
+  `--no-publish` 只做本机构建，不写日志、不提交、不推送。
+- **beta 分支发布规则（先推远程，再本地打包）**：顺序固定——先把代码（含自动生成的更新日志）推到 `beta` 远程，
+  再在本地/各平台构建，最后把产物上传到 Gitee 同名发行版。每次推送到 beta 的代码都必须对应一个可安装的 beta
+  发行版，不允许停在「只有代码、没有包」；构建失败时用同一个 `--version <base>-beta.<N>` 补发，不能重新分配 N。
+  1. 推送前：工作区干净、当前在 `beta` 分支；先 `git fetch origin beta --tags`，有远端新提交先 rebase；
+     `src-tauri/tauri.conf.json` 的 `version`（base）必须大于最新正式版。先跑 `cd src-tauri && cargo test`、`pnpm build`。
+  2. **发布 beta 远程环境**：直接跑 `pnpm release:beta`。脚本会分配 beta 号、写日志、提交并推送 `beta`；
+     如果推送被拒，先 `git pull --rebase origin beta` 再重跑。Gitee 仓库只有 `master`，发行版和 tag 建在
+     `master` 上，tag 不会指向 beta 提交；产物对应的是构建时的 beta HEAD，清单写在 Gitee `master` 的
+     `updates/beta/latest.json`。
+  3. **本地构建并上传**：第一条命令会分配 beta 号，记下日志里的 `<base>-beta.<N>`；后续平台必须用同一个 `--version`。
      - macOS 必须出 **两个 dmg**：Apple Silicon（`aarch64`）与 Intel（`x86_64`）。在 Apple Silicon 上两条都跑；Intel 主机先 `rustup target add aarch64-apple-darwin`。`--dmg` 额外生成 dmg，更新载荷仍是 `.app.tar.gz`；受限环境无法挂载临时卷时加 `TAURI_BUNDLES=app`。
        ```bash
        pnpm release:beta -- --target aarch64-apple-darwin --dmg
@@ -93,6 +102,10 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=
   4. 完成检查：Gitee 发行版列表里能看到 `v<base>-beta.<N>`，附件包含 macOS 两个 dmg（Intel + Apple Silicon）和 Windows exe + msi；`updates/beta/latest.json` 平台条目不缺；产物对应的提交就是这次推送的 beta HEAD。
   5. **发完自动清本地产物**：beta 发布成功后，脚本删掉 `release/` 下的 dmg 与 `.app.tar.gz`（含 `.sig`），并删掉 `src-tauri/target` 下的所有顶层目录（`debug`、`release`、`aarch64-apple-darwin` / `x86_64-apple-darwin` 这类三元组目录、`test-tmp`），`target` 目录本身和 `CACHEDIR.TAG`、`.rustc_info.json` 留着。清理时机是「本机能出的平台都发完了」：macOS 上先 `aarch64` 再 `x86_64`，第二个架构传完才统一删，否则清掉 `target` 会让下一个架构从头重编；Windows 只有自己，发布成功就清。只在本机出一个架构、或这一批不再由本机构建时，加 `--clean` 本次就清；想留着产物（连续试装、手工核对附件）加 `--no-clean`。`release/` 里的清单（`latest.json` / `beta-latest.json`）、Windows 的 exe / msi 不在清理范围；上传失败时脚本非 0 退出，也什么都不删。
 
+- **发布正式版前的更新日志**：在 `beta` 上、合并 `main` 之前执行 `pnpm release:notes`（先 `git fetch --tags`，
+  让脚本能找到上一个正式版 tag）。脚本按 **上一个正式版 tag 到 HEAD**（不是只到最后一个 beta）生成
+  `CHANGELOG.md` 汇总，提交为 `docs(release): 更新 v... 正式更新日志` 并推送到 `origin beta`；之后再合并 `main`。
+  `release.mjs` 在正式版构建前会检查对应段落，缺失时直接失败，不会跳过日志发版。
 - **发布正式版**：`beta` 合进 `main` 后 push。CI 的 preflight 读 `tauri.conf.json` 的版本号，
   该版本没发过才构建（并发/重复 push 不会重复发版）；发完自动打 `v<version>` tag。
   想强制重跑用 Actions 的 `workflow_dispatch` + `force`。
@@ -108,6 +121,15 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=
   push `main` 会正常自动发版，不需要 force。
 - **顺序要求**：每次正式版发完后，beta 分支要把 `tauri.conf.json` 的版本提到正式版之上，
   否则 beta 线会被正式版反超，内测用户提前「升级」到正式版后就再也收不到 beta。
+
+### 更新日志（`CHANGELOG.md`）
+
+根目录 `CHANGELOG.md` 由发布脚本维护，新版本在上，标题固定为 `## v<version> — YYYY-MM-DD`。
+
+- beta：`pnpm release:beta` 自动按**上一个 tag**（beta 或正式版）到 HEAD 生成，并在构建前提交、推送到 `beta`；
+- 正式版：合并 `main` 前在 beta 上跑 `pnpm release:notes`，按**上一个正式版 tag**到 HEAD 汇总整个 beta 周期；
+- 重复执行同一版本是幂等的（替换同标题段落，不追加重复段落）；脚本自己的日志提交和清单提交不会写进正文；
+- 不要手改已生成段落；要改内容就重新生成。正式版缺少对应段落时，`release.mjs` 会在构建前失败。
 
 发布版本的唯一来源是 `src-tauri/tauri.conf.json` 的 `version`：push `main` 后 CI 先读它，
 没有同名发行版才构建，构建时通过 `tauri build --config` 注入，不改源文件。发布流程：
@@ -136,7 +158,7 @@ git push origin main   # preflight 判断该版本没发过 → 构建 → 发�
 | macOS Intel | `ws-workbench_x86_64.app.tar.gz` | `ws-workbench_<ver>_x64.dmg` |
 | Windows x64 | `ws-workbench-setup.exe`（NSIS） | `ws-workbench_<ver>_x64_en-US.msi` |
 
-macOS 两个架构都在 `macos-latest`（arm64）上跑，Intel 版用 `--target x86_64-apple-darwin` 交叉编译；Windows 在 `windows-latest` 上原生构建（MSI 需要 WiX）。版本号由 `preflight` 从 `tauri.conf.json` 读出（必须是 `X.Y.Z` 形式，否则预检直接失败），tag 由脚本按 `v<version>` 创建。
+macOS 两个架构都在 `macos-latest`（arm64）上跑，Intel 版用 `--target x86_64-apple-darwin` 交叉编译；Windows 在 `windows-latest` 上原生构建（MSI 需要 WiX）。版本号由 `preflight` 从 `tauri.conf.json` 读出（必须是 `X.Y.Z` 形式，否则预检直接失败），tag 由脚本按 `v<version>` 创建。preflight 还检查 `CHANGELOG.md` 是否已有 `## v<version> — ` 段落；缺失时直接失败，不会先跑三个平台的构建。
 
 跑之前必须配一个仓库密钥：`TAURI_SIGNING_PRIVATE_KEY`（本机 `~/.tauri/ws-workbench.key` 的全文），没配会在预检步骤直接退出。私钥有密码时再配一个 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（workflow 里已把它注入构建 job；没配这个 secret 时变量是空串，脚本会当作「私钥无密码」处理）。
 
@@ -178,7 +200,7 @@ Gitee 仓库的默认分支可能是 `master`（Gitee 新建仓库默认）或 `
 ```json
 {
   "version": "1.0.17",
-  "notes": "ws-workbench v1.0.17",
+  "notes": "自 v1.0.16 以来的变更：\n\n* ...",
   "pub_date": "2026-11-09T08:20:35Z",
   "platforms": {
     "windows-x86_64": { "signature": "...", "url": "https://gitee.com/feng_wenshan/ws-workbench/releases/download/v1.0.17/ws-workbench-setup.exe" },
@@ -192,8 +214,10 @@ Gitee 仓库的默认分支可能是 `master`（Gitee 新建仓库默认）或 `
 
 > `updates/latest.json` 由发布脚本生成；仓库里这份仍是旧记录，下次发版会按平台条目重写。
 
-客户端启动时静默校验一次，之后每天 10:00 与 16:00 各校验一次；打开「设置 → 检查更新」可以看到当前版本 / 最新版本，点右上角「重新检测」立刻检查一次（进设置页时若距上次检查超过 5 分钟也会静默补查一次）。网络不通导致检查失败时，设置页卡片会直接把失败原因显示出来（静默补查失败也显示，不会悄悄吞掉）。平时标题栏不显示更新入口，只有发现新版本时才在原位置显示「更新」按钮，点它下载安装（装好后按钮变成「重启生效」）。不弹横幅、不额外提示。
+客户端启动时静默校验一次，之后每天 10:00 与 16:00 各校验一次；打开「设置 → 检查更新」可以看到当前版本 / 最新版本，点右上角「重新检测」立刻检查一次（进设置页时若距上次检查超过 5 分钟也会静默补查一次）。网络不通导致检查失败时，设置页卡片会直接把失败原因显示出来（静默补查失败也显示，不会悄悄吞掉）。**查到新版本后直接在后台预下载**：标题栏平时不显示任何版本入口（内测版徽标也只在有更新时出现），下载中显示「正在下载 N%」，下载完成变成「重启更新」，点它只做安装 + 重启，不再等下载；下载失败显示「重试」。设置页同步显示后台下载的进度条、已下载体积与总大小，下载中断后点「重试」从断点续传，点「发行说明」可查看清单里的 notes。不弹横幅、不额外提示。
 
-安装包下载走 `src-tauri/src/updates.rs` 的自研断点续传，不用插件自带的 `Update::download`：插件把整包读进内存，网络中断后点重试只能从 0 开始。这里按 HTTP `Range` 把数据直接写进 `<app_cache_dir>/updater/<版本>-<下载URL哈希>/update.part`，失败保留半成品，下次同版本重试从断点继续（服务端不支持 Range 时退化为整包重下）；连接 30 秒建不起来、或 120 秒收不到数据就报错，避免界面卡在某个百分比不动。下完用清单里的 minisign 签名校验，通过才落成 `update.pkg` 并交给插件的 `Update::install` 安装。缓存目录把下载 URL 也算进去（同版本换镜像时不会把两个源的半成品拼在一起），安装成功后会清掉其他版本的缓存。失败后点「重试」会先重新确认服务端版本：失败期间如果已经发了更高版本，就改下最新的（不复用旧版本的 `.part`）；只有这次确认也失败（网络不通）时才继续从原断点续传。开发构建允许检查版本但不提供安装入口（避免覆盖 `target/debug` 的 dev 可执行文件），Rust 侧安装命令也会拒绝。
+安装完成并重启后，如果运行版本与安装前写入的一次性标记一致，主窗口会进入「本次更新」页：左侧 rail 不选中任何工具、项目树收起，右侧工作区显示本次版本的 notes；点「开始使用」回项目页。标记在读取后立即删除，所以每个版本只出现一次。清单的 notes 来自发布脚本：beta 按上一个 tag 生成，正式版按上一个正式版 tag 汇总（与仓库 `CHANGELOG.md` 同一套区间），不再是只有一行版本号。
 
-更新与 VPN 的边界：点「更新」时如果 VPN 正在连接 / 已连接，先弹确认框，确认后**先下载安装包、再断开 VPN、最后才安装**——顺序不能反。原因是安装阶段 worker 必须已经退出：Windows 上 worker 和主程序是同一个 `ws-workbench.exe`，它没退时安装包替换不了文件（而且 worker 是提权的，安装程序未必收得掉）；macOS 上旧 worker 还活着的话，更新重启后新界面显示「未连接」，但隧道和路由还在旧进程那边。断开走 `vpn_prepare_update`：写停止标记后最多等 10 秒让 worker 杀 openconnect、还原路由和 DNS，超时直接取消这次更新并提示手动断开，绝不把安装做到一半。VPN 没连时这一步直接放行。
+安装包下载走 `src-tauri/src/updates.rs` 的自研断点续传，不用插件自带的 `Update::download`：插件把整包读进内存，网络中断后点重试只能从 0 开始。这里按 HTTP `Range` 把数据直接写进 `<app_cache_dir>/updater/<版本>-<下载URL哈希>/update.part`，失败保留半成品，下次同版本重试从断点继续（服务端不支持 Range 时退化为整包重下）；连接 30 秒建不起来、或 120 秒收不到数据就报错，避免界面卡在某个百分比不动。下完用清单里的 minisign 签名校验，通过才落成 `update.pkg` 并交给插件的 `Update::install` 安装。缓存目录把下载 URL 也算进去（同版本换镜像时不会把两个源的半成品拼在一起），安装成功后会清掉其他版本的缓存。检查到新版本后自动开始下载，用户点「重启更新」时直接安装；重启后再次检查会命中 `update.pkg`，不会重新下整包。失败后点「重试」会先重新确认服务端版本：失败期间如果已经发了更高版本，就改下最新的（不复用旧版本的 `.part`）；只有这次确认也失败（网络不通）时才继续从原断点续传。开发构建允许检查版本但不提供安装入口（避免覆盖 `target/debug` 的 dev 可执行文件），Rust 侧安装命令也会拒绝。
+
+更新与 VPN 的边界：预下载不碰 VPN；点「重启更新」时如果 VPN 正在连接 / 已连接，先弹确认框，确认后**先断开 VPN、再安装**——顺序不能反。原因是安装阶段 worker 必须已经退出：Windows 上 worker 和主程序是同一个 `ws-workbench.exe`，它没退时安装包替换不了文件（而且 worker 是提权的，安装程序未必收得掉）；macOS 上旧 worker 还活着的话，更新重启后新界面显示「未连接」，但隧道和路由还在旧进程那边。断开走 `vpn_prepare_update`：写停止标记后最多等 10 秒让 worker 杀 openconnect、还原路由和 DNS，超时直接取消这次更新并提示手动断开，绝不把安装做到一半。VPN 没连时这一步直接放行。

@@ -5,6 +5,7 @@ import { relaunch } from '@tauri-apps/plugin-process'
 import { isDevBuild } from '@/api/app'
 import { checkUpdateForChannel, type UpdateChannel } from '@/api/updater'
 import { safeGet, safeSet } from './safeStorage'
+import { markWhatsNew } from './useWhatsNew'
 
 export type UpdateStatus =
   | 'idle'
@@ -12,6 +13,8 @@ export type UpdateStatus =
   | 'up-to-date'
   | 'available'
   | 'downloading'
+  /** 更新包已下载并校验通过，等待用户点击安装 */
+  | 'ready'
   | 'preparing'
   | 'installed'
   | 'error'
@@ -119,6 +122,8 @@ const channel = computed<UpdateChannel>(() => (developerMode.value ? 'beta' : 's
 
 /** 后端 `update_check` 返回的 Update 对象（rid 对应 Rust 侧资源）；下载失败时保留，供「重试」断点续传 */
 let pending: PendingUpdate | null = null
+/** 已经下载完成并校验通过的版本；和 pending.version 一起判断能否跳过下载 */
+let downloadedVersion = ''
 let scheduleTimer: ReturnType<typeof setTimeout> | null = null
 /** 检查轮次：切通道 / 重置时递增，用来丢弃还在飞行中的旧通道检查结果 */
 let checkSeq = 0
@@ -188,8 +193,14 @@ function initDeveloperMode(enabled: boolean) {
  * silent 用于启动时、每日定时检查与设置页自动补查：没有新版本或检查失败都回到 idle，
  * 不把「已是最新 / 重试」这类瞬态文案留在标题栏上；设置页仍可通过 upToDate 判断结果。
  */
-async function checkUpdate(options: { silent?: boolean } = {}): Promise<UpdateInfo | null> {
+async function checkUpdate(
+  options: { silent?: boolean; autoDownload?: boolean } = {}
+): Promise<UpdateInfo | null> {
   const silent = options.silent === true
+  // 手动重试安装时会先核对版本，这一轮不要触发自动下载，由 installUpdate 统一控制顺序
+  const autoDownload = options.autoDownload !== false
+  // 下载 / 安装进行中不重新检查：会冲掉进度状态，也可能换掉正在使用的 rid
+  if (isUpdateBusy(status.value)) return info.value
   // 本轮检查的序号：resolve 时若已被新的检查 / 切通道顶掉，就丢弃这次结果
   const seq = ++checkSeq
   status.value = 'checking'
@@ -212,12 +223,16 @@ async function checkUpdate(options: { silent?: boolean } = {}): Promise<UpdateIn
     }
     if (!update) {
       closePending()
+      downloadedVersion = ''
       info.value = null
       upToDate.value = true
       status.value = silent ? 'idle' : 'up-to-date'
       return null
     }
     closePending()
+    // 同一版本已经下载过（包括安装失败后重试）就不再重下，直接回到 ready
+    const alreadyDownloaded = downloadedVersion !== '' && downloadedVersion === update.version
+    downloadedVersion = alreadyDownloaded ? update.version : ''
     pending = update
     info.value = {
       version: update.version,
@@ -225,14 +240,24 @@ async function checkUpdate(options: { silent?: boolean } = {}): Promise<UpdateIn
       notes: update.body ?? '',
       date: update.date ?? '',
     }
-    status.value = 'available'
+    status.value = alreadyDownloaded ? 'ready' : 'available'
+    // 查到新版本就在后台预下载：用户点「更新」时只差安装这一步。
+    // 不 await：检查结果要立刻返回，下载进度通过共享状态推给标题栏 / 设置页。
+    if (!alreadyDownloaded && autoDownload && !devBuild.value) {
+      void downloadUpdate()
+    }
     return info.value
   } catch (err: any) {
     // 过期检查的失败不再写 error / status，避免覆盖新通道的检查结果
     if (seq !== checkSeq) return null
     // 失败时保留 pending 与 info：网络恢复后点「重试」还能接着断点续传，
     // 设置页也能把「检查失败」和已查到的版本一起显示出来。
-    status.value = silent ? 'idle' : 'error'
+    // 包已经下好的话，检查失败不该把「重启更新」降级成「重试」。
+    if (downloadedVersion && info.value?.version === downloadedVersion) {
+      status.value = 'ready'
+    } else {
+      status.value = silent ? 'idle' : 'error'
+    }
     errorMessage.value = String(err)
     return null
   } finally {
@@ -241,30 +266,23 @@ async function checkUpdate(options: { silent?: boolean } = {}): Promise<UpdateIn
 }
 
 /**
- * 下载并安装更新：走 Rust 的断点续传命令，不再用 plugin 的 pending.download()。
+ * 在后台下载更新包，只下载不安装。
  *
- * 顺序固定：下载完成 -> vpn_prepare_update -> update_install_resumed。
- * Windows 上安装命令会直接退出进程；下载失败时保留 pending 与 info，
- * 用户点「重试」再次走同一流程，后端从 .part 续传。
+ * 检查到新版本后自动调用；设置页 / 标题栏点「重试」时也走这里。下载完成、
+ * 签名校验通过后置 `ready`，安装阶段只需要 `vpn_prepare_update` + `update_install_resumed`，
+ * 用户点「重启更新」不用再等下载。
  */
-async function installUpdate(): Promise<boolean> {
+async function downloadUpdate(): Promise<boolean> {
   if (devBuild.value) {
     status.value = 'error'
     errorMessage.value = '开发构建无法安装更新，请使用发布版。'
     return false
   }
-  if (!pending) {
-    await checkUpdate()
-    if (!pending) return false
-  } else if (status.value === 'error') {
-    // 失败后点「重试」：先确认服务端有没有更高版本。
-    // 有就换成新的（下面按新版本重新下载，不复用旧版本的 .part；
-    // 旧缓存会在新包下载成功后由 Rust 侧清掉）；
-    // 这次检查如果只是网络失败，pending 会保留，继续从原来的断点续传。
-    await checkUpdate({ silent: true })
-    if (!pending) return false
-  }
-  // 先把引用固定下来：失败重试期间 pending 不能被其他检查替换
+  if (status.value === 'downloading' || status.value === 'preparing') return false
+  if (!pending) return false
+  if (status.value === 'ready' && downloadedVersion === pending.version) return true
+
+  // 先把引用固定下来：下载期间 pending 不能被其他检查替换
   const target = pending
   status.value = 'downloading'
   errorMessage.value = ''
@@ -313,11 +331,63 @@ async function installUpdate(): Promise<boolean> {
     }
     percentage.value = 100
 
+    downloadedVersion = target.version
+    status.value = 'ready'
+    return true
+  } catch (err: any) {
+    status.value = 'error'
+    errorMessage.value = String(err)
+    return false
+  }
+}
+
+/**
+ * 安装更新：没有预下载时先补下载，已下载则直接安装。
+ *
+ * 顺序固定：下载（如需要）-> vpn_prepare_update -> 写本次更新标记 -> update_install_resumed。
+ * Windows 上安装命令会直接退出进程；下载失败时保留 pending 与 info，
+ * 用户点「重试」再次走同一流程，后端从 .part 续传。
+ */
+async function installUpdate(): Promise<boolean> {
+  if (devBuild.value) {
+    status.value = 'error'
+    errorMessage.value = '开发构建无法安装更新，请使用发布版。'
+    return false
+  }
+  if (!pending) {
+    await checkUpdate({ autoDownload: false })
+    if (!pending) return false
+  } else if (status.value === 'error') {
+    // 失败后点「重试」：先确认服务端有没有更高版本。
+    // 有就换成新的（下面按新版本重新下载，不复用旧版本的 .part；
+    // 旧缓存会在新包下载成功后由 Rust 侧清掉）；
+    // 这次检查如果只是网络失败，pending 会保留，继续从原来的断点续传。
+    await checkUpdate({ silent: true, autoDownload: false })
+    if (!pending) return false
+  }
+
+  // 没下好（首次安装 / 上次失败）就先下载；已 ready 且版本一致直接装
+  if (status.value !== 'ready' || downloadedVersion !== pending.version) {
+    const downloaded = await downloadUpdate()
+    if (!downloaded) return false
+  }
+  if (!pending) return false
+  const target = pending
+
+  status.value = 'preparing'
+  errorMessage.value = ''
+  try {
     // 下载完再断 VPN：安装阶段才需要 worker 退出（Windows 上它和主程序是同一个
     // exe，会挡住安装包替换；macOS 上旧 worker 会带着旧隧道继续跑）。
     // 下载期间用户中途又连上 VPN 的窗口，用这个顺序压到最小。
-    status.value = 'preparing'
     await invoke('vpn_prepare_update')
+    // 安装成功后会立刻重启，所以「本次更新」标记必须在安装命令之前落盘。
+    // 安装失败时版本号仍是旧的，下次启动会因版本不匹配丢弃这个标记。
+    await markWhatsNew({
+      version: target.version,
+      notes: info.value?.notes ?? '',
+      date: info.value?.date ?? '',
+    })
     await invoke('update_install_resumed', { rid: target.rid, version: target.version })
     status.value = 'installed'
     return true
@@ -369,6 +439,7 @@ function reset() {
   resumedFrom.value = 0
   upToDate.value = false
   lastCheckedAt.value = 0
+  downloadedVersion = ''
 }
 
 // 每次 useUpdater() 都返回同一份引用：App.vue 的标题栏按钮与设置页共享状态

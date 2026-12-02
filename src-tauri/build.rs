@@ -24,7 +24,23 @@ fn main() {
     } else {
         tauri_build::Attributes::new()
     };
-    tauri_build::try_build(attributes).expect("tauri-build 失败")
+    tauri_build::try_build(attributes).expect("tauri-build 失败");
+
+    // Windows 的测试可执行文件也要声明 comctl32 v6 依赖。
+    //
+    // tauri-build 只把 `resource.lib`（内含 manifest + 图标）作为 `rustc-link-arg-bins`
+    // 传给 bin target，测试目标拿不到清单；而对话框插件依赖的 rfd 静态导入
+    // `comctl32!TaskDialogIndirect`，该导出只在 comctl32 v6（需要 manifest 激活）里存在。
+    // 缺清单时测试进程在 main 之前就以 `0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND` 退出。
+    //
+    // 这里只补一条 manifest dependency，不重复嵌入资源：bin 已有自己的 manifest，
+    // link.exe 不会为它再生成一份；`cargo:rustc-link-arg` 是唯一能覆盖 lib 单测链接的
+    // 指令（`rustc-link-arg-tests` 只认显式的 [[test]] 目标）。
+    if windows {
+        println!(
+            "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+        );
+    }
 }
 
 /// 把 `bundle.macOS.bundleName` 合并进 `TAURI_CONFIG`。

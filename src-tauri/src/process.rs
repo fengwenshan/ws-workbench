@@ -3,6 +3,7 @@
 //! 从 `vpn::platform::common` 里提取出来的通用能力：带超时地跑一个外部命令并把
 //! stdout + stderr 一起收回来。Windows 上同时抑制控制台黑框。
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -68,6 +69,21 @@ pub fn hidden(program: &str) -> Command {
     command
 }
 
+/// 把一个管道读到 EOF 的后台线程。
+///
+/// 必须在等待子进程**之前**起读线程：管道缓冲区（Windows 约 4 KB，管道越大越容易
+/// 撞上）写满后，子进程会阻塞在 `WriteFile` 上永远退不出来。旧实现先 `try_wait`
+/// 轮询、退出后才 `wait_with_output`，于是任何输出略大的命令都会卡到超时。
+/// 现场症状：软件卸载列表一次批量提取上百个图标（几 MB JSON），全部超时 →
+/// 列表里一个图标都没有；而只输出一行的命令看起来一切正常。
+fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = pipe.read_to_end(&mut buffer);
+        buffer
+    })
+}
+
 /// 带超时地执行一个命令，返回 (stdout+stderr, 是否正常退出)
 pub fn run_with_timeout(program: &Path, args: &[&str], timeout: Duration) -> (String, bool) {
     let mut command = Command::new(program);
@@ -89,14 +105,29 @@ pub fn run_with_timeout(program: &Path, args: &[&str], timeout: Duration) -> (St
         Err(e) => return (format!("启动失败: {}", e), false),
     };
 
+    // 边跑边把两个管道抽干，避免子进程写满缓冲区后卡死
+    let stdout_reader = child.stdout.take().map(drain_pipe);
+    let stderr_reader = child.stderr.take().map(drain_pipe);
+
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => {
+                let mut text = stdout_reader
+                    .and_then(|reader| reader.join().ok())
+                    .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                    .unwrap_or_default();
+                if let Some(bytes) = stderr_reader.and_then(|reader| reader.join().ok()) {
+                    text.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                return (text, status.success());
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // 不 join 读线程：子进程若留下了继承管道的孙进程，join 会把
+                    // 这里也卡住；线程会在管道 EOF 后自行结束。
                     return ("执行超时".to_string(), false);
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -104,15 +135,6 @@ pub fn run_with_timeout(program: &Path, args: &[&str], timeout: Duration) -> (St
             Err(e) => return (format!("等待进程失败: {}", e), false),
         }
     }
-
-    let output = match child.wait_with_output() {
-        Ok(output) => output,
-        Err(e) => return (format!("读取输出失败: {}", e), false),
-    };
-
-    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    (text, output.status.success())
 }
 
 /// 启动一个外部程序（不等待），返回值用于日志
@@ -294,6 +316,39 @@ mod tests {
 
         assert!(ok);
         assert!(text.contains("hello"), "实际输出: {}", text);
+    }
+
+    /// 输出大于管道缓冲区时不能卡到超时。
+    ///
+    /// 回归：旧实现先轮询 `try_wait` 再读管道，子进程写满内核缓冲区就阻塞，
+    /// 软件卸载列表批量取图标（几 MB JSON）全部「执行超时」，图标一个都出不来。
+    #[test]
+    fn captures_output_larger_than_pipe_buffer() {
+        #[cfg(target_os = "windows")]
+        let (text, ok) = run_with_timeout(
+            Path::new("cmd.exe"),
+            &[
+                "/c",
+                "for /L %i in (1,1,20000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            ],
+            Duration::from_secs(20),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (text, ok) = run_with_timeout(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -n 20000",
+            ],
+            Duration::from_secs(20),
+        );
+
+        assert!(ok, "命令不应超时/失败: {}", text);
+        assert!(
+            text.len() > 256 * 1024,
+            "大输出被截断，只收到 {} 字节",
+            text.len()
+        );
     }
 
     #[test]

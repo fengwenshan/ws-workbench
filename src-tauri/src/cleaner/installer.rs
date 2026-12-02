@@ -63,6 +63,26 @@ pub fn list_apps(emit: &(dyn Fn(CleanerProgress) + Sync)) -> Result<Vec<Installe
     }
 }
 
+/// 打开应用的安装目录（列表右键菜单）。
+///
+/// 前端只传 app id；实际目录由各平台解析（Windows 注册表 `InstallLocation` /
+/// `DisplayIcon` / 卸载程序目录兜底；macOS 用 bundle 所在目录），不接受任意路径。
+pub fn open_install_dir(app_id: &str, hint: Option<&InstalledApp>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        return super::installer_macos::open_install_dir(app_id, hint);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return super::installer_windows::open_install_dir(app_id, hint);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app_id, hint);
+        Err("当前平台不支持打开安装目录".to_string())
+    }
+}
+
 /// 退出失败时返回给前端的统一结果（弹窗里展示原因，不执行卸载）。
 fn quit_failure_outcome(message: String) -> UninstallOutcome {
     UninstallOutcome {

@@ -1499,6 +1499,8 @@ pub fn run() {
             commands::cleaner_related_files,
             commands::cleaner_force_quit,
             commands::cleaner_delete_related,
+            // 列表右键菜单：打开安装目录（后端按 app id 解析路径）
+            commands::cleaner_open_install_dir,
             // 「系统」页新增页签：屏幕休眠
             commands::keepawake_status,
             commands::keepawake_start,

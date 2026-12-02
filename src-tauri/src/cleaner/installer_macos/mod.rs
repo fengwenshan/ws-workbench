@@ -109,6 +109,29 @@ pub fn uninstall(
     Ok(outcome)
 }
 
+/// 打开应用的安装目录（列表右键菜单）。
+///
+/// `.app` 本身是包，直接 `open` 会启动应用，所以打开的是它所在目录
+/// （通常 `/Applications`）；列表缓存里的安装位置优先，缺失时用 bundle 的父目录。
+pub fn open_install_dir(
+    app_id: &str,
+    hint: Option<&InstalledApp>,
+) -> Result<(), String> {
+    let bundle = bundle_from_id(app_id)?;
+    let location = hint
+        .map(|app| app.install_location.trim().to_string())
+        .filter(|location| !location.is_empty());
+    let dir = match location {
+        Some(location) if Path::new(&location).is_dir() => PathBuf::from(location),
+        _ => bundle
+            .parent()
+            .filter(|parent| parent.is_dir())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "没有找到可打开的安装目录".to_string())?,
+    };
+    crate::commands::open_path(&dir.to_string_lossy())
+}
+
 /// 从 app id（`mac:/Applications/Foo.app`）解析 bundle 路径
 fn bundle_from_id(app_id: &str) -> Result<PathBuf, String> {
     let path = app_id

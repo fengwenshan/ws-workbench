@@ -95,6 +95,23 @@ pub async fn cleaner_list_apps(
     Ok(apps)
 }
 
+/// 打开应用的安装目录（列表右键菜单）。
+///
+/// 目录由后端按 app id 解析（注册表 / 列表缓存 / macOS bundle 父目录），
+/// 前端传不进任意路径；找不到时报错，由列表用 message 提示。
+#[tauri::command]
+pub async fn cleaner_open_install_dir(
+    state: State<'_, CleanerState>,
+    app_id: String,
+) -> Result<(), String> {
+    let hint = cached_app(&state, &app_id).or_else(|| pending_target(&state, &app_id));
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::cleaner::installer::open_install_dir(&app_id, hint.as_ref())
+    })
+    .await
+    .map_err(|err| format!("打开安装目录任务失败: {}", err))?
+}
+
 /// 检测应用是否仍在运行（只读；卸载前用来决定是否弹二次确认）
 #[tauri::command]
 pub async fn cleaner_app_running(

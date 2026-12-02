@@ -238,6 +238,9 @@
 - **beta 流程**：功能合到 `beta`；发布顺序固定「先推远程 `beta` → 再本地/各平台构建 → 最后上传 Gitee」。
   每次推到 beta 的代码都必须对应一个可安装的 beta 发行版，不允许「只有代码没有包」；构建失败补发用同一个 `--version`，不能重新分配 N。
   每发完一个正式版，beta 的 base 版本要抬到正式版之上。
+- **更新日志**：beta 发布由 `pnpm release:beta` 按上一个 tag 自动生成 `CHANGELOG.md`，提交并推送 `beta` 后再构建；
+  正式版合并 `main` 前必须在 `beta` 上跑 `pnpm release:notes`，按上一个正式版 tag 到 HEAD 汇总，提交并推送 `beta`。
+  缺正式版日志时 `release.mjs` 直接失败；不要手改已生成段落，也不要把日志提交留到 `main` 上补。
 - beta 包只发 Gitee 同名发行版与 `updates/beta/latest.json`，不发 GitHub、不触发 GitHub 构建。
 - **产物必须齐**：macOS 出两个 dmg（`aarch64` + `x86_64`，更新载荷是 `.app.tar.gz`）；Windows 出 NSIS `.exe`（更新载荷）+ `.msi`（手工安装）。
 - MSI 依赖 WiX，**必须在 Windows 主机构建**，不能交叉编译；WiX 不接受预发布版本号，脚本会单独注入纯数字 ProductVersion。
@@ -266,6 +269,7 @@
 - [ ] README / docs / 本文件已同步；引用的文件路径与命名仍然成立
 - [ ] 提交信息符合 `type(scope): 中文描述`
 - [ ] 发版相关：版本号只改 `src-tauri/tauri.conf.json`，tag 与清单交给脚本
+- [ ] 发版相关：beta 已自动写 `CHANGELOG.md`；正式版合并前已跑 `pnpm release:notes` 并提交/推送 `beta`
 - [ ] 高风险路径（提权 / 删除 / 卸载 / 安装包）没有带着未验证 TODO 准备发版
 
 ## 16. 现状缺口（待决，不是规则）

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, h, onMounted, ref, watch } from 'vue'
 import { Menu, Modal, Segmented, Switch } from 'ant-design-vue'
 import PaneResizer from '@/components/PaneResizer.vue'
 import { getConfigPath, getStorageInfo, type StorageInfo } from '@/api/config'
@@ -316,24 +316,30 @@ const resumePercent = computed(() => {
 /** 有总大小时用百分比进度条；没有总大小时退化成「已下载 xx」文本 */
 const showProgressBar = computed(
   () =>
-    (updateStatus.value === 'downloading' ||
-      updateStatus.value === 'preparing' ||
-      updateStatus.value === 'installed') &&
-    (totalBytes.value > 0 || updateStatus.value === 'installed'),
+    updateStatus.value === 'downloading' ||
+    updateStatus.value === 'preparing' ||
+    updateStatus.value === 'ready' ||
+    updateStatus.value === 'installed',
 )
 
 const progressPercent = computed(() => {
-  if (updateStatus.value === 'installed') return 100
+  if (updateStatus.value === 'installed' || updateStatus.value === 'ready') return 100
   if (totalBytes.value <= 0) return 0
   return Math.min(100, Math.max(0, Math.floor(percentage.value)))
 })
 
 /** 进度条下面的一行小字：下载中显示百分比与体积，重试时附上续传起点 */
 const progressDetail = computed(() => {
+  if (updateStatus.value === 'ready') {
+    return totalBytes.value > 0
+      ? `更新包已下载（${formatBytes(totalBytes.value)}），等待安装`
+      : '更新包已下载，等待安装'
+  }
+  if (updateStatus.value === 'installed') return '已安装，重启应用生效'
   if (updateStatus.value !== 'downloading' && updateStatus.value !== 'preparing') return ''
   const parts: string[] = []
   if (updateStatus.value === 'downloading') {
-    parts.push(totalBytes.value > 0 ? `下载中 ${progressPercent.value}%` : '下载中')
+    parts.push(totalBytes.value > 0 ? `下载中 ${progressPercent.value}%` : '正在后台下载')
   } else {
     parts.push('正在准备安装')
   }
@@ -350,7 +356,7 @@ const progressDetail = computed(() => {
 const primaryAction = computed<'install' | 'retry' | 'restart' | null>(() => {
   if (updateStatus.value === 'installed') return 'restart'
   if (devBuild.value) return null
-  if (updateStatus.value === 'available') return 'install'
+  if (updateStatus.value === 'ready' || updateStatus.value === 'available') return 'install'
   if (updateStatus.value === 'error' && updateInfo.value) return 'retry'
   return null
 })
@@ -362,11 +368,40 @@ const primaryActionLabel = computed(() => {
     case 'retry':
       return '重试'
     case 'install':
-      return '立即更新'
+      return updateStatus.value === 'ready' ? '安装并重启' : '立即更新'
     default:
       return ''
   }
 })
+
+/** 安装说明：已预下载和仍需下载的文案不同，避免让用户以为还要等一次下载 */
+const updateHint = computed(() => {
+  if (primaryAction.value === 'install') {
+    return updateStatus.value === 'ready'
+      ? '更新包已在后台下载完成；安装时会先断开 VPN，然后重启应用生效。'
+      : '安装时会先断开 VPN，下载完成后重启应用生效。'
+  }
+  if (primaryAction.value === 'retry') {
+    return '重试会先核对版本，再继续下载或安装；安装时会先断开 VPN，然后重启应用生效。'
+  }
+  return ''
+})
+
+/** 发行说明：清单里的 notes 原文展示，保留换行；没有 notes 时不出现入口 */
+function showReleaseNotes() {
+  const notes = updateInfo.value?.notes
+  if (!notes) return
+  Modal.info({
+    title: `v${updateInfo.value?.version} 更新说明`,
+    content: h(
+      'div',
+      { style: 'white-space: pre-wrap; line-height: 1.7; max-height: 60vh; overflow: auto;' },
+      notes,
+    ),
+    okText: '知道了',
+    width: 560,
+  })
+}
 
 async function handlePrimaryAction() {
   if (primaryAction.value === 'restart') {
@@ -390,6 +425,7 @@ function maybeAutoCheck() {
   if (updaterBusy.value) return
   if (
     updateStatus.value === 'available' ||
+    updateStatus.value === 'ready' ||
     updateStatus.value === 'error' ||
     updateStatus.value === 'installed'
   ) {
@@ -521,21 +557,27 @@ function formatBytes(bytes: number): string {
           </div>
           <p v-if="progressDetail" class="update-progress-detail">{{ progressDetail }}</p>
           <p v-if="updateFailed" class="update-error">
-            检查或下载失败：{{ updateErrorMessage || '未知错误' }}
+            检查、下载或安装失败：{{ updateErrorMessage || '未知错误' }}
           </p>
 
-          <div v-if="primaryAction" class="update-actions">
+          <div v-if="primaryAction || updateInfo?.notes" class="update-actions">
             <button
+              v-if="primaryAction"
               class="btn btn-primary btn-xs"
               :disabled="updaterBusy"
               @click="handlePrimaryAction"
             >
               {{ primaryActionLabel }}
             </button>
+            <button
+              v-if="updateInfo?.notes"
+              class="btn btn-secondary btn-xs"
+              @click="showReleaseNotes"
+            >
+              发行说明
+            </button>
           </div>
-          <p v-if="primaryAction === 'install' || primaryAction === 'retry'" class="update-hint">
-            安装时会先断开 VPN，下载完成后重启应用生效。
-          </p>
+          <p v-if="updateHint" class="update-hint">{{ updateHint }}</p>
     </div>
 
     <div data-section="env" class="settings-section">

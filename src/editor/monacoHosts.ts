@@ -11,20 +11,29 @@
  * 整个模块只通过动态 `import()` 使用（见 `HostsEditor.vue`），保证不打开 Hosts 页签就不加载 Monaco。
  */
 import type * as Monaco from 'monaco-editor/esm/vs/editor/editor.api'
+import type { ResolvedTheme } from '@/composables/useTheme'
 import { type HostsTokenKind, tokenizeHostsLine } from '@/utils/hostsTokens'
 
 type MonacoModule = typeof import('monaco-editor/esm/vs/editor/editor.api')
 
 /** Monaco 语言 id（自定义；Monaco 没有内置 hosts） */
 const HOSTS_LANGUAGE_ID = 'hosts'
-/** Monaco 主题 id（配色对齐 src/assets/styles/main.css 的浅色变量） */
-const HOSTS_THEME_ID = 'hosts-light'
+/**
+ * Monaco 主题 id：亮 / 暗各一套，配色对齐 src/assets/styles/main.css 的同名变量。
+ * Monaco 不认 `data-theme` 上的 CSS 变量，主题必须显式切。
+ */
+const HOSTS_THEME_IDS: Record<ResolvedTheme, string> = {
+  light: 'hosts-light',
+  dark: 'hosts-dark',
+}
 
 /** 直接把 Monaco 的编辑器包成组件需要的那几个动作，组件里不出现 Monaco 类型 */
 export interface HostsEditorHandle {
   getValue(): string
   setValue(value: string): void
   setReadOnly(readOnly: boolean): void
+  /** 跟随应用亮暗主题（Monaco 的 setTheme 是全局的，见 createHostsEditor） */
+  setTheme(theme: ResolvedTheme): void
   layout(): void
   dispose(): void
 }
@@ -32,6 +41,8 @@ export interface HostsEditorHandle {
 export interface CreateHostsEditorOptions {
   /** 初始内容（来自 useHosts 的 draft） */
   value: string
+  /** 创建时应用的亮暗主题（此后由 handle.setTheme 跟随切换） */
+  theme: ResolvedTheme
   /** 内容变化（每次编辑都会回调，组件用它同步 draft） */
   onChange: (value: string) => void
   /** 编辑器内按下 ⌘/Ctrl+S */
@@ -72,7 +83,8 @@ async function initHostsMonaco(): Promise<MonacoModule> {
   }
 
   registerHostsLanguage(monaco)
-  monaco.editor.defineTheme(HOSTS_THEME_ID, HOSTS_THEME)
+  monaco.editor.defineTheme(HOSTS_THEME_IDS.light, HOSTS_LIGHT_THEME)
+  monaco.editor.defineTheme(HOSTS_THEME_IDS.dark, HOSTS_DARK_THEME)
   return monaco
 }
 
@@ -119,17 +131,30 @@ function registerHostsLanguage(monaco: MonacoModule): void {
   })
 }
 
+/** 语法着色：亮 / 暗两套 token 颜色（scope 相同，只换色值） */
+function hostTokenRules(dark: boolean): Monaco.editor.ITokenThemeRule[] {
+  return dark
+    ? [
+        { token: 'comment.hosts', foreground: '94a3b8', fontStyle: 'italic' },
+        { token: 'ipv4.hosts', foreground: '60a5fa', fontStyle: 'bold' },
+        { token: 'ipv6.hosts', foreground: 'a78bfa', fontStyle: 'bold' },
+        { token: 'hostname.hosts', foreground: '34d399' },
+        { token: 'invalid.hosts', foreground: 'f87171' },
+      ]
+    : [
+        { token: 'comment.hosts', foreground: '9ca3af', fontStyle: 'italic' },
+        { token: 'ipv4.hosts', foreground: '2563eb', fontStyle: 'bold' },
+        { token: 'ipv6.hosts', foreground: '7c3aed', fontStyle: 'bold' },
+        { token: 'hostname.hosts', foreground: '047857' },
+        { token: 'invalid.hosts', foreground: 'dc2626' },
+      ]
+}
+
 /** 编辑器 chrome 的配色：尽量贴近旧版手绘编辑器的观感 */
-const HOSTS_THEME: Monaco.editor.IStandaloneThemeData = {
+const HOSTS_LIGHT_THEME: Monaco.editor.IStandaloneThemeData = {
   base: 'vs',
   inherit: true,
-  rules: [
-    { token: 'comment.hosts', foreground: '9ca3af', fontStyle: 'italic' },
-    { token: 'ipv4.hosts', foreground: '2563eb', fontStyle: 'bold' },
-    { token: 'ipv6.hosts', foreground: '7c3aed', fontStyle: 'bold' },
-    { token: 'hostname.hosts', foreground: '047857' },
-    { token: 'invalid.hosts', foreground: 'dc2626' },
-  ],
+  rules: hostTokenRules(false),
   colors: {
     'editor.background': '#ffffff',
     'editor.foreground': '#111827',
@@ -162,10 +187,46 @@ const HOSTS_THEME: Monaco.editor.IStandaloneThemeData = {
   },
 }
 
+/** 暗色：底色用 --bg-primary（#1e293b），与编辑器容器的背景连续；输入类控件用 --bg-input（#0f172a） */
+const HOSTS_DARK_THEME: Monaco.editor.IStandaloneThemeData = {
+  base: 'vs-dark',
+  inherit: true,
+  rules: hostTokenRules(true),
+  colors: {
+    'editor.background': '#1e293b',
+    'editor.foreground': '#f1f5f9',
+    'editor.lineHighlightBackground': '#ffffff0a',
+    'editor.lineHighlightBorder': '#00000000',
+    'editorLineNumber.foreground': '#64748b',
+    'editorLineNumber.activeForeground': '#f1f5f9',
+    // 行号槽跟正文同底色，只靠右对齐的数字区分
+    'editorGutter.background': '#1e293b',
+    'editorCursor.foreground': '#f1f5f9',
+    'editor.selectionBackground': '#2563eb66',
+    'editor.inactiveSelectionBackground': '#2563eb33',
+    'editor.selectionHighlightBackground': '#2563eb33',
+    'editorIndentGuide.background1': '#334155',
+    'editorIndentGuide.activeBackground1': '#475569',
+    'editorWidget.background': '#1e293b',
+    'editorWidget.border': '#334155',
+    'editorSuggestWidget.background': '#1e293b',
+    'editorSuggestWidget.border': '#334155',
+    'editorSuggestWidget.selectedBackground': '#334155',
+    'editorHoverWidget.background': '#1e293b',
+    'editorHoverWidget.border': '#334155',
+    'input.background': '#0f172a',
+    'input.border': '#334155',
+    focusBorder: '#3b82f6',
+    'scrollbarSlider.background': '#47556980',
+    'scrollbarSlider.hoverBackground': '#64748b70',
+    'scrollbarSlider.activeBackground': '#94a3b880',
+    'scrollbar.shadow': '#00000000',
+  },
+}
+
 /** 编辑器行为选项：等宽、行号、不折行、Tab = 2 空格，尽量贴近原来的手绘编辑器 */
 const HOSTS_EDITOR_OPTIONS: Monaco.editor.IStandaloneEditorConstructionOptions = {
   language: HOSTS_LANGUAGE_ID,
-  theme: HOSTS_THEME_ID,
   fontSize: 12,
   lineHeight: 18,
   fontFamily: "'SF Mono', Menlo, Consolas, 'Courier New', monospace",
@@ -209,6 +270,8 @@ export async function createHostsEditor(
   options: CreateHostsEditorOptions,
 ): Promise<HostsEditorHandle> {
   const monaco = await loadHostsMonaco()
+  // Monaco 的 setTheme 是全局的：先定主题再建实例，避免亮色闪一帧
+  monaco.editor.setTheme(HOSTS_THEME_IDS[options.theme])
   const model = monaco.editor.createModel(options.value, HOSTS_LANGUAGE_ID)
   const editor = monaco.editor.create(container, { ...HOSTS_EDITOR_OPTIONS, model })
 
@@ -227,6 +290,9 @@ export async function createHostsEditor(
       if (model.getValue() !== value) model.setValue(value)
     },
     setReadOnly: (readOnly: boolean) => editor.updateOptions({ readOnly }),
+    setTheme: (theme: ResolvedTheme) => {
+      monaco.editor.setTheme(HOSTS_THEME_IDS[theme])
+    },
     layout: () => editor.layout(),
     dispose: () => {
       if (disposed) return

@@ -3,8 +3,14 @@ import type { InjectionKey } from 'vue'
 import { safeGet, safeSet } from './safeStorage'
 import { platform } from '@/platform'
 
-/** 工具页标识 */
-export type AppView = 'home' | 'proxy' | 'cleaner' | 'lanshare' | 'settings'
+/** 工具页标识；`whats-new` 只在更新重启后临时出现，不对应 rail 按钮 */
+export type AppView =
+  | 'home'
+  | 'proxy'
+  | 'cleaner'
+  | 'lanshare'
+  | 'settings'
+  | 'whats-new'
 
 const PANE_WIDTH_KEY = 'ws-workbench:layout:tree-width'
 const TREE_COLLAPSED_KEY = 'ws-workbench:layout:tree-collapsed'

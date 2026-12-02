@@ -57,18 +57,21 @@ pnpm exec tauri dev   # 起完整桌面应用
 pnpm build                              # 前端构建
 pnpm exec tauri build                   # 打当前平台安装包
 node scripts/release.mjs --no-publish   # 构建但不发布，产物在 release/
+pnpm release:notes                      # 正式版合并 main 前生成更新日志
 pnpm package:local                      # 复制最新安装包到下载目录并打印 SHA-256
 ```
 
 - 版本唯一来源是 `src-tauri/tauri.conf.json` 的 `version`；改完 push `main`，CI 自动构建、发布并打 tag。
 - Windows 的 exe / msi 必须在 Windows 主机构建（MSI 依赖 WiX，不能交叉编译）；macOS 需要 Apple Silicon 与 Intel 两份 dmg。
 - 发布流程、beta 通道、CI、自动更新：[docs/release.md](docs/release.md)
+- 更新日志：[CHANGELOG.md](CHANGELOG.md)（beta 发布自动写；正式版合并前跑 `pnpm release:notes` 汇总）
 
 ## 文档索引
 
 | 文档 | 内容 |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | 编码与发布硬规则（必读） |
+| [CHANGELOG.md](CHANGELOG.md) | 更新日志（发布脚本维护） |
 | [docs/features.md](docs/features.md) | 功能详解与实现取舍 |
 | [docs/ui.md](docs/ui.md) | 界面规范：颜色令牌（亮/暗）、字号、间距、组件约定、评审清单 |
 | [docs/development.md](docs/development.md) | 开发细节：实机冒烟、重启、双版本共存、平台代码分离、消息订阅 |
