@@ -64,6 +64,36 @@ impl NetworkInfo {
         normalize(&mut interfaces);
         Ok(Self { interfaces })
     }
+
+    /// 一行式网卡清单，给日志做「应用自己到底看到了什么」的快照：
+    /// `en0 mac=BA:FF:88:5E:3A:A2 ip=192.168.1.116/24；utun3 mac=- ip=10.8.0.6`。
+    ///
+    /// 没有地址的网卡只写 MAC；一块网卡都没有时返回占位文案，不会返回空串。
+    pub fn summary(&self) -> String {
+        if self.interfaces.is_empty() {
+            return "（无可展示网卡）".to_string();
+        }
+        self.interfaces
+            .iter()
+            .map(|iface| {
+                let mac = iface.mac.as_deref().unwrap_or("-");
+                let addresses: Vec<String> = iface
+                    .addresses
+                    .iter()
+                    .map(|address| match address.prefix {
+                        Some(prefix) => format!("{}/{prefix}", address.ip),
+                        None => address.ip.clone(),
+                    })
+                    .collect();
+                if addresses.is_empty() {
+                    format!("{} mac={mac}", iface.name)
+                } else {
+                    format!("{} mac={mac} ip={}", iface.name, addresses.join(","))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("；")
+    }
 }
 
 /// 统一收尾：MAC 规范化、地址过滤/排序/去重、接口名排序
@@ -577,6 +607,45 @@ mod tests {
                 assert!(!address.ip.contains("::1"));
             }
         }
+    }
+
+    #[test]
+    fn summary_lists_mac_and_addresses() {
+        let info = NetworkInfo {
+            interfaces: vec![
+                NetworkInterface {
+                    name: "en0".to_string(),
+                    mac: Some("BA:FF:88:5E:3A:A2".to_string()),
+                    addresses: vec![NetworkAddress {
+                        ip: "192.168.1.116".to_string(),
+                        family: "IPv4".to_string(),
+                        prefix: Some(24),
+                    }],
+                },
+                NetworkInterface {
+                    name: "en4".to_string(),
+                    mac: Some("02:12:5D:7D:D1:A2".to_string()),
+                    addresses: Vec::new(),
+                },
+                NetworkInterface {
+                    name: "utun3".to_string(),
+                    mac: None,
+                    addresses: vec![NetworkAddress {
+                        ip: "10.8.0.6".to_string(),
+                        family: "IPv4".to_string(),
+                        prefix: None,
+                    }],
+                },
+            ],
+        };
+        assert_eq!(
+            info.summary(),
+            "en0 mac=BA:FF:88:5E:3A:A2 ip=192.168.1.116/24；en4 mac=02:12:5D:7D:D1:A2；utun3 mac=- ip=10.8.0.6"
+        );
+        assert_eq!(
+            NetworkInfo { interfaces: Vec::new() }.summary(),
+            "（无可展示网卡）"
+        );
     }
 
     /// 真机冒烟：打印「含无地址网卡」的枚举结果，确认 en0 即使没有 IPv4 也能被看到。

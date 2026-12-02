@@ -873,19 +873,22 @@ impl LanShareState {
             }
             return false;
         };
-        let settings = {
+        let (previous, settings) = {
             let mut inner = lock_inner(&self.inner);
             inner.identity_warned = false;
             if inner.settings.fingerprint == mac {
                 return false;
             }
+            let previous = inner.settings.fingerprint.clone();
             inner.settings.fingerprint = mac.clone();
-            inner.settings.clone()
+            (previous, inner.settings.clone())
         };
         match settings::save(app, &settings) {
-            Ok(()) => logs::info(format!("设备 ID 已更新为 {mac}")),
+            Ok(()) => logs::info(format!("设备 ID 已更新为 {mac}（原 {previous}）")),
             // 存不住不影响本次运行，下次冷启动会再读一次网卡
-            Err(err) => logs::warn(format!("设备 ID 已更新为 {mac}，但写入设置失败：{err}")),
+            Err(err) => logs::warn(format!(
+                "设备 ID 已更新为 {mac}（原 {previous}），但写入设置失败：{err}"
+            )),
         }
         true
     }
@@ -915,6 +918,21 @@ impl LanShareState {
         }
         // 启动时再算一遍身份：`from_app` 那一刻网络可能还没就绪
         self.refresh_identity(app);
+        {
+            // 注意：一次取锁拿两个值，别在同一句里连续 lock_inner（会自锁）
+            let inner = lock_inner(&self.inner);
+            logs::info(format!(
+                "设备 ID：{}（{}）",
+                inner.settings.fingerprint,
+                inner.effective_alias()
+            ));
+        }
+        // 一次性把「应用看到的网卡」落日志：现场排查最缺的就是这个视角
+        // （有没有 en0、MAC 是多少、有哪些 IPv4），比事后要用户跑 ifconfig 快得多
+        match crate::netinfo::NetworkInfo::current_including_addressless() {
+            Ok(info) => logs::info(format!("网卡：{}", info.summary())),
+            Err(err) => logs::warn(format!("读取网卡列表失败：{err}")),
+        }
         {
             let inner = lock_inner(&self.inner);
             // 启动前把目录准备好：失败不阻断启动，接收时还会再建一次
