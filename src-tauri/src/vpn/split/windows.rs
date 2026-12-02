@@ -10,7 +10,13 @@
 //! - 与 `split/macos.rs` 互不引用。
 
 use super::*;
-
+use std::ffi::c_void;
+use ::windows::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS};
+use ::windows::Win32::NetworkManagement::IpHelper::{
+    CreateIpForwardEntry2, FreeMibTable, GetIpForwardTable2, InitializeIpForwardEntry,
+    MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+};
+use ::windows::Win32::Networking::WinSock::{AF_INET, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_INET};
 /// Windows：单次主动解析的超时。内网 DNS 正常是毫秒级，1.5s 足够，
 /// 也避免一条不通的上游把整轮解析拖到十几秒。
 #[cfg(target_os = "windows")]
@@ -668,6 +674,17 @@ impl SplitTunnel {
             return failed;
         }
         let index = self.tun_index();
+        // 先走 Win32：`CreateIpForwardEntry2` 一条几十微秒，整批毫秒级；以前这次
+        // PowerShell 在实机要 2 秒。失败（老系统 / 接口还没 up / 权限异常）就退回
+        // 下面原来的脚本路径，行为与以前一致。
+        match ensure_onlink_routes_native(&all, index, 1) {
+            Ok(()) => return failed,
+            Err(e) => session.append_log(&format!(
+                "[分流] 原生下发 {} 条隧道路由失败：{}；退回 PowerShell 脚本",
+                all.len(),
+                e
+            )),
+        }
         match crate::vpn::route::ensure_onlink_routes(&all, index, 1) {
             Ok(()) => {}
             Err(e) => {
@@ -939,9 +956,173 @@ fn teardown_routes_script(cidrs: &[String], index: u32) -> String {
     )
 }
 
+    /// 段路由还没进内核？逐条补齐（幂等）。
+    ///
+    /// 判定「已存在」用的是同一张 `GetIpForwardTable2` 表：一次读表 + 若干次写，
+    /// 不再为每条网段起一次 `Get-NetRoute` / `New-NetRoute`（实机整批 2 秒）。
+    fn ensure_onlink_routes_native(
+        cidrs: &[String],
+        index: u32,
+        metric: u32,
+    ) -> Result<(), String> {
+        if index == 0 {
+            return Err("隧道接口索引为 0，无法下发路由".to_string());
+        }
+        let mut wanted: Vec<(Ipv4Addr, u8)> = Vec::with_capacity(cidrs.len());
+        for cidr in cidrs {
+            wanted.push(parse_cidr(cidr)?);
+        }
+        let existing = existing_routes()?;
+        let mut errors: Vec<String> = Vec::new();
+        for (addr, prefix_len) in &wanted {
+            let already = existing.iter().any(|(if_index, seen, len)| {
+                *if_index == index && seen == addr && *len == *prefix_len
+            });
+            if already {
+                continue;
+            }
+            if let Err(e) = create_onlink_route(index, *addr, *prefix_len, metric) {
+                errors.push(format!("{}/{}: {}", addr, prefix_len, e));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// `a.b.c.d/len` → (地址, 前缀长度)，顺手把主机位抹掉。
+    fn parse_cidr(cidr: &str) -> Result<(Ipv4Addr, u8), String> {
+        let text = cidr.trim();
+        let (addr, len) = text
+            .split_once('/')
+            .ok_or_else(|| format!("网段格式不对：{}", text))?;
+        let addr: Ipv4Addr = addr
+            .parse()
+            .map_err(|_| format!("网段地址不合法：{}", text))?;
+        let len: u8 = len
+            .parse()
+            .map_err(|_| format!("前缀长度不合法：{}", text))?;
+        if len > 32 {
+            return Err(format!("前缀长度不合法：{}", text));
+        }
+        let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+        Ok((Ipv4Addr::from(u32::from(addr) & mask), len))
+    }
+
+    /// 读一次路由表，返回 (接口索引, 目的地址, 前缀长度)。
+    fn existing_routes() -> Result<Vec<(u32, Ipv4Addr, u8)>, String> {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        let rc = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+        if rc != ERROR_SUCCESS || table.is_null() {
+            return Err(format!("读取路由表失败：{:?}", rc));
+        }
+        let mut out = Vec::new();
+        let rows = unsafe { &*table };
+        for i in 0..rows.NumEntries as usize {
+            let row = unsafe { &*rows.Table.as_ptr().add(i) };
+            if let Some(addr) = sockaddr_v4(&row.DestinationPrefix.Prefix) {
+                out.push((row.InterfaceIndex, addr, row.DestinationPrefix.PrefixLength));
+            }
+        }
+        unsafe { FreeMibTable(table as *const c_void) };
+        Ok(out)
+    }
+
+    /// 建一条指向隧道网卡的 on-link 路由（下一跳 0.0.0.0，只写 ActiveStore）。
+    ///
+    /// TODO(platform-verify:windows): 写路由要管理员权限，本机普通权限的 shell 跑不了这条
+    /// 路径；验证步骤：装 beta 包连一次 VPN，看 worker.log 有没有「[分流] IP 规则 … → 隧道」
+    /// 且**没有**「原生下发 … 失败」那行，再看 `Get-NetRoute -InterfaceIndex <隧道索引>`；
+    /// 期望：布线从 2 秒降到毫秒级、路由逐条正确、断开后隧道网卡上的路由清空。
+    fn create_onlink_route(
+        index: u32,
+        addr: Ipv4Addr,
+        prefix_len: u8,
+        metric: u32,
+    ) -> Result<(), String> {
+        let mut row = MIB_IPFORWARD_ROW2::default();
+        unsafe { InitializeIpForwardEntry(&mut row) };
+        row.InterfaceIndex = index;
+        row.DestinationPrefix.Prefix = sockaddr_inet(addr);
+        row.DestinationPrefix.PrefixLength = prefix_len;
+        row.NextHop = sockaddr_inet(Ipv4Addr::UNSPECIFIED);
+        row.Metric = metric;
+        // Protocol / 生命周期都交给 InitializeIpForwardEntry（默认 NETMGMT + 永不过期）
+        let rc = unsafe { CreateIpForwardEntry2(&row) };
+        // 重连 / 并发时可能已经存在：不算失败
+        if rc == ERROR_SUCCESS || rc == ERROR_OBJECT_ALREADY_EXISTS {
+            Ok(())
+        } else {
+            Err(format!("{:?}", rc))
+        }
+    }
+
+    /// `SOCKADDR_INET` → IPv4；不是 IPv4 返回 `None`。
+    fn sockaddr_v4(addr: &SOCKADDR_INET) -> Option<Ipv4Addr> {
+        if unsafe { addr.si_family } != AF_INET {
+            return None;
+        }
+        let bytes = unsafe { addr.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes();
+        Some(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+    }
+
+    /// IPv4 → `SOCKADDR_INET`（`S_addr` 按网络字节序存，取内存顺序）。
+    fn sockaddr_inet(addr: Ipv4Addr) -> SOCKADDR_INET {
+        SOCKADDR_INET {
+            Ipv4: SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 0,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(addr.octets()),
+                    },
+                },
+                sin_zero: [0; 8],
+            },
+        }
+    }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    // ---- 原生路由下发（Win32）----
+
+    #[test]
+    fn cidr_parsing_masks_host_bits() {
+        assert_eq!(
+            parse_cidr("192.168.136.0/22").unwrap(),
+            (Ipv4Addr::new(192, 168, 136, 0), 22)
+        );
+        // 主机位不为 0 也要抹掉：内核只认网络地址
+        assert_eq!(
+            parse_cidr(" 10.1.2.3/24 ").unwrap(),
+            (Ipv4Addr::new(10, 1, 2, 0), 24)
+        );
+        assert_eq!(parse_cidr("0.0.0.0/0").unwrap().1, 0);
+        assert!(parse_cidr("10.0.0.0/33").is_err(), "前缀超范围要拒绝");
+        assert!(parse_cidr("10.0.0.0").is_err(), "缺前缀长度要拒绝");
+        assert!(parse_cidr("10.0.0.300/24").is_err(), "非法地址要拒绝");
+    }
+
+    #[test]
+    fn sockaddr_round_trip_keeps_bytes_in_order() {
+        let addr = Ipv4Addr::new(223, 5, 5, 5);
+        let sockaddr = sockaddr_inet(addr);
+        assert_eq!(unsafe { sockaddr.si_family }, AF_INET);
+        assert_eq!(sockaddr_v4(&sockaddr), Some(addr));
+    }
+
+    /// 读路由表不需要管理员权限，任何一台 Windows 上都应该成功。
+    #[test]
+    fn routing_table_is_readable() {
+        let rows = existing_routes().expect("读路由表不应该失败");
+        println!("路由表 {} 条", rows.len());
+        assert!(!rows.is_empty(), "真实的 Windows 上至少有几条路由");
+    }
+
+
 
     /// 只要收到应答就算通，哪怕答案是 NXDOMAIN：这条探测问的是「隧道通不通」，
     /// 不是「这个域名有没有 A 记录」。
