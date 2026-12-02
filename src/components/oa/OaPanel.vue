@@ -170,6 +170,7 @@ async function doLogin(account: OaAccount, browserId: string) {
         <div class="oa-actions">
           <Dropdown.Button
             size="small"
+            :trigger="['click']"
             :menu="loginMenu(account)"
             :loading="loggingId === account.id"
             :disabled="!!loggingId && loggingId !== account.id"
