@@ -106,3 +106,5 @@ pub struct ExtensionStatus { installed, loaded_in, installed_version, latest_ver
 - [ ] `pnpm build`、`cd src-tauri && cargo test --lib` 绿。
 - [ ] 重启应用，macOS 实机走完整链路：卡片出现 → 安装 → Chrome 扩展页 / 目录打开 → 加载已解压 → 自动提示 → 状态变「已安装」→ 更新后重新加载。
 - [ ] Windows Chrome 的探测 / 打开 / 加载检测标 `TODO(platform-verify:windows)`；360 记入下一期。
+- [x] 2026-12-02 补 360 安全浏览器（`se://extensions/`）与 Edge（`edge://extensions/`）：探测、扩展页、
+  profile 加载检测都已接上，Windows 实机走查见 `TODO(platform-verify:windows)`；360 极速仍未做。

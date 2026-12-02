@@ -33,3 +33,4 @@
 - 局域网分享只做 IPv4、只在本应用之间互通（自定义协议，不与官方 LocalSend 兼容），传输明文、无配对密码；发现端口固定 UDP 53317 并开了端口复用（`SO_REUSEADDR` + `SO_REUSEPORT`），同机同时跑开发版和安装版可以互相发现（HTTP 端口各自从 53317 起顺延）
 - Hosts 在线编辑需要管理员授权；Windows 的提权写入 / UAC 取消 / DNS flush 只做了代码审查，需实机验收；非 UTF-8 的 hosts 文件会被拒绝编辑；没有语法校验，写错条目需自己负责（可随时从备份还原）
 - 更新包的断点续传只在「同版本 + 同下载 URL」内有效；服务端不支持 Range 时会退化为整包重下，系统清掉应用缓存目录后重试也会从 0 开始。Windows 上的「下载 → 退出 → 安装 → 重启」全链路只做了代码审查，需实机验收
+- 浏览器插件的 360 安全浏览器 / Edge 分支：可执行文件与 profile 路径已在 Windows 实机核对（`C:\app\360\360se6\Application\360se.exe`、安装目录下的 `User Data`），但「打开各自的扩展页（`se://extensions/` / `edge://extensions/`）」和「加载已解压后 2 秒内卡片变已安装」还要人工走一遍，见 `src-tauri/src/browser_ext/windows.rs` 的 `TODO(platform-verify:windows)`

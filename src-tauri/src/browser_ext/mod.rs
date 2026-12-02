@@ -1,4 +1,4 @@
-//! 浏览器插件：浏览器探测、扩展页拉起、Chrome 加载检测。
+//! 浏览器插件：浏览器探测、扩展页拉起、Chromium 加载检测。
 //!
 //! 平台代码按 `vpn/platform` 的范式拆：本文件只做分派与探测缓存，
 //! 共享逻辑在 `common.rs`，macOS / Windows 各自实现同一组入口。
@@ -43,9 +43,13 @@ pub fn detect_browsers(force: bool) -> Vec<BrowserInfo> {
     browsers
 }
 
-/// 拉起某个浏览器的扩展管理页（目前只有 Chrome 实现了）。
+/// 拉起某个浏览器的扩展管理页（地址由平台文件给，360 安全浏览器是 `se://extensions/`）。
 pub fn open_extensions(browser_id: &str) -> Result<(), String> {
-    open_url(browser_id, "chrome://extensions")
+    #[cfg(target_os = "macos")]
+    let url = macos::extension_url(browser_id);
+    #[cfg(target_os = "windows")]
+    let url = windows::extension_url(browser_id);
+    open_url(browser_id, url)
 }
 
 /// 用指定浏览器打开一个 URL（OA 登录的 ticket 也走这里）。

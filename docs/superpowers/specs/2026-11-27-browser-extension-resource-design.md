@@ -369,14 +369,19 @@ Rust 单测（`browser_ext::common`）：
   → 2 秒内出现「已安装到 Google Chrome」→ 卡片变「已安装」→ OA 页面 content script 生效。
   更新后扩展页点「重新加载」生效。
 - Windows 实机（`TODO(platform-verify:windows)`）：Chrome 探测、打开扩展页、加载检测；
-  360 下一期，不验收。
+  360 安全浏览器已接入，扩展页为 `se://extensions/`，加载检测待实机走一遍（见文末「风险与后续」）。
 - 本机无法点 Chrome UI 时：用临时 profile + CDP `Extensions.loadUnpacked` 验证加载检测
   （已验证 `Secure Preferences` 结构），界面点击由实机人工完成。
 
 ## 12. 风险与后续
 
-1. **360 安全 / 极速浏览器**下一期做：需要 Windows 实机确认「开发者模式 / 加载已解压」入口，
-   以及 profile 加载检测路径；如果 360 不支持解压加载，再评估拖拽 CRX。
+1. **360 安全 / 极速浏览器**：2026-12-02 补上了 360 安全浏览器（`360se`）：按卸载表
+   `DisplayIcon` / `InstallLocation` 定位 exe、扩展页用 `se://extensions/`、profile 读安装目录下的
+   `User Data`（兼容 `%APPDATA%\360se6\User Data`），仍靠 `location = 4` + 路径相等判定加载。
+   同一次改动把 Edge 也纳入了支持范围（扩展页 `edge://extensions/`，profile 在
+   `%LOCALAPPDATA%\Microsoft\Edge\User Data`），因为 `chrome://extensions` 在 Edge 里打不开。
+   360 极速浏览器（`360chrome`）未做，仍需 Windows 实机确认「开发者模式 / 加载已解压」入口与
+   profile 路径；如果它不支持解压加载，再评估拖拽 CRX。
 2. Chrome 会常驻「开发者模式扩展程序」提示，属于 Chrome 行为，文案里说明点「保留」。
 3. 解压加载的扩展不会自动更新；用户不点「重新加载」就还是旧版，卡片只能提示，无法强制。
 4. 加载检测依赖 Chrome 把 `path` 写进 `Secure Preferences`（Chrome 158 已验证）；若后续版本

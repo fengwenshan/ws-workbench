@@ -31,6 +31,11 @@ pub fn open_url(browser: &InstalledApp, url: &str) -> Result<(), String> {
         .map_err(|err| format!("打开浏览器失败: {err}"))
 }
 
+/// macOS 只支持 Chrome，扩展页固定是 `chrome://extensions`。
+pub fn extension_url(_browser_id: &str) -> &'static str {
+    "chrome://extensions"
+}
+
 fn chrome_profile_roots() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME") else {
         return Vec::new();

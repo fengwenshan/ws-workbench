@@ -74,12 +74,12 @@ export interface ResourceStatus {
   loaded_in: string[]
 }
 
-/** 本机探测到的浏览器（目前只有 Chrome） */
+/** 本机探测到的浏览器（Chrome / Edge / 360 安全浏览器支持加载插件，其余只用于打开地址） */
 export interface BrowserInfo {
   id: string
   name: string
   icon: string | null
-  /** 能否加载 Chrome 扩展；Safari / Firefox 只用于登录打开 */
+  /** 能否加载解压扩展（Chromium 内核的 Chrome / Edge / 360 安全浏览器）；Safari / Firefox 只用于登录打开 */
   supports_extensions: boolean
 }
 

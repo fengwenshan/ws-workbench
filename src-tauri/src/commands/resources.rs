@@ -464,7 +464,7 @@ fn chrome_extension_status(status: &crate::browser_ext::ExtensionStatus) -> Reso
         id: crate::browser_ext::EXT_ID.to_string(),
         name: "Risen OA 浏览器插件".to_string(),
         kind: "chrome-extension".to_string(),
-        description: "用于 Risen OA，在 Chrome 扩展页加载后生效".to_string(),
+        description: "用于 Risen OA，在浏览器扩展页加载后生效".to_string(),
         available: true,
         installed: status.installed,
         installed_version: status.installed_version.clone(),

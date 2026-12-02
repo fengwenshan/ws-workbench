@@ -164,6 +164,68 @@ fn shim_target(shim: &Path) -> Option<PathBuf> {
     None
 }
 
+/// 360 安全浏览器的可执行文件名。
+const SE360_EXE: &str = "360se.exe";
+
+/// 卸载表里的 DisplayName 是否指向 360 安全浏览器。
+///
+/// 不能只匹配「360」：同一厂商还注册了安全卫士、极速浏览器、驱动等条目。
+fn is_360se_name(display_name: &str) -> bool {
+    let name = display_name.trim();
+    name.contains("360安全浏览器") || name.to_ascii_lowercase().contains("360se")
+}
+
+fn is_360se_exe(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.eq_ignore_ascii_case(SE360_EXE))
+        .unwrap_or(false)
+}
+
+/// 定位 360 安全浏览器。
+///
+/// 它允许装到用户自选目录（本机是 `C:\app\360\360se6`），写死默认路径会漏，
+/// 所以先查卸载表（`DisplayIcon` / `InstallLocation`），再退回常见默认目录。
+pub(crate) fn locate_360se() -> Option<PathBuf> {
+    use crate::apps::registry::{index, parse_display_icon};
+
+    for entry in &index().uninstall {
+        if !is_360se_name(&entry.display_name) {
+            continue;
+        }
+        if let Some(icon) = parse_display_icon(&entry.display_icon) {
+            if icon.is_file() && is_360se_exe(&icon) {
+                return Some(icon);
+            }
+        }
+        let location = entry.install_location.trim();
+        if location.is_empty() {
+            continue;
+        }
+        let root = Path::new(location);
+        for candidate in [root.join(SE360_EXE), root.join("Application").join(SE360_EXE)] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    for key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+        let Some(base) = std::env::var_os(key) else {
+            continue;
+        };
+        let candidate = PathBuf::from(base)
+            .join("360")
+            .join("360se6")
+            .join("Application")
+            .join(SE360_EXE);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub fn browsers() -> Vec<InstalledApp> {
     let mut found: Vec<(&str, &str, PathBuf, bool)> = Vec::new();
     let program_roots = ["ProgramFiles", "ProgramFiles(x86)"].map(std::env::var_os);
@@ -181,6 +243,9 @@ pub fn browsers() -> Vec<InstalledApp> {
             }
         }
     }
+    if let Some(se360) = locate_360se() {
+        found.push(("360se", "360安全浏览器", se360, true));
+    }
     for root in &program_roots {
         if let Some(root) = root {
             let edge = PathBuf::from(root)
@@ -189,7 +254,8 @@ pub fn browsers() -> Vec<InstalledApp> {
                 .join("Application")
                 .join("msedge.exe");
             if edge.is_file() {
-                found.push(("edge", "Microsoft Edge", edge, false));
+                // Edge 也是 Chromium，支持「加载已解压的扩展程序」，扩展页是 edge://extensions/
+                found.push(("edge", "Microsoft Edge", edge, true));
                 break;
             }
         }
@@ -477,14 +543,55 @@ mod tests {
         );
     }
 
+    /// Chromium 内核的三个浏览器（Chrome / 360 安全浏览器 / Edge）都支持「加载已解压插件」，
+    /// Firefox 不参与资源卡。
     #[test]
-    fn browser_catalog_marks_only_chrome_as_extension_capable() {
+    fn browser_catalog_marks_only_chromium_browsers_as_extension_capable() {
         for app in browsers() {
-            if app.id == "chrome" {
-                assert!(app.supports_extensions);
-            } else {
-                assert!(!app.supports_extensions);
-            }
+            let expected = matches!(app.id.as_str(), "chrome" | "360se" | "edge");
+            assert_eq!(
+                app.supports_extensions, expected,
+                "{} 的 supports_extensions 不对",
+                app.id
+            );
         }
+    }
+
+    /// 卸载表里的 DisplayName 判定：只认 360 安全浏览器，别把卫士 / 极速误算进来
+    #[test]
+    fn se360_name_matching_is_narrow() {
+        assert!(is_360se_name("360安全浏览器"));
+        assert!(is_360se_name("360安全浏览器 16.1"));
+        assert!(is_360se_name("360SE6"));
+        assert!(!is_360se_name("360安全卫士"));
+        assert!(!is_360se_name("360极速浏览器"));
+        assert!(!is_360se_name("Google Chrome"));
+    }
+
+    /// exe 判定按文件名比较，大小写不敏感
+    #[test]
+    fn se360_exe_matching_ignores_case() {
+        assert!(is_360se_exe(Path::new(r"C:\app\360\360se6\Application\360se.exe")));
+        assert!(is_360se_exe(Path::new(r"C:\app\360\360se6\Application\360SE.EXE")));
+        assert!(!is_360se_exe(Path::new(r"C:\app\360\360se6\Application\360se6.exe")));
+    }
+
+    /// 实机自检：读本机注册表 / 默认目录，确认 360 安全浏览器能被列进浏览器目录
+    #[test]
+    #[ignore = "读本机注册表，手动跑"]
+    fn real_360se_is_detected() {
+        let program = locate_360se().expect("本机应装 360 安全浏览器");
+        assert!(program.is_file(), "定位到的不存在: {}", program.display());
+        let catalog = browsers();
+        let se360 = catalog
+            .iter()
+            .find(|app| app.id == "360se")
+            .expect("浏览器目录里应有 360se");
+        assert!(se360.supports_extensions);
+        assert_eq!(se360.name, "360安全浏览器");
+        assert_eq!(
+            se360.program.canonicalize().unwrap(),
+            program.canonicalize().unwrap()
+        );
     }
 }

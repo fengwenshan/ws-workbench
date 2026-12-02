@@ -27,7 +27,7 @@ pub struct InstalledApp {
     pub program: PathBuf,
     /// 打开方式里的默认项（访达 / 资源管理器）
     pub is_default: bool,
-    /// 能否加载 Chrome 扩展（目前只有 Chrome；Safari / Firefox 只用于登录打开）
+    /// 能否加载 Chrome 扩展（Chromium 内核的 Chrome / Edge / 360 安全浏览器；Safari / Firefox 只用于登录打开）
     pub supports_extensions: bool,
 }
 
@@ -76,8 +76,6 @@ pub fn browsers() -> Vec<InstalledApp> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::editor_bundle;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::mac_icon;
+pub(crate) use macos::{editor_bundle, mac_icon};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{real_executable, windows_app_meta, windows_icons};
+pub(crate) use windows::{locate_360se, real_executable, windows_app_meta, windows_icons};
