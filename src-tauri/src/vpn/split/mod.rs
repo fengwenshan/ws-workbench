@@ -730,6 +730,12 @@ pub struct SplitTunnel {
     /// Windows：写 NRPT 之前（清缓存之前）从系统缓存读到的内网地址，布线首批注入用
     #[cfg(target_os = "windows")]
     pre_connect_seed: Option<Vec<Ipv4Addr>>,
+    /// Windows：布线期间并行解析已知子域的结果（pply_nrpt 起、windows_seed 收）
+    #[cfg(target_os = "windows")]
+    early_resolve: Option<std::sync::mpsc::Receiver<Vec<Ipv4Addr>>>,
+    /// Windows：首批地址里已含「主动解析」的结果，解析线程第 0 轮可以跳过
+    #[cfg(target_os = "windows")]
+    resolved_early: bool,
     /// Windows：NRPT 不可用时退回了「只给隧道网卡配 DNS」
     #[cfg(target_os = "windows")]
     adapter_dns_fallback: bool,
@@ -855,6 +861,10 @@ impl SplitTunnel {
             nrpt_installed: false,
             #[cfg(target_os = "windows")]
             pre_connect_seed: None,
+            #[cfg(target_os = "windows")]
+            early_resolve: None,
+            #[cfg(target_os = "windows")]
+            resolved_early: false,
             #[cfg(target_os = "windows")]
             adapter_dns_fallback: false,
             #[cfg(any(target_os = "windows", target_os = "macos"))]

@@ -89,6 +89,8 @@ pub(super) fn resolve_loop(
     ready: Arc<AtomicBool>,
     usable: Arc<AtomicBool>,
     seed: Vec<Ipv4Addr>,
+    // 布线期间已经并行解析过已知子域（第 0 轮可以跳过串行解析）
+    resolved_early: bool,
     session: VpnSession,
 ) {
     let mut first = true;
@@ -129,7 +131,9 @@ pub(super) fn resolve_loop(
                 }
             }
         }
-        if round % CACHE_ROUNDS_PER_RESOLVE == 0 {
+        // 第 0 轮如果布线期间已经并行解析过（`spawn_early_resolve`），这里不再重跑
+        // 一遍 1.5 秒的查询：答案已经在 seed 里。
+        if round % CACHE_ROUNDS_PER_RESOLVE == 0 && !(round == 0 && resolved_early) {
             found.extend(resolve_all(&resolve_names, &upstreams));
         }
         match sync_dynamic_routes(
@@ -926,6 +930,11 @@ impl SplitTunnel {
         if self.pre_connect_seed.is_none() {
             self.pre_connect_seed = Some(self.collect_cached_seed(session));
         }
+        // 紧接着那次 PowerShell 实机 1.5～3.6 秒，而隧道此时已经通了（路由先装好）：
+        // 并行把已知子域问一遍 VPN DNS，脚本回来时答案已经在手，省掉串行的 1.5 秒。
+        if self.early_resolve.is_none() {
+            self.early_resolve = Some(self.spawn_early_resolve(session));
+        }
         let (mut count, after) = crate::vpn::win_dns::apply_and_list_rules(&self.domains, servers)?;
         self.nrpt_written = true;
         if count > 0 && !crate::vpn::win_dns::rules_cover(&wanted, &after) {
@@ -979,11 +988,58 @@ impl SplitTunnel {
         out
     }
 
+    /// 布线期间并行做一次「主动解析已知子域」，结果由 `windows_seed` 收口。
+    ///
+    /// 隧道接口配置完、隧道路由装好之后就能查了，不必等 NRPT 那个 PowerShell 结束。
+    fn spawn_early_resolve(
+        &self,
+        session: &VpnSession,
+    ) -> std::sync::mpsc::Receiver<Vec<Ipv4Addr>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut names: Vec<String> = self.domains.clone();
+        for sub in session.known_subs() {
+            if !names.iter().any(|item| item == &sub) {
+                names.push(sub);
+            }
+        }
+        let upstreams: Vec<SocketAddrV4> =
+            self.vpn_dns.iter().map(|ip| SocketAddrV4::new(*ip, 53)).collect();
+        std::thread::spawn(move || {
+            let ips = if names.is_empty() || upstreams.is_empty() {
+                Vec::new()
+            } else {
+                resolve_all(&names, &upstreams)
+            };
+            let _ = tx.send(ips);
+        });
+        rx
+    }
+
     /// 布线用的首批内网地址：优先用 `apply_nrpt` 里预取好的结果。
     ///
     /// 没有快照（NRPT 走了别的分支、或热更新时跳过重写）才单独跑一次「扫描 + 清空」。
     pub(super) fn windows_seed(&mut self, session: &VpnSession) -> Vec<Ipv4Addr> {
-        if let Some(seed) = self.pre_connect_seed.take() {
+        if self.pre_connect_seed.is_some() || self.early_resolve.is_some() {
+            let mut seed = self.pre_connect_seed.take().unwrap_or_default();
+            if let Some(rx) = self.early_resolve.take() {
+                match rx.recv_timeout(std::time::Duration::from_millis(1500)) {
+                    Ok(ips) => {
+                        session.append_log(&format!(
+                            "[分流] 布线期间并行解析到 {} 个内网地址，第 0 轮不用再等一次解析",
+                            ips.len()
+                        ));
+                        for ip in ips {
+                            if !seed.contains(&ip) {
+                                seed.push(ip);
+                            }
+                        }
+                        self.resolved_early = true;
+                    }
+                    Err(_) => session.append_log(
+                        "[分流] 并行解析没在 1500 毫秒内回来，第 0 轮照常再解析一次",
+                    ),
+                }
+            }
             return seed;
         }
         match scan_cache_then_flush(&self.rules, &self.server_ips, &self.dynamic, &self.memo, session)
@@ -1027,6 +1083,7 @@ impl SplitTunnel {
         let ready = Arc::clone(&self.ready);
         let usable = Arc::clone(&self.usable);
         let log = session.clone();
+        let resolved_early = self.resolved_early;
         let handle = std::thread::Builder::new()
             .name("ws-dns-resolver".to_string())
             .spawn(move || {
@@ -1043,6 +1100,7 @@ impl SplitTunnel {
                     ready,
                     usable,
                     seed,
+                    resolved_early,
                     log,
                 )
             })
@@ -1271,9 +1329,6 @@ mod tests {
         );
     }
 
-    /// 真机冒烟：系统刚解析过的名字必须能从缓存里读回来（同时验证 `DNS_RECORD`
-    /// 的字段偏移和 `DnsQuery_W` 的参数）。需要联网，所以标 `#[ignore]`：
-    /// `cargo test --lib -- --ignored cache_lookup_reads`
     #[test]
     #[ignore]
     fn cache_lookup_reads_a_name_resolved_by_the_system() {
