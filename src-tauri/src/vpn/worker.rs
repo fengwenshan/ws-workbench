@@ -1792,7 +1792,11 @@ fn run_session(session: &VpnSession, t0: Instant) -> i32 {
     // 上一轮被 SIGKILL 时留下的解析器配置先清掉：macOS 是 `/etc/resolver` 文件
     // （会把内网域名指向一个没人监听的 127.0.0.1:53），Windows 是 NRPT 规则
     // （会把内网域名指向已经断掉的 VPN DNS）。清不干净就是「内网域名全解析不了」。
-    crate::vpn::split::cleanup_stale(&session);
+    //
+    // 这里还不知道这一趟要不要写 NRPT（分流计划要等隧道参数），所以按「会重写」
+    // 的反面处理：先清干净，后面真要写再说 —— 这一步在 worker 启动阶段，早于
+    // 隧道，不在用户等待的「点连接到能用」关键路径上。
+    crate::vpn::split::cleanup_stale(&session, false);
     // 全局模式崩溃现场：macOS 的 DNS 被改到 VPN DNS、标记文件还在；Windows 的
     // 半默认路由还挂在 VPN 网卡上。先还原再连，否则会把残留状态当成「用户自己配的」。
     crate::vpn::fulltunnel::restore_stale(&session);

@@ -788,9 +788,12 @@ impl SplitTunnel {
                 "规则里没有可用的分流动作：请加一条「域名后缀」或「IP / 网段」规则".to_string(),
             );
         }
+        let needs_dns = !plan.domains.is_empty();
         // 上一轮被 SIGKILL 时留下的解析器配置先清掉，否则清不干净的域名
         // 会一直指向一个已经断掉的 DNS（macOS）或一条过期规则（Windows）。
-        cleanup_stale(session);
+        // 有域名规则时 Windows 侧不必单独清：写 NRPT 的脚本第一句就是删同前缀的旧规则，
+        // 这里再起一次 PowerShell 只是让连接多花 1~2 秒。
+        cleanup_stale(session, needs_dns);
 
         // 直连例外会跟着父级后缀进本机转发器，但不会被注入 `/32`；日志里点名，
         // 免得现场看到「这个域名的查询走了 VPN DNS」就以为分流没按规则走。
@@ -807,7 +810,6 @@ impl SplitTunnel {
             ));
         }
 
-        let needs_dns = !plan.domains.is_empty();
         if needs_dns && vpn_dns.is_empty() {
             return Err("服务端没有下发 DNS 地址，内网域名无法解析".to_string());
         }
@@ -1784,9 +1786,11 @@ fn dir_create(dir: &str) -> Result<(), String> {
 /// 的文件（端口每次连接随机，所以按格式辨认）—— 绝不能碰用户自己配的
 /// `/etc/resolver`；Windows 只删 `DisplayName` 带我们前缀的 NRPT 规则，
 /// 同样不碰用户/组策略下发的规则。
-pub fn cleanup_stale(session: &VpnSession) {
+pub fn cleanup_stale(session: &VpnSession, nrpt_will_be_rewritten: bool) {
     #[cfg(target_os = "macos")]
     {
+        // macOS 的解析器文件和 NRPT 无关：每次都按清单清理，写文件由转发器负责
+        let _ = nrpt_will_be_rewritten;
         let manifest = session.dir.join(MANIFEST_FILE);
         if let Ok(text) = std::fs::read_to_string(&manifest) {
             let mut removed = 0usize;
@@ -1810,6 +1814,12 @@ pub fn cleanup_stale(session: &VpnSession) {
     }
     #[cfg(target_os = "windows")]
     {
+        // 本次会重写 NRPT（有域名规则）时跳过：`build_apply_script` 的第一句就是
+        // 删掉同前缀的旧规则，多起一次进程只是在连接路径上白花时间。
+        if nrpt_will_be_rewritten {
+            cleanup_ledger(session);
+            return;
+        }
         match super::win_dns::remove_all_rules() {
             Ok(0) => {}
             Ok(count) => {

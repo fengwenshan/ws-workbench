@@ -50,10 +50,10 @@ const USABLE_PROBE_PORTS: [u16; 2] = [443, 80];
 /// 「没回应」。内网地址全不应答时，一整个来回的代价是 3×2×250 毫秒。
 #[cfg(target_os = "windows")]
 const PROBE_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
-/// VPN DNS 的 53 端口：隧道内一定有应答的目标。内网 443/80 都不回应时，用它兜底
-/// 证明「隧道本身是通的」，不用干等到 6 秒超时。
+/// 向 VPN DNS 发一次 UDP 查询最多等多久。隧道内 RTT 只有几十毫秒，400 毫秒足够；
+/// 这个探测只是兜底（内网 443/80 都不应答时用），不该抢走通知的时间。
 #[cfg(target_os = "windows")]
-const VPN_DNS_PROBE_PORT: u16 = 53;
+const PROBE_DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Windows：每扫几次缓存做一轮字面域名的主动解析（15 秒 / 3 秒 = 5）
 #[cfg(target_os = "windows")]
@@ -177,7 +177,8 @@ pub(super) fn resolve_loop(
             // 没必要等补扫跑完再探（实机那 0.8 秒是白等的）。
             spawn_usable_probe(
                 Arc::clone(&dynamic),
-                server_ips.clone(),
+                upstreams.clone(),
+                resolve_names.first().cloned(),
                 Arc::clone(&usable),
                 Arc::clone(&stop),
                 session.clone(),
@@ -275,7 +276,8 @@ fn classify_probe(result: &std::io::Result<std::net::TcpStream>) -> ProbeOutcome
 #[cfg(target_os = "windows")]
 fn spawn_usable_probe(
     dynamic: Arc<Mutex<BTreeSet<Ipv4Addr>>>,
-    dns: Vec<Ipv4Addr>,
+    upstreams: Vec<SocketAddrV4>,
+    probe_name: Option<String>,
     usable: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     session: VpnSession,
@@ -299,12 +301,20 @@ fn spawn_usable_probe(
                         }
                     }
                 }
-                // 内网地址都不应答（端口没开、主机没起、防火墙丢包）时，退一步看
-                // 隧道本身通不通：VPN DNS 的 53 端口是隧道内一定能应答的目标。
-                // 内网服务不在 443/80 的现场，以前要白等满 6 秒才会通知。
-                for ip in &dns {
-                    if let Some((port, outcome)) = probe_one(*ip, VPN_DNS_PROBE_PORT) {
-                        session.append_log(&probe_ok_message(&outcome, ip, port, started));
+                // 内网地址都不应答（端口没开、主机没起、防火墙丢包）时，退一步证明
+                // 「隧道本身通不通」：直接向 VPN DNS 发一次 UDP 查询，只要收到一个
+                // 应答（NXDOMAIN 也算）就说明包出去又回来了。
+                //
+                // 不能用 TCP 连 53：实机 12-02 这条路上 TCP 握手一个包都收不到
+                // （UDP 查询却一直正常），拿它当探针只能白等满 6 秒。
+                if let Some(name) = probe_name.as_deref() {
+                    if dns_answers(name, &upstreams, PROBE_DNS_TIMEOUT) {
+                        session.append_log(&format!(
+                            "[就绪] 隧道真的通了：VPN DNS {:?} 应答了 {} 的查询（首批地址注入后 {} 毫秒），随后置就绪并通知",
+                            upstreams,
+                            name,
+                            started.elapsed().as_millis()
+                        ));
                         usable.store(true, Ordering::Relaxed);
                         return;
                     }
@@ -314,9 +324,8 @@ fn spawn_usable_probe(
                 }
                 if std::time::Instant::now() >= deadline {
                     session.append_log(&format!(
-                        "[就绪] {} 秒内既没探通内网 443/80，也没探通 VPN DNS 的 {} 端口，先按已连接处理",
-                        USABLE_PROBE_TIMEOUT.as_secs(),
-                        VPN_DNS_PROBE_PORT
+                        "[就绪] {} 秒内既没探通内网 443/80，也没收到 VPN DNS 的应答，先按已连接处理",
+                        USABLE_PROBE_TIMEOUT.as_secs()
                     ));
                     usable.store(true, Ordering::Relaxed);
                     return;
@@ -324,6 +333,34 @@ fn spawn_usable_probe(
                 std::thread::sleep(Duration::from_millis(300));
             }
         });
+}
+
+/// 向 VPN DNS 发一次 A 查询，只关心「有没有应答」。
+///
+/// NXDOMAIN / NOERROR 都算通：包能出隧道、应答能回来，隧道就是活的。名字本身有没有
+/// A 记录与此无关（`risencn.com` 本身就没有，实测每次都空手而归）。
+fn dns_answers(name: &str, upstreams: &[SocketAddrV4], timeout: Duration) -> bool {
+    let id = query_id(name);
+    let Some(query) = dns_client::build_query(name, id) else {
+        return false;
+    };
+    let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    let _ = socket.set_read_timeout(Some(timeout));
+    let mut buf = [0u8; 512];
+    for upstream in upstreams {
+        if socket.send_to(&query, upstream).is_err() {
+            continue;
+        }
+        let Ok((len, _)) = socket.recv_from(&mut buf) else {
+            continue;
+        };
+        if dns_client::is_response_to(&buf[..len], id) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 探一次；能证明隧道通就返回端口和结论，不能就 `None`。
@@ -905,6 +942,51 @@ fn teardown_routes_script(cidrs: &[String], index: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只要收到应答就算通，哪怕答案是 NXDOMAIN：这条探测问的是「隧道通不通」，
+    /// 不是「这个域名有没有 A 记录」。
+    #[test]
+    fn dns_probe_counts_any_answer_even_nxdomain() {
+        use std::net::{IpAddr, SocketAddrV4, UdpSocket};
+
+        let upstream = UdpSocket::bind("127.0.0.1:0").expect("绑定假上游");
+        let addr = upstream.local_addr().expect("上游地址");
+        let worker = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (len, from) = upstream.recv_from(&mut buf).expect("上游应收到查询");
+            let mut resp = buf[..len].to_vec();
+            resp[2] |= 0x80;
+            resp[3] = (resp[3] & 0xf0) | 0x03;
+            resp[6..12].fill(0);
+            let _ = upstream.send_to(&resp, from);
+        });
+        let IpAddr::V4(ip) = addr.ip() else {
+            panic!("假上游应在 IPv4 上");
+        };
+        assert!(dns_answers(
+            "nope.example.com",
+            &[SocketAddrV4::new(ip, addr.port())],
+            Duration::from_millis(500)
+        ));
+        worker.join().expect("假上游线程");
+    }
+
+    /// 一个应答都收不到就是不通，别把「没应答」当成通（否则通知又变回提前弹）。
+    #[test]
+    fn dns_probe_reports_no_answer() {
+        use std::net::{IpAddr, SocketAddrV4, UdpSocket};
+
+        let silent = UdpSocket::bind("127.0.0.1:0").expect("绑定不说话的端口");
+        let addr = silent.local_addr().expect("上游地址");
+        let IpAddr::V4(ip) = addr.ip() else {
+            panic!("应在 IPv4 上");
+        };
+        assert!(!dns_answers(
+            "nope.example.com",
+            &[SocketAddrV4::new(ip, addr.port())],
+            Duration::from_millis(150)
+        ));
+    }
 
     /// 扫描和清空必须在同一次 PowerShell 里、且扫描在前：顺序反了首批 /32 就没了。
     #[test]
