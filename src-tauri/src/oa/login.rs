@@ -140,12 +140,17 @@ fn client() -> Result<Client, String> {
         .map_err(|err| format!("创建 CAS 请求失败: {err}"))
 }
 
-async fn check_login(client: &Client, username: &str, password: &str) -> Result<(), String> {
+async fn check_login(
+    cas_base: &str,
+    client: &Client,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
     let mut form = HashMap::new();
     form.insert("username", encrypt_credential(username)?);
     form.insert("password", encrypt_credential(password)?);
     let response = client
-        .post(format!("{CAS_BASE}/cas/doLogin"))
+        .post(format!("{cas_base}/cas/doLogin"))
         .form(&form)
         .send()
         .await
@@ -176,15 +181,25 @@ async fn check_login(client: &Client, username: &str, password: &str) -> Result<
 
 /// 走 CAS 登录，返回带 ticket 的 OA 地址。调用方必须**立刻**把它交给浏览器。
 pub async fn login_ticket(username: &str, password: &str) -> Result<String, String> {
+    login_ticket_at(CAS_BASE, OA_SERVICE, username, password).await
+}
+
+/// 可注入 CAS 地址/service 的实现，供本地 mock 测完整 ticket 流程。
+async fn login_ticket_at(
+    cas_base: &str,
+    service: &str,
+    username: &str,
+    password: &str,
+) -> Result<String, String> {
     if username.trim().is_empty() || password.is_empty() {
         return Err("账号或密码为空".to_string());
     }
     let client = client()?;
-    check_login(&client, username, password).await?;
+    check_login(cas_base, &client, username, password).await?;
 
     let page = client
-        .get(format!("{CAS_BASE}/cas/login"))
-        .query(&[("service", OA_SERVICE)])
+        .get(format!("{cas_base}/cas/login"))
+        .query(&[("service", service)])
         .send()
         .await
         .map_err(|err| format!("连接 CAS 失败，请先连接 VPN 或检查网络: {err}"))?;
@@ -211,8 +226,8 @@ pub async fn login_ticket(username: &str, password: &str) -> Result<String, Stri
     let fields = build_fields(hidden, username, password)?;
 
     let response = client
-        .post(format!("{CAS_BASE}/cas/login"))
-        .query(&[("service", OA_SERVICE)])
+        .post(format!("{cas_base}/cas/login"))
+        .query(&[("service", service)])
         .form(&fields)
         .send()
         .await
@@ -300,6 +315,71 @@ mod tests {
         let expected = encrypt_credential("alice").unwrap();
         assert_eq!(fields.get("username").map(String::as_str), Some(expected.as_str()));
         assert_ne!(fields.get("password").map(String::as_str), Some("secret"));
+    }
+
+    #[test]
+    fn mock_cas_returns_ticket_and_reuses_cookie_jar() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        let server = std::thread::spawn(move || {
+            for (index, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let mut buffer = [0u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..read]).to_string());
+                let (status, headers, body) = match index {
+                    0 => (
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        r#"{"num":1}"#.to_string(),
+                    ),
+                    1 => (
+                        "200 OK",
+                        "Content-Type: text/html\r\nSet-Cookie: JSESSIONID=abc; Path=/cas\r\n",
+                        r#"<form><input name="lt" value="LT-1"/><input name="execution" value="e1"/></form>"#.to_string(),
+                    ),
+                    _ => (
+                        "302 Found",
+                        "Location: https://oa.risencn.com:9508/typt/api/risen/home/index.do?ticket=ST-mock-1\r\n",
+                        String::new(),
+                    ),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                if index >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let ticket = tauri::async_runtime::block_on(login_ticket_at(
+            &base,
+            OA_SERVICE,
+            "alice",
+            "secret",
+        ))
+        .unwrap();
+        assert!(ticket.contains("ticket=ST-mock-1"), "{ticket}");
+        server.join().unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "应该正好三次请求");
+        assert!(
+            requests[2].to_lowercase().contains("cookie: jsessionid=abc"),
+            "提交登录时应带上 CAS cookie: {}",
+            requests[2]
+        );
     }
 
     #[test]

@@ -163,6 +163,7 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 - 隐藏字段解析：`<input>` 属性顺序、单双引号、空 value 跳过。
 - ticket 提取：绝对 / 相对 Location、缺 ticket、host 不是 `oa.risencn.com` 拒绝。
 - 账号合并：新增、重名拒绝、编辑留空不改密码、删除。
+- 本地 mock CAS：`doLogin` → 登录页隐藏字段 → 表单 POST（带 CAS cookie）→ 302 ticket 的完整链路。
 
 真机 / 集成：
 
