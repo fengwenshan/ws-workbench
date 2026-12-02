@@ -91,6 +91,7 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=
        ```
      `GITEE_TOKEN` 放 `env.local`（beta 必填）。脚本会创建 `v<base>-beta.<N>` 发行版、上传 exe / msi / dmg，并把 `updates/beta/latest.json` 合并写回 Gitee（三个平台条目按平台合并，不覆盖另一个平台）。`--no-publish` 只用于不想上传的本机试装，正式发版不要带。
   4. 完成检查：Gitee 发行版列表里能看到 `v<base>-beta.<N>`，附件包含 macOS 两个 dmg（Intel + Apple Silicon）和 Windows exe + msi；`updates/beta/latest.json` 平台条目不缺；产物对应的提交就是这次推送的 beta HEAD。
+  5. **发完自动清本地产物**：beta 发布成功后，脚本删掉 `release/` 下的 dmg 与 `.app.tar.gz`（含 `.sig`），并删掉 `src-tauri/target` 下的所有顶层目录（`debug`、`release`、`aarch64-apple-darwin` / `x86_64-apple-darwin` 这类三元组目录、`test-tmp`），`target` 目录本身和 `CACHEDIR.TAG`、`.rustc_info.json` 留着。清理时机是「本机能出的平台都发完了」：macOS 上先 `aarch64` 再 `x86_64`，第二个架构传完才统一删，否则清掉 `target` 会让下一个架构从头重编；Windows 只有自己，发布成功就清。只在本机出一个架构、或这一批不再由本机构建时，加 `--clean` 本次就清；想留着产物（连续试装、手工核对附件）加 `--no-clean`。`release/` 里的清单（`latest.json` / `beta-latest.json`）、Windows 的 exe / msi 不在清理范围；上传失败时脚本非 0 退出，也什么都不删。
 
 - **发布正式版**：`beta` 合进 `main` 后 push。CI 的 preflight 读 `tauri.conf.json` 的版本号，
   该版本没发过才构建（并发/重复 push 不会重复发版）；发完自动打 `v<version>` tag。

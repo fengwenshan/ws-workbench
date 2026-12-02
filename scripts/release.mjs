@@ -13,6 +13,9 @@
  *   node scripts/release.mjs --beta           # beta 通道：只发 Gitee（需要 GITEE_TOKEN）
  *   node scripts/release.mjs --beta --no-publish   # 只构建 beta 包，不发布；
  *                                            # 版本解析仍可能访问 Gitee，完全离线请加 --version
+ *   node scripts/release.mjs --beta --clean   # 这次发布成功就删 release/ 的 dmg、app.tar.gz
+ *                                            # 并删 target 下所有目录（不等本机其它架构）
+ *   node scripts/release.mjs --beta --no-clean     # 发布成功后保留上面这些产物
  *
  * Windows 的安装包（NSIS 的 exe + MSI）必须在 Windows 主机上构建：Tauri 打 MSI
  * 依赖 WiX，跨平台交叉编译拿不到；脚本会自动把 exe 作为更新载荷、MSI 作为
@@ -43,6 +46,12 @@
  * Gitee 上的 updates/beta/latest.json。发布需要 GITEE_TOKEN；加 --no-publish
  * 只跳过发布（不带 --version 时版本解析仍可能访问 Gitee；要完全离线请同时传
  * --version），也不做回滚预检。
+ *
+ * 发布成功后清本地产物：删 release/ 的 dmg、app.tar.gz（含 .sig），删掉
+ * src-tauri/target 下的所有顶层目录（debug / release / 目标三元组目录 / test-tmp）。默认等本机能出的
+ * 平台都发完再清（macOS 是 aarch64 + x86_64 两个架构都传完），`--clean` 本次就清，
+ * `--no-clean` 不清。
+ * 上传失败时脚本直接退出，不会删还没传上去的包。
  */
 // 先加载 env / env.local（GITEE_TOKEN 等），再读下面的环境变量
 import './load-env.mjs'
@@ -65,6 +74,7 @@ import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { request as httpsRequest } from 'node:https'
+import { cleanAfterPublish } from './clean-artifacts.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const TAURI_DIR = join(ROOT, 'src-tauri')
@@ -105,6 +115,13 @@ const BETA = process.argv.includes('--beta')
  * 免得平台键写错还白跑一次完整构建（两个文件的清单要保持一致）。
  */
 const BETA_PLATFORM_KEYS = ['windows-x86_64', 'darwin-aarch64', 'darwin-x86_64']
+/**
+ * beta 发布成功后的本地清理：默认等本机能出的平台都发完再清（见 cleanLocalArtifacts），
+ * `--no-clean` 关掉，`--clean` 不等其它平台、本次发布成功就清。
+ * 只影响 beta 通道；正式通道的产物由 CI 收集，不在本机清。
+ */
+const CLEAN = !process.argv.includes('--no-clean')
+const CLEAN_NOW = process.argv.includes('--clean')
 
 const require = createRequire(import.meta.url)
 /**
@@ -1092,6 +1109,27 @@ async function missingBetaPlatforms(currentKey) {
   return BETA_PLATFORM_KEYS.filter((key) => !keys.includes(key))
 }
 
+/**
+ * 发布成功后的本地清理：删 release/ 的 dmg、app.tar.gz，删 target 下的所有顶层目录
+ * （debug、release、aarch64-apple-darwin / x86_64-apple-darwin 这类三元组目录、test-tmp）。
+ *
+ * 默认等「本机能出的平台都发完了」再清：macOS 上先把 Apple Silicon 和 Intel 两个架构
+ * （共两个 dmg + 两个 .app.tar.gz）都传上 Gitee，第二次跑完才统一删；否则清掉 target
+ * 会让下一个架构从头重编一遍。`--clean` 强制本次就清，`--no-clean` 完全不清。
+ * 判断和执行在 scripts/clean-artifacts.mjs，这里只负责传路径和开关。
+ */
+function cleanLocalArtifacts(platform, missing) {
+  cleanAfterPublish({
+    platformKey: platform.key,
+    missing,
+    releaseDir: OUT_DIR,
+    targetDir: join(TAURI_DIR, 'target'),
+    clean: CLEAN,
+    cleanNow: CLEAN_NOW,
+    log,
+  })
+}
+
 /** beta 发布主流程：构建当前平台 → 写本地 beta 清单 → 调 gitee-sync --beta */
 async function releaseBeta() {
   ensureBetaGuards()
@@ -1187,14 +1225,17 @@ async function releaseBeta() {
   const missing = await missingBetaPlatforms(platform.key)
   if (missing.length === 0) {
     log('三个平台都已发布，无需补齐')
-    return
+  } else {
+    log(`还缺平台: ${missing.join(', ')}`)
+    log('在对应机器上 checkout 同一个提交，用同一个 --version 再跑一次：')
+    log(`  node scripts/release.mjs --beta --version ${version}`)
+    if (missing.includes('darwin-x86_64')) {
+      log('（macOS 补 Intel 版再加 --target x86_64-apple-darwin）')
+    }
   }
-  log(`还缺平台: ${missing.join(', ')}`)
-  log('在对应机器上 checkout 同一个提交，用同一个 --version 再跑一次：')
-  log(`  node scripts/release.mjs --beta --version ${version}`)
-  if (missing.includes('darwin-x86_64')) {
-    log('（macOS 补 Intel 版再加 --target x86_64-apple-darwin）')
-  }
+
+  // 走到这里说明产物已经传上 Gitee；失败路径会 throw，不会清掉还没上传的包
+  cleanLocalArtifacts(platform, missing)
 }
 
 async function main() {
