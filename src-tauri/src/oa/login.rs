@@ -154,7 +154,7 @@ async fn check_login(
         .form(&form)
         .send()
         .await
-        .map_err(|err| format!("连接 CAS 失败，请先连接 VPN 或检查网络: {err}"))?;
+        .map_err(|err| format!("连接 CAS 失败，请检查网络（公司内网可直接登录，否则先连接 VPN）: {err}"))?;
     let status = response.status();
     if status.is_redirection() {
         return Ok(());
@@ -202,7 +202,7 @@ async fn login_ticket_at(
         .query(&[("service", service)])
         .send()
         .await
-        .map_err(|err| format!("连接 CAS 失败，请先连接 VPN 或检查网络: {err}"))?;
+        .map_err(|err| format!("连接 CAS 失败，请检查网络（公司内网可直接登录，否则先连接 VPN）: {err}"))?;
     let status = page.status();
     if status.is_redirection() {
         let location = page
@@ -231,7 +231,7 @@ async fn login_ticket_at(
         .form(&fields)
         .send()
         .await
-        .map_err(|err| format!("提交 CAS 登录失败，请先连接 VPN 或检查网络: {err}"))?;
+        .map_err(|err| format!("提交 CAS 登录失败，请检查网络（公司内网可直接登录，否则先连接 VPN）: {err}"))?;
     let status = response.status();
     if status.is_redirection() {
         let location = response

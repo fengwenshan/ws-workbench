@@ -279,7 +279,7 @@ openconnect 探测失败时，代理页给出按平台区分的安装引导：ma
 
 ### Risen OA（多账号登录）
 
-左侧工具栏「Risen OA」：右侧列出本机保存的多个 OA 账号（账号、备注、上次登录），支持添加 / 编辑 / 删除；密码只存后端加密文件，列表不回显。点某个账号的「登录」后，ws-workbench 按 OA 现有客户端的 CAS 流程走：AES-192-ECB 加密账号密码 → `POST /cas/doLogin` 预检 → 取登录页隐藏字段 → 表单提交，**不消费**服务端 302 里的 service ticket，而是把带 ticket 的 URL 直接交给选定的浏览器（系统默认浏览器，或菜单里探测到的 Chrome / Edge / Safari / Firefox 等）。浏览器兑换 ticket、自己写 HttpOnly cookie 并落在 `typt/api/risen/home/index.do`，应用不碰 cookie。登录按钮是分体按钮：左半边直接用系统默认浏览器打开，右半边菜单列出「默认浏览器」和探测到的浏览器（Chrome / Edge / Safari / Firefox / Arc / Brave），想指定浏览器就选菜单；即使一个具体浏览器都探测不到，默认浏览器仍然可用。密码错误、VPN 未连、CAS 改版、浏览器拉起失败都会在界面提示；日志只记阶段与错误，不记密码、ticket、cookie。
+Risen OA 的账号管理挂在 VPN 详情页里：只有选中 server 为 `vpn.risencn.com:1218` 的那份配置时，右侧详情才出现「Risen OA」账号区（连接状态 / 告警之后，连接器与代理模式之前），其它配置不显示；左侧工具栏不再单独占一个 OA 页。账号区列出本机保存的多个 OA 账号（账号、备注、上次登录），支持添加 / 编辑 / 删除；密码只存后端加密文件，列表不回显。点某个账号的「登录」后，ws-workbench 按 OA 现有客户端的 CAS 流程走：AES-192-ECB 加密账号密码 → `POST /cas/doLogin` 预检 → 取登录页隐藏字段 → 表单提交，**不消费**服务端 302 里的 service ticket，而是把带 ticket 的 URL 直接交给选定的浏览器（系统默认浏览器，或菜单里探测到的 Chrome / Edge / Safari / Firefox 等）。浏览器兑换 ticket、自己写 HttpOnly cookie 并落在 `typt/api/risen/home/index.do`，应用不碰 cookie。登录按钮是分体按钮：左半边直接用系统默认浏览器打开，右半边菜单列出「默认浏览器」和探测到的浏览器（Chrome / Edge / Safari / Firefox / Arc / Brave），想指定浏览器就选菜单；即使一个具体浏览器都探测不到，默认浏览器仍然可用。不要求 VPN 已连接：公司内网直接登录，不在内网时由 CAS 请求报网络错误；密码错误、CAS 改版、浏览器拉起失败都会在界面提示；日志只记阶段与错误，不记密码、ticket、cookie。
 
 ### 设置
 

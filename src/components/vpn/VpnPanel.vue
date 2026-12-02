@@ -12,6 +12,7 @@ import VpnInstallGuide from './VpnInstallGuide.vue'
 import VpnLogDrawer from './VpnLogDrawer.vue'
 import VpnProfileDialog from './VpnProfileDialog.vue'
 import VpnRoutePreview from './VpnRoutePreview.vue'
+import OaAccounts from '@/components/oa/OaAccounts.vue'
 import VpnRuleDialog from './VpnRuleDialog.vue'
 import VpnStatusDot from './VpnStatusDot.vue'
 import PaneResizer from '@/components/PaneResizer.vue'
@@ -161,6 +162,12 @@ const effectiveProfileLabel = computed(() => {
   if (name && server) return `${name}（${server}）`
   return name || server || '另一份配置'
 })
+
+/** 只有这份 VPN 配置显示 Risen OA 账号；不要求已连接（公司内网可直接登录） */
+const OA_VPN_SERVER = 'vpn.risencn.com:1218'
+const isOaProfile = computed(
+  () => (vpn.selectedProfile?.server ?? '').trim().toLowerCase() === OA_VPN_SERVER,
+)
 
 /** 提示属于正在生效的那条隧道，不能挂在另一份未连接的配置下面 */
 const showWarnings = computed(
@@ -698,6 +705,11 @@ watch(
             </button>
           </div>
 
+          <!-- Risen OA 账号：只对 vpn.risencn.com:1218 这份配置显示；不要求 VPN 已连接 -->
+          <section v-if="isOaProfile" class="oa-vpn-section" data-oa-section>
+            <OaAccounts compact />
+          </section>
+
           <!-- 只有 Linux 还允许手动指定 openconnect 才显示位置：macOS / Windows 都用安装包内置副本，
                内置副本是安装好就有的，显示出来只是噪音。Linux 下指定后要能改：跟着给出「更改 / 移除」，
                不用重装或清数据目录。 -->
@@ -1181,6 +1193,11 @@ watch(
   border-radius: var(--radius-lg);
   background: var(--bg-primary);
 }
+.oa-vpn-section {
+  padding-top: 20px;
+  border-top: 1px solid var(--border-color);
+}
+
 .import-hint {
   font-size: 12px;
   color: var(--primary);

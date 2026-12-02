@@ -8,8 +8,9 @@
 
 员工进 Risen OA 要先过 CAS 登录。现有 `risen-app-tools`（Electron）把账号密码保存在本地
 SQLite，由本地 Node 代理按 CAS 流程登录并把 cookie 留在代理里，供它自己的接口调用。
-ws-workbench 需要的是：左侧工具栏多一个「Risen OA」，右侧列出多个账号，选一个点登录，
-**在外部浏览器里直接是已登录的 OA**。
+ws-workbench 需要的是：把 Risen OA 多账号登录挂在 VPN 配置里——选中 server 为
+`vpn.risencn.com:1218` 的那份配置时，详情页出现账号区，选一个点登录，
+**在外部浏览器里直接是已登录的 OA**。不要求 VPN 已连接（公司内网可直接登录）。
 
 用户确认的入口与落地页：
 
@@ -24,7 +25,7 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 
 目标：
 
-- 左侧工具栏新增「Risen OA」入口，右侧是多账号列表。
+- 只有 `vpn.risencn.com:1218` 这份 VPN 配置的详情页出现 Risen OA 账号区（添加 / 编辑 / 删除 / 登录）；不单独占左侧工具栏。
 - 账号可添加 / 编辑 / 删除；密码加密落盘，列表接口不返回密码。
 - 选账号点「登录」：后端走 CAS（AES 加密账号密码 + 表单 + 302）拿到 service ticket，
   立刻用检测到的浏览器打开 ticket URL；成功后刷新该账号的「上次登录」时间。
@@ -116,15 +117,17 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 
 ### 6.1 入口
 
-- `useWorkbenchLayout` 的 `AppView` 增加 `'oa'`；`selectTool('oa')`。
-- `App.vue` 图标栏在 LANLink 与「系统」之间加一个 24×24 描边图标，`aria-label="Risen OA"`；
-  `railSolo` 对 OA 生效（没有左侧模块栏）。
-- 内容区 `v-show="view === 'oa'"` 渲染 `OaPanel`。
+- 不再有独立的 OA 工具栏 / 页面（`AppView` 不加 `'oa'`）。
+- `VpnPanel` 在 `vpn.selectedProfile.server.trim().toLowerCase() === "vpn.risencn.com:1218"`
+  时，在详情区渲染 `<OaAccounts compact />`：位置在连接状态 / 告警之后，连接器与代理模式之前；
+  其它 VPN 配置不显示。
+- 不要求 VPN 已连接：在公司内网直接登录；不在内网且未连 VPN 时由 CAS 请求返回网络错误，
+  提示「先连接 VPN 后重试」。登录不会自动拨 VPN。
 
-### 6.2 账号页（`src/components/oa/OaPanel.vue`）
+### 6.2 账号区（`src/components/oa/OaAccounts.vue`）
 
-- 页头：标题「Risen OA」，右上「添加账号」（页面唯一主按钮）。
-- 账号卡片网格（`minmax(240px, 1fr)`）：首字母头像、账号、备注、上次登录时间、
+- 标题「Risen OA」+「添加账号」（VPN 页已有连接主按钮，这里的添加用普通按钮，不抢主按钮）。
+- 账号卡片网格（`minmax(260px, 1fr)`）：首字母头像、账号、备注、上次登录时间、
   [登录] [编辑] [删除]。
 - 空态：还没有账号，提示添加。
 - 登录：分体按钮（antd `Dropdown.Button`）——主按钮用系统默认浏览器，右侧箭头菜单列出

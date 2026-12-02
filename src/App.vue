@@ -38,7 +38,6 @@ import VpnStatusDot from "@/components/vpn/VpnStatusDot.vue";
 import SettingsPanel from "@/components/settings/SettingsPanel.vue";
 import CleanerPanel from "@/components/cleaner/CleanerPanel.vue";
 import LanSharePanel from "@/components/lanshare/LanSharePanel.vue";
-import OaPanel from "@/components/oa/OaPanel.vue";
 import QuickOpenPalette from "@/components/QuickOpenPalette.vue";
 import AttachmentPreview from "@/components/AttachmentPreview.vue";
 import { detectVcsMany } from "@/api/project";
@@ -153,7 +152,6 @@ const railSolo = computed(
     (view.value === "proxy" && vpnMenuCollapsed.value) ||
     (view.value === "cleaner" && cleanerMenuCollapsed.value) ||
     (view.value === "lanshare" && lanMenuCollapsed.value) ||
-    view.value === "oa" ||
     (view.value === "settings" && settingsMenuCollapsed.value),
 );
 
@@ -896,20 +894,6 @@ async function handlePack(project: ProjectConfig, asZip: boolean = false) {
             <!-- 有未读消息时右上角红点（不挡点击，纯展示） -->
             <span v-if="lanUnread > 0" class="rail-unread-dot" aria-hidden="true"></span>
           </button>
-          <!-- Risen OA：多账号登录后打开外部浏览器 -->
-          <button
-            class="rail-btn"
-            :class="{ active: view === 'oa' }"
-            :aria-current="view === 'oa' ? 'page' : undefined"
-            aria-label="Risen OA"
-            @click="selectTool('oa')"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3.5" y="7.5" width="17" height="12" rx="2" />
-              <path d="M9 7.5V6a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1.5" />
-              <path d="M3.5 12.5h17" />
-            </svg>
-          </button>
           <!-- 清理工具：系统清理（软件卸载 + 内存占用） -->
           <button
             class="rail-btn"
@@ -1025,11 +1009,6 @@ async function handlePack(project: ProjectConfig, asZip: boolean = false) {
         <!-- LANLink 工具 -->
         <div v-show="view === 'lanshare'" class="workspace-body">
           <LanSharePanel :active="view === 'lanshare'" :menu-collapsed="lanMenuCollapsed" />
-        </div>
-
-        <!-- Risen OA 工具 -->
-        <div v-show="view === 'oa'" class="workspace-body">
-          <OaPanel />
         </div>
 
         <!-- 设置工具 -->

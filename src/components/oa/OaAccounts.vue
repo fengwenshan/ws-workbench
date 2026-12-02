@@ -10,6 +10,8 @@ import {
 } from '@/api/oa'
 import OaAccountModal from './OaAccountModal.vue'
 
+defineProps<{ compact?: boolean }>()
+
 const accounts = ref<OaAccount[]>([])
 const browsers = ref<BrowserInfo[]>([])
 const loading = ref(true)
@@ -111,12 +113,11 @@ async function doLogin(account: OaAccount, browserId: string) {
 </script>
 
 <template>
-  <div class="oa-page">
+  <div class="oa-accounts" :class="{ 'is-compact': compact }">
     <header class="oa-head">
-      <h3>Risen OA</h3>
+      <h4>Risen OA</h4>
       <Button
         v-if="accounts.length > 0 || loadError"
-        type="primary"
         @click="openAdd"
       >添加账号</Button>
     </header>
@@ -133,7 +134,7 @@ async function doLogin(account: OaAccount, browserId: string) {
 
     <div v-else-if="accounts.length === 0" class="oa-empty">
       <p>还没有保存的 OA 账号</p>
-      <Button type="primary" @click="openAdd">添加账号</Button>
+      <Button @click="openAdd">添加账号</Button>
     </div>
 
     <div v-else class="oa-grid">
@@ -190,14 +191,14 @@ async function doLogin(account: OaAccount, browserId: string) {
 </template>
 
 <style scoped>
-.oa-page {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 24px;
+.oa-accounts {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
+}
+
+.oa-accounts.is-compact .oa-empty {
+  min-height: 140px;
 }
 
 .oa-head {
@@ -207,9 +208,9 @@ async function doLogin(account: OaAccount, browserId: string) {
   gap: 12px;
 }
 
-.oa-head h3 {
+.oa-head h4 {
   margin: 0;
-  font-size: 16px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -305,8 +306,7 @@ async function doLogin(account: OaAccount, browserId: string) {
 }
 
 .oa-empty {
-  flex: 1;
-  min-height: 240px;
+  min-height: 160px;
   display: flex;
   flex-direction: column;
   align-items: center;
