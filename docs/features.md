@@ -281,6 +281,11 @@ openconnect 探测失败时，代理页给出按平台区分的安装引导：ma
 
 顶部「检查更新」卡片显示当前版本，只有查到更高版本时才多显示一行高亮的「最新版本」并出现「立即更新」（右上角「重新检测」会顺带检查一次更新）；下载/安装进度就地显示，下载中断后点「重试」会从断点续传（见 [自动更新](release.md)）；下面显示运行环境（操作系统、架构、可执行文件后缀、是否需要提权、配置文件位置、各网卡的 MAC 与全部 IP —— 多 IP 逐条列出），以及附件实际落盘位置（可直接打开目录）。
 
+「资源」分区管理两条可下载组件：
+
+- **DeepSeek 工作区插件**：查 Gitee / GitHub 的最新版本，下载 zip 安装到 DSH profile，装完提示重启 DeepSeek。
+- **Risen OA 浏览器插件**：先探测本机浏览器（macOS 找 `/Applications`、`~/Applications` 下的 Google Chrome，Windows 找 Program Files / Program Files (x86) / LocalAppData 下的 Chrome），一个都没探测到就整卡不显示。点「安装」先下载 Gitee `risen-oa-chrome` 仓库 `dist` 分支的 `risen-oa-chrome.zip`（版本取 `build-info.txt`），解压到数据目录的 `browser-extensions/risen-oa-chrome/`（固定路径，浏览器记住的就是它），再打开插件的扩展管理页和托管目录；用户按「开发者模式 → 加载已解压的扩展程序」选该目录加载。应用只读扫描 Chrome profile 的 `Preferences` / `Secure Preferences`（`extensions.settings.*` 里 `location = 4`、路径规范化后等于托管目录、未被禁用），确认加载后提示「已安装到 Google Chrome」并刷新状态；只探测到一个浏览器时直接装，多个时按钮弹出浏览器菜单。检查更新与 DeepSeek 插件一致：进设置页静默查一次（5 分钟缓存），顶部「重新检测」强制刷新，有更新时显示「有更新」；更新替换托管目录后需在扩展页点「重新加载」生效。360 安全 / 极速浏览器下一期支持。
+
 「用编辑器打开项目」使用的应用查找优先级为专用路径 > 标准安装位置 > 记住的路径 > 内置资源 > PATH（Windows 上还有注册表，位置在标准安装位置之前）；VPN 连接器探测不走这条：macOS 与 Windows 都只认安装包内置副本，不向外找。其中「选择安装目录」入口在 macOS / Windows 上都不再提供。macOS 与 Linux 下分别检查 `/Applications`、Homebrew 前缀以及 PATH 里的 `/usr/bin`、`/usr/local/bin`（这是「打开方式」的应用定位，与 VPN 连接器无关）。
 
 ### 托盘

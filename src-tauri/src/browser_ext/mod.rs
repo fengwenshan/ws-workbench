@@ -1,0 +1,80 @@
+//! 浏览器插件：浏览器探测、扩展页拉起、Chrome 加载检测。
+//!
+//! 平台代码按 `vpn/platform` 的范式拆：本文件只做分派与探测缓存，
+//! 共享逻辑在 `common.rs`，macOS / Windows 各自实现同一组入口。
+
+mod common;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+compile_error!("浏览器插件目前只实现 macOS 与 Windows");
+
+pub use common::{
+    ensure_latest, extension_status, managed_dir, uninstall, BrowserInfo, ExtensionStatus, EXT_ID,
+};
+
+use std::path::Path;
+use std::sync::Mutex;
+
+/// 浏览器探测要起 `sips` / PowerShell 取图标，结果进程内缓存。
+static CACHE: Mutex<Option<Vec<BrowserInfo>>> = Mutex::new(None);
+
+/// 探测本机浏览器；`force=true` 忽略缓存（资源卡「重新检测」）。
+pub fn detect_browsers(force: bool) -> Vec<BrowserInfo> {
+    if !force {
+        if let Ok(cache) = CACHE.lock() {
+            if let Some(browsers) = cache.as_ref() {
+                return browsers.clone();
+            }
+        }
+    }
+    let browsers = platform_detect();
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some(browsers.clone());
+    }
+    browsers
+}
+
+fn platform_detect() -> Vec<BrowserInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::detect()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::detect()
+    }
+}
+
+/// 拉起某个浏览器的扩展管理页（目前只有 Chrome 实现了）。
+pub fn open_extensions(browser_id: &str) -> Result<(), String> {
+    let browsers = detect_browsers(false);
+    let browser = browsers
+        .iter()
+        .find(|browser| browser.id == browser_id)
+        .ok_or_else(|| format!("未检测到浏览器 {browser_id}"))?;
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_extensions(browser)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_extensions(browser)
+    }
+}
+
+/// 该浏览器是否已经加载了托管目录里的扩展。
+pub fn is_loaded(browser_id: &str, managed: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_loaded(browser_id, managed)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_loaded(browser_id, managed)
+    }
+}

@@ -183,7 +183,7 @@ pub struct ExtensionStatus {
 ```
 
 行内容：id `risen-oa-chrome`，kind `chrome-extension`，名称「Risen OA 浏览器插件」，
-描述「在 Chrome 里使用 Risen OA 浏览器插件」。
+描述「用于 Risen OA，在 Chrome 扩展页加载后生效」。
 
 ### 7.4 命令
 
@@ -270,15 +270,15 @@ pub struct BrowserInstallResult {
 - `update_available` = 远端版本 > 本地版本（数字段比较，复用 `version_segments` /
   `version_newer`），远端回退不提示。
 - `error` = 远端检查失败原因；检查失败不清空本地已下载状态，旧包仍可加载。
-- `resource_install` 的 `note`：已下载且未加载时不写常驻说明；已加载时写「已在 <浏览器> 启用」；
-  更新后写「更新后请在扩展页点「重新加载」」。
+- `note`：已加载时不写常驻说明，前端用 `loaded_in` + 浏览器名在卡片底部显示
+  「已在 Google Chrome 启用」（成功色）；有更新时后端写「更新后请在浏览器扩展页点「重新加载」生效」。
 
 ## 8. 前端设计
 
 ### 8.1 卡片与隐藏
 
 - 后端没探测到浏览器时不返回该行；前端按 `kind` 渲染，不做额外平台判断。
-- 名称「Risen OA 浏览器插件」，描述「在 Chrome 里使用 Risen OA 浏览器插件」。
+- 名称「Risen OA 浏览器插件」，描述「用于 Risen OA，在 Chrome 扩展页加载后生效」。
 - 状态文案（仅 `chrome-extension`）：
   - 检查失败 → 检查失败；有更新 → 有更新；`loaded_in` 非空 → 已安装；已下载 → 已下载；否则未安装。
 - 版本行：`本地 0.0.1 · 最新 0.0.1`，有更新时 `本地 0.0.1 → 最新 0.0.2`。

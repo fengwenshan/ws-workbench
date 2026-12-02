@@ -17,7 +17,7 @@ mod hosts;
 // 局域网分享（发现 + HTTP 收发）
 mod lanshare;
 // 「设置 → 资源」：DSH 插件等资源的检查/下载/安装/卸载
-mod resources;
+pub(crate) mod resources;
 // `pub(crate)`：cleaner 模块要复用 openwith 里的图标提取（mac_icon / windows_icons）
 pub(crate) mod openwith;
 mod project;

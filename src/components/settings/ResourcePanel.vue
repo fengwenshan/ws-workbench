@@ -1,13 +1,19 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
-import { Button, Modal, message } from "ant-design-vue";
+import { h, onMounted, onUnmounted, ref } from "vue";
+import { Button, Dropdown, Modal, message } from "ant-design-vue";
 import {
+  browserExtensionInstall,
+  browserExtensionLoaded,
+  browserExtensionUpdate,
+  listBrowsers,
   listOpenWithApps,
   resourceInstall,
   resourceList,
   resourceUninstall,
+  type BrowserInfo,
   type ResourceStatus,
 } from "@/api/system";
+import ChromeExtensionGuide from "./ChromeExtensionGuide.vue";
 
 const emit = defineEmits<{
   /** 检查/安装在忙，设置页顶部「重新检测」按钮据此显示检测中 */
@@ -15,11 +21,23 @@ const emit = defineEmits<{
 }>();
 
 const resources = ref<ResourceStatus[]>([]);
+const browsers = ref<BrowserInfo[]>([]);
 const loading = ref(false);
 const busyId = ref("");
 const root = ref<HTMLElement | null>(null);
 const deepseekIcon = ref<string | null>(null);
 let loaded = false;
+
+const guideOpen = ref(false);
+const guideBrowser = ref<BrowserInfo | null>(null);
+const guidePath = ref("");
+const guideWaiting = ref(false);
+const guideLoaded = ref(false);
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let pollToken = 0;
+
+const POLL_INTERVAL = 2000;
+const POLL_TIMEOUT = 3 * 60 * 1000;
 
 /** DeepSeek 方块图标：复用「打开方式」里取到的应用图标 */
 async function loadDeepseekIcon() {
@@ -28,6 +46,14 @@ async function loadDeepseekIcon() {
     deepseekIcon.value = apps.find((app) => app.id === "deepseek")?.icon ?? null;
   } catch {
     deepseekIcon.value = null;
+  }
+}
+
+async function loadBrowsers(force = false) {
+  try {
+    browsers.value = await listBrowsers(force);
+  } catch {
+    browsers.value = [];
   }
 }
 
@@ -47,7 +73,17 @@ async function load(force: boolean) {
 
 /** 设置页顶部「重新检测」调用：强制忽略 5 分钟缓存再查一遍 */
 async function recheck() {
+  await loadBrowsers(true);
   await load(true);
+}
+
+function isExtension(resource: ResourceStatus) {
+  return resource.kind === "chrome-extension";
+}
+
+/** 还没加载这个扩展的浏览器；用于「安装到浏览器」 */
+function installCandidates(resource: ResourceStatus) {
+  return browsers.value.filter((browser) => !resource.loaded_in.includes(browser.id));
 }
 
 async function install(resource: ResourceStatus) {
@@ -65,11 +101,134 @@ async function install(resource: ResourceStatus) {
   }
 }
 
+function browserMenu(resource: ResourceStatus) {
+  return {
+    items: installCandidates(resource).map((browser) => ({
+      key: browser.id,
+      label: browser.name,
+      icon: browser.icon
+        ? () =>
+            h("img", {
+              src: browser.icon!,
+              alt: "",
+              style: "width:16px;height:16px;border-radius:4px;object-fit:cover",
+            })
+        : undefined,
+    })),
+    onClick: ({ key }: { key: string | number }) => {
+      const browser = browsers.value.find((item) => item.id === String(key));
+      if (browser) void installToBrowser(resource, browser);
+    },
+  };
+}
+
+function loadedNames(resource: ResourceStatus) {
+  return resource.loaded_in
+    .map((id) => browsers.value.find((browser) => browser.id === id)?.name ?? id)
+    .join("、");
+}
+
+function replaceResource(status: ResourceStatus) {
+  const index = resources.value.findIndex((item) => item.id === status.id);
+  if (index >= 0) resources.value[index] = status;
+  else resources.value.push(status);
+}
+
+async function installToBrowser(resource: ResourceStatus, browser: BrowserInfo) {
+  if (busyId.value) return;
+  busyId.value = resource.id;
+  emit("busy", true);
+  try {
+    const result = await browserExtensionInstall(browser.id);
+    replaceResource(result.status);
+    guideBrowser.value = result.browser;
+    guidePath.value = result.install_path;
+    guideLoaded.value = false;
+    guideWaiting.value = true;
+    guideOpen.value = true;
+    if (!result.opened) {
+      message.warning(
+        result.open_error || "扩展页没有自动打开，请手动打开 chrome://extensions",
+      );
+    }
+    startPolling(result.browser);
+  } catch (err) {
+    message.error(`安装失败: ${err}`);
+  } finally {
+    busyId.value = "";
+    emit("busy", false);
+  }
+}
+
+function stopPolling() {
+  pollToken += 1;
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  guideWaiting.value = false;
+}
+
+function startPolling(browser: BrowserInfo) {
+  stopPolling();
+  const token = ++pollToken;
+  const deadline = Date.now() + POLL_TIMEOUT;
+  guideWaiting.value = true;
+
+  const tick = async () => {
+    if (token !== pollToken) return;
+    try {
+      if (await browserExtensionLoaded(browser.id)) {
+        if (token !== pollToken) return;
+        guideLoaded.value = true;
+        guideWaiting.value = false;
+        message.success(`已安装到 ${browser.name}`);
+        await load(false);
+        return;
+      }
+    } catch {
+      // 读不到配置就继续等，超时后自然停下
+    }
+    if (Date.now() > deadline) {
+      guideWaiting.value = false;
+      return;
+    }
+    if (token === pollToken) {
+      pollTimer = setTimeout(tick, POLL_INTERVAL);
+    }
+  };
+  pollTimer = setTimeout(tick, POLL_INTERVAL);
+}
+
+function closeGuide() {
+  guideOpen.value = false;
+  stopPolling();
+}
+
+async function updateExtension(resource: ResourceStatus) {
+  busyId.value = resource.id;
+  emit("busy", true);
+  try {
+    const status = await browserExtensionUpdate();
+    replaceResource(status);
+    message.success("已更新，请在浏览器扩展页点「重新加载」生效");
+    await load(false);
+  } catch (err) {
+    message.error(`更新失败: ${err}`);
+  } finally {
+    busyId.value = "";
+    emit("busy", false);
+  }
+}
+
 function uninstall(resource: ResourceStatus) {
+  const extension = isExtension(resource);
   Modal.confirm({
     title: `卸载 ${resource.name}？`,
-    content: "会从 DeepSeek 配置里移除插件，重启 DeepSeek 后生效。",
-    okText: "卸载",
+    content: extension
+      ? "先在浏览器扩展页移除插件，再删除本地文件；否则浏览器里会留下损坏的条目。"
+      : "会从 DeepSeek 配置里移除插件，重启 DeepSeek 后生效。",
+    okText: extension ? "删除本地文件" : "卸载",
     okButtonProps: { danger: true },
     cancelText: "取消",
     onOk: async () => {
@@ -77,7 +236,9 @@ function uninstall(resource: ResourceStatus) {
       emit("busy", true);
       try {
         await resourceUninstall(resource.id);
-        message.success("已卸载，重启 DeepSeek 后生效");
+        message.success(
+          extension ? "已删除，记得在浏览器扩展页移除插件" : "已卸载，重启 DeepSeek 后生效",
+        );
         await load(false);
       } catch (err) {
         message.error(`卸载失败: ${err}`);
@@ -90,17 +251,23 @@ function uninstall(resource: ResourceStatus) {
 }
 
 function iconFor(resource: ResourceStatus) {
+  if (resource.icon) return resource.icon;
   return resource.kind === "dsh-plugin" ? deepseekIcon.value : null;
 }
 
 function fallbackText(resource: ResourceStatus) {
-  return resource.kind === "dsh-plugin" ? "DS" : "C";
+  return resource.kind === "dsh-plugin" ? "DS" : "OA";
 }
 
 function statusText(resource: ResourceStatus) {
   if (!resource.available) return "暂未开放";
   if (resource.error) return "检查失败";
   if (resource.update_available) return "有更新";
+  if (isExtension(resource)) {
+    if (resource.loaded_in.length > 0) return "已安装";
+    if (resource.installed) return "已下载";
+    return "未安装";
+  }
   if (resource.installed) return "已安装";
   return "未安装";
 }
@@ -109,6 +276,9 @@ function statusClass(resource: ResourceStatus) {
   if (!resource.available) return "is-muted";
   if (resource.error) return "is-error";
   if (resource.update_available) return "is-update";
+  if (isExtension(resource) && resource.installed && resource.loaded_in.length === 0) {
+    return "is-muted";
+  }
   if (resource.installed) return "is-ok";
   return "is-muted";
 }
@@ -130,9 +300,13 @@ onMounted(() => {
   // 设置页只挂载一次（v-show 常驻），进来约 0.6s 后静默检查一次，别和首屏抢网络
   if (!loaded) setTimeout(() => void load(false), 600);
   void loadDeepseekIcon();
+  void loadBrowsers();
   window.addEventListener("ws-focus-resources", focus);
 });
-onUnmounted(() => window.removeEventListener("ws-focus-resources", focus));
+onUnmounted(() => {
+  window.removeEventListener("ws-focus-resources", focus);
+  stopPolling();
+});
 
 defineExpose({ recheck, rechecking: loading });
 </script>
@@ -167,28 +341,82 @@ defineExpose({ recheck, rechecking: loading });
             {{ statusText(resource) }}
           </span>
           <div class="res-actions">
-            <Button
-              v-if="resource.available && (!resource.installed || resource.update_available)"
-              type="primary"
-              size="small"
-              :loading="busyId === resource.id"
-              @click="install(resource)"
-            >{{ resource.installed ? "更新" : "下载安装" }}</Button>
-            <Button
-              v-if="resource.available && resource.installed"
-              size="small"
-              danger
-              :loading="busyId === resource.id"
-              @click="uninstall(resource)"
-            >卸载</Button>
-            <Button v-if="!resource.available" size="small" disabled>敬请期待</Button>
+            <template v-if="!isExtension(resource)">
+              <Button
+                v-if="resource.available && (!resource.installed || resource.update_available)"
+                type="primary"
+                size="small"
+                :loading="busyId === resource.id"
+                @click="install(resource)"
+              >{{ resource.installed ? "更新" : "下载安装" }}</Button>
+              <Button
+                v-if="resource.available && resource.installed"
+                size="small"
+                danger
+                :loading="busyId === resource.id"
+                @click="uninstall(resource)"
+              >卸载</Button>
+              <Button v-if="!resource.available" size="small" disabled>敬请期待</Button>
+            </template>
+
+            <template v-else>
+              <Button
+                v-if="resource.update_available"
+                type="primary"
+                size="small"
+                :loading="busyId === resource.id"
+                @click="updateExtension(resource)"
+              >更新</Button>
+
+              <template v-if="!resource.update_available && installCandidates(resource).length > 0">
+                <Dropdown
+                  v-if="installCandidates(resource).length > 1"
+                  :trigger="['click']"
+                  :menu="browserMenu(resource)"
+                >
+                  <Button
+                    :type="resource.update_available ? 'default' : 'primary'"
+                    size="small"
+                    :loading="busyId === resource.id"
+                  >{{ resource.installed ? "安装到浏览器" : "安装" }}</Button>
+                </Dropdown>
+                <Button
+                  v-else
+                  :type="resource.update_available ? 'default' : 'primary'"
+                  size="small"
+                  :loading="busyId === resource.id"
+                  @click="installToBrowser(resource, installCandidates(resource)[0])"
+                >{{ resource.installed ? "安装到浏览器" : "安装" }}</Button>
+              </template>
+
+              <Button
+                v-if="resource.installed"
+                size="small"
+                danger
+                :loading="busyId === resource.id"
+                @click="uninstall(resource)"
+              >卸载</Button>
+            </template>
           </div>
         </div>
 
         <p v-if="resource.error" class="res-error">{{ resource.error }}</p>
+        <p
+          v-else-if="isExtension(resource) && resource.loaded_in.length > 0"
+          class="res-note is-ok"
+        >已在 {{ loadedNames(resource) }} 启用</p>
         <p v-else-if="resource.note && resource.available" class="res-note">{{ resource.note }}</p>
       </article>
     </div>
+
+    <ChromeExtensionGuide
+      :open="guideOpen"
+      :browser="guideBrowser"
+      :path="guidePath"
+      :waiting="guideWaiting"
+      :loaded="guideLoaded"
+      @close="closeGuide"
+    />
   </section>
 </template>
 
@@ -265,10 +493,10 @@ defineExpose({ recheck, rechecking: loading });
 .res-icon-dsh-plugin .res-icon-text {
   color: var(--on-primary);
 }
-.res-icon-chrome-extensions {
+.res-icon-chrome-extension {
   background: var(--warning-soft);
 }
-.res-icon-chrome-extensions .res-icon-text {
+.res-icon-chrome-extension .res-icon-text {
   color: var(--warning-text);
 }
 
@@ -350,9 +578,10 @@ defineExpose({ recheck, rechecking: loading });
 
 .res-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
-  flex-shrink: 0;
 }
 
 .res-error,
@@ -366,5 +595,8 @@ defineExpose({ recheck, rechecking: loading });
 }
 .res-note {
   color: var(--warning-text);
+}
+.res-note.is-ok {
+  color: var(--success-text);
 }
 </style>

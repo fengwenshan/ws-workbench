@@ -1,5 +1,5 @@
 //! 「设置 → 资源」：可下载资源的远端版本检查、下载、解压；DSH 文件安装复用 deepseek 模块。
-//! 本期实现 DeepSeek 工作区插件；Chrome 插件只占位。
+//! 浏览器插件（Risen OA）的下载 / 托管 / 加载检测在 `browser_ext`，这里只做资源行与命令编排。
 //!
 //! 版本检查与下载走多源：默认 **Gitee 优先、GitHub 兜底**（国内直连 GitHub 容易超时）。
 //! Gitee 走 `raw/dist` 分支上的 `latest.json` + zip 直链（不用 API 令牌、下载快）；
@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tauri::AppHandle;
+
+use crate::browser_ext::BrowserInfo;
 
 use crate::commands::deepseek::{dsh_home, dsh_running};
 
@@ -413,6 +416,12 @@ pub struct ResourceStatus {
     pub update_available: bool,
     pub error: Option<String>,
     pub note: Option<String>,
+    /// 浏览器插件的托管目录；DSH 资源为 None
+    pub install_path: Option<String>,
+    /// 浏览器插件的包图标（data URL）；DSH 资源仍由前端取应用图标
+    pub icon: Option<String>,
+    /// 已确认加载该扩展的浏览器 id
+    pub loaded_in: Vec<String>,
 }
 
 pub(crate) fn dsh_plugin_status(home: &Path, force: bool) -> ResourceStatus {
@@ -438,41 +447,158 @@ pub(crate) fn dsh_plugin_status(home: &Path, force: bool) -> ResourceStatus {
         update_available,
         error,
         note: None,
+        install_path: None,
+        icon: None,
+        loaded_in: Vec::new(),
     }
 }
 
-fn chrome_placeholder() -> ResourceStatus {
+/// 浏览器插件行：`installed` 只代表已下载，`loaded_in` 才是浏览器里真的加载了。
+fn chrome_extension_status(status: &crate::browser_ext::ExtensionStatus) -> ResourceStatus {
+    let note = if status.update_available {
+        Some("更新后请在浏览器扩展页点「重新加载」生效".to_string())
+    } else {
+        None
+    };
     ResourceStatus {
-        id: "chrome-extensions".to_string(),
-        name: "Chrome 插件".to_string(),
-        kind: "chrome-extensions".to_string(),
-        description: "Chrome 插件管理".to_string(),
-        available: false,
-        installed: false,
-        installed_version: None,
-        latest_version: None,
-        update_available: false,
-        error: None,
-        note: Some("Chrome 插件管理规划中".to_string()),
+        id: crate::browser_ext::EXT_ID.to_string(),
+        name: "Risen OA 浏览器插件".to_string(),
+        kind: "chrome-extension".to_string(),
+        description: "用于 Risen OA，在 Chrome 扩展页加载后生效".to_string(),
+        available: true,
+        installed: status.installed,
+        installed_version: status.installed_version.clone(),
+        latest_version: status.latest_version.clone(),
+        update_available: status.update_available,
+        error: status.error.clone(),
+        note,
+        install_path: Some(status.install_path.clone()),
+        icon: status.icon.clone(),
+        loaded_in: status.loaded_in.clone(),
     }
 }
 
-/// 资源清单：DeepSeek 插件那一条要联网查最新版本（`curl`，超时 8 秒 ×2 个源），
-/// 所以必须离开主线程，否则打开「设置 → 资源」时窗口直接卡住。
+fn extension_status_now(data_dir: &Path, force: bool) -> ResourceStatus {
+    let browsers = crate::browser_ext::detect_browsers(false);
+    let loaded = |id: &str, path: &Path| crate::browser_ext::is_loaded(id, path);
+    let status = crate::browser_ext::extension_status(data_dir, &browsers, force, &loaded);
+    chrome_extension_status(&status)
+}
+
+/// 资源清单：DeepSeek 插件要联网查最新版本（`curl`，超时 8 秒 ×2 个源），
+/// 浏览器插件要读 Chrome profile 判断是否已加载；都离开主线程。
 #[tauri::command]
-pub async fn resource_list(force: bool) -> Result<Vec<ResourceStatus>, String> {
+pub async fn resource_list(app: AppHandle, force: bool) -> Result<Vec<ResourceStatus>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let browsers = crate::browser_ext::detect_browsers(force);
         let home = dsh_home()?;
-        Ok(vec![dsh_plugin_status(&home, force), chrome_placeholder()])
+        let mut items = vec![dsh_plugin_status(&home, force)];
+        if !browsers.is_empty() {
+            let data_dir = crate::config::data_dir(&app)?;
+            let loaded = |id: &str, path: &Path| crate::browser_ext::is_loaded(id, path);
+            let status =
+                crate::browser_ext::extension_status(&data_dir, &browsers, force, &loaded);
+            items.push(chrome_extension_status(&status));
+        }
+        Ok(items)
     })
     .await
     .map_err(|err| format!("读取资源列表失败: {err}"))?
+}
+
+/// 探测本机浏览器；资源卡的选择器与状态文案用。
+#[tauri::command]
+pub async fn list_browsers(force: bool) -> Vec<BrowserInfo> {
+    tauri::async_runtime::spawn_blocking(move || crate::browser_ext::detect_browsers(force))
+        .await
+        .unwrap_or_default()
+}
+
+/// 一次「安装到浏览器」的结果：包是否就绪、扩展页是否拉起、最新资源状态。
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowserInstallResult {
+    pub browser: BrowserInfo,
+    pub install_path: String,
+    pub opened: bool,
+    pub open_error: Option<String>,
+    pub status: ResourceStatus,
+}
+
+/// 下载 / 更新插件包，然后打开该浏览器的扩展页与托管目录。
+#[tauri::command]
+pub async fn browser_extension_install(
+    app: AppHandle,
+    browser_id: String,
+) -> Result<BrowserInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let browsers = crate::browser_ext::detect_browsers(true);
+        let browser = browsers
+            .iter()
+            .find(|browser| browser.id == browser_id)
+            .cloned()
+            .ok_or_else(|| format!("未检测到浏览器 {browser_id}"))?;
+        let data_dir = crate::config::data_dir(&app)?;
+        crate::browser_ext::ensure_latest(&data_dir)?;
+        let dir = crate::browser_ext::managed_dir(&data_dir);
+        let _ = crate::commands::system::open_path(&dir.to_string_lossy());
+        let (opened, open_error) = match crate::browser_ext::open_extensions(&browser_id) {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
+        let loaded = |id: &str, path: &Path| crate::browser_ext::is_loaded(id, path);
+        let status = crate::browser_ext::extension_status(&data_dir, &browsers, false, &loaded);
+        Ok(BrowserInstallResult {
+            browser,
+            install_path: dir.to_string_lossy().into_owned(),
+            opened,
+            open_error,
+            status: chrome_extension_status(&status),
+        })
+    })
+    .await
+    .map_err(|err| format!("安装浏览器插件失败: {err}"))?
+}
+
+/// 只更新包，不打开浏览器；更新后由用户在扩展页点「重新加载」。
+#[tauri::command]
+pub async fn browser_extension_update(app: AppHandle) -> Result<ResourceStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = crate::config::data_dir(&app)?;
+        crate::browser_ext::ensure_latest(&data_dir)?;
+        Ok(extension_status_now(&data_dir, false))
+    })
+    .await
+    .map_err(|err| format!("更新浏览器插件失败: {err}"))?
+}
+
+/// 轮询用：该浏览器是否已加载托管目录里的扩展。
+#[tauri::command]
+pub async fn browser_extension_loaded(app: AppHandle, browser_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = crate::config::data_dir(&app)?;
+        let dir = crate::browser_ext::managed_dir(&data_dir);
+        if !dir.exists() {
+            return Ok::<bool, String>(false);
+        }
+        Ok(crate::browser_ext::is_loaded(&browser_id, &dir))
+    })
+    .await
+    .map_err(|err| format!("读取浏览器插件状态失败: {err}"))?
+}
+
+/// 引导弹窗里的「打开扩展页」。
+#[tauri::command]
+pub fn open_browser_extensions(browser_id: String) -> Result<(), String> {
+    crate::browser_ext::open_extensions(&browser_id)
 }
 
 /// 安装要下载 zip（可能十几秒），同样放后台线程。
 #[tauri::command]
 pub async fn resource_install(id: String) -> Result<ResourceStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if id == crate::browser_ext::EXT_ID {
+            return Err("浏览器插件请在资源卡里选择浏览器安装".to_string());
+        }
         if id != DSH_PLUGIN_ID {
             return Err(format!("资源 {id} 暂不支持安装"));
         }
@@ -491,8 +617,13 @@ pub async fn resource_install(id: String) -> Result<ResourceStatus, String> {
 }
 
 #[tauri::command]
-pub async fn resource_uninstall(id: String) -> Result<ResourceStatus, String> {
+pub async fn resource_uninstall(app: AppHandle, id: String) -> Result<ResourceStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if id == crate::browser_ext::EXT_ID {
+            let data_dir = crate::config::data_dir(&app)?;
+            crate::browser_ext::uninstall(&data_dir)?;
+            return Ok(extension_status_now(&data_dir, false));
+        }
         if id != DSH_PLUGIN_ID {
             return Err(format!("资源 {id} 暂不支持卸载"));
         }
