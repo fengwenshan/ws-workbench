@@ -199,12 +199,14 @@ async function doLogin(account: OaAccount, browserId: string) {
 
 <style scoped>
 .oa-sublist {
-  margin: 0 4px 8px 20px;
-  padding-left: 12px;
-  border-left: 1px solid var(--border-color);
+  margin: 4px 4px 8px 16px;
+  padding: 8px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .oa-sub-head {
@@ -212,7 +214,7 @@ async function doLogin(account: OaAccount, browserId: string) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 2px 0;
+  padding: 0 0 4px;
 }
 
 .oa-sub-title {
@@ -263,7 +265,7 @@ async function doLogin(account: OaAccount, browserId: string) {
   align-items: center;
   gap: 6px;
   min-height: 30px;
-  padding: 2px 2px 2px 4px;
+  padding: 2px 4px;
   border-radius: var(--radius-sm);
 }
 
