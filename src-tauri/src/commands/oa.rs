@@ -1,5 +1,7 @@
 //! Risen OA：多账号管理 + 一键登录（CAS ticket 交给浏览器兑换）。
 
+use std::path::PathBuf;
+
 use serde::Serialize;
 use tauri::AppHandle;
 
@@ -38,12 +40,21 @@ pub async fn oa_login(
     account_id: String,
     browser_id: String,
 ) -> Result<OaLoginResult, String> {
-    let browsers = crate::browser_ext::detect_browsers(true);
-    let browser = browsers
-        .iter()
-        .find(|browser| browser.id == browser_id)
-        .cloned()
-        .ok_or_else(|| format!("未检测到浏览器 {browser_id}"))?;
+    let browser = if browser_id == crate::browser_ext::DEFAULT_BROWSER_ID {
+        BrowserInfo::new(
+            crate::browser_ext::DEFAULT_BROWSER_ID,
+            "默认浏览器",
+            PathBuf::new(),
+            None,
+            false,
+        )
+    } else {
+        crate::browser_ext::detect_browsers(true)
+            .iter()
+            .find(|browser| browser.id == browser_id)
+            .cloned()
+            .ok_or_else(|| format!("未检测到浏览器 {browser_id}"))?
+    };
     eprintln!("[oa] 登录开始");
     let account = accounts::find(&app, &account_id).map_err(|err| {
         eprintln!("[oa] 读取账号失败: {err}");

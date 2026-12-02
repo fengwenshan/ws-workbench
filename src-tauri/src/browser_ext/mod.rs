@@ -20,6 +20,9 @@ pub use common::{
 use std::path::Path;
 use std::sync::Mutex;
 
+/// 登录时选择「系统默认浏览器」的伪 id
+pub const DEFAULT_BROWSER_ID: &str = "default";
+
 /// 浏览器探测要起 `sips` / PowerShell 取图标，结果进程内缓存。
 static CACHE: Mutex<Option<Vec<BrowserInfo>>> = Mutex::new(None);
 
@@ -57,6 +60,16 @@ pub fn open_extensions(browser_id: &str) -> Result<(), String> {
 
 /// 用指定浏览器打开一个 URL（OA 登录的 ticket 也走这里）。
 pub fn open_url(browser_id: &str, url: &str) -> Result<(), String> {
+    if browser_id == DEFAULT_BROWSER_ID {
+        #[cfg(target_os = "macos")]
+        {
+            return macos::open_default(url);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return windows::open_default(url);
+        }
+    }
     let browsers = detect_browsers(false);
     let browser = browsers
         .iter()

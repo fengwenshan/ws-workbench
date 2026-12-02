@@ -185,7 +185,7 @@ export function installBrowserTauriShim(): void {
     icon: null,
     loaded_in: extensionLoaded ? ['chrome'] : [],
   })
-  const browsers = [{ id: 'chrome', name: 'Google Chrome', icon: null }]
+  const browsers = [{ id: 'chrome', name: 'Google Chrome', icon: null, supports_extensions: true }]
 
   const handlers: Record<string, () => unknown> = {
     get_config: () => data.config,

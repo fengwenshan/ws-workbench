@@ -79,6 +79,8 @@ export interface BrowserInfo {
   id: string
   name: string
   icon: string | null
+  /** 能否加载 Chrome 扩展；Safari / Firefox 只用于登录打开 */
+  supports_extensions: boolean
 }
 
 /** 「安装到浏览器」的结果 */

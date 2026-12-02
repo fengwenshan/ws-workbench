@@ -154,6 +154,9 @@ pub struct BrowserInfo {
 - Windows：`%ProgramFiles%`、`%ProgramFiles(x86)%`、`%LOCALAPPDATA%` 下的
   `Google\Chrome\Application\chrome.exe`；图标复用 `openwith::windows_icons`。
 - 探测结果进程内缓存；`force=true`（资源「重新检测」）重新扫。
+- 探测列表现在覆盖 Chrome / Edge / Safari / Firefox / Arc / Brave（登录页共用），
+  但 `BrowserInfo.supports_extensions` 目前只有 Chrome 为 true；扩展卡与安装命令都按这个字段过滤，
+  Safari / Firefox 不会出现在「安装到浏览器」里。
 - `id` 稳定，后续加 360 时只追加 `"360se"` / `"360chrome"`，前端按 `id` 取引导文案。
 - 一个都没探测到：`resource_list` 不返回该资源行，界面整卡隐藏。
 

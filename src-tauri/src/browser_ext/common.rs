@@ -33,15 +33,24 @@ pub struct BrowserInfo {
     /// 可执行文件；不发给前端
     #[serde(skip)]
     pub program: PathBuf,
+    /// 是否支持加载 Chrome 扩展（目前只有 Chrome；Safari/Firefox 只用于登录打开）
+    pub supports_extensions: bool,
 }
 
 impl BrowserInfo {
-    pub fn new(id: &str, name: &str, program: PathBuf, icon: Option<String>) -> Self {
+    pub fn new(
+        id: &str,
+        name: &str,
+        program: PathBuf,
+        icon: Option<String>,
+        supports_extensions: bool,
+    ) -> Self {
         Self {
             id: id.to_string(),
             name: name.to_string(),
             icon,
             program,
+            supports_extensions,
         }
     }
 }

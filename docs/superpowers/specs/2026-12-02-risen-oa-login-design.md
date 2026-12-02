@@ -28,7 +28,7 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 - 账号可添加 / 编辑 / 删除；密码加密落盘，列表接口不返回密码。
 - 选账号点「登录」：后端走 CAS（AES 加密账号密码 + 表单 + 302）拿到 service ticket，
   立刻用检测到的浏览器打开 ticket URL；成功后刷新该账号的「上次登录」时间。
-- 多个浏览器时复用现有浏览器探测/选择器；只有一个直接打开。
+- 登录按钮是分体按钮：左半边用系统默认浏览器打开，右半边菜单选探测到的浏览器；探测不到具体浏览器时默认浏览器仍可用。
 - 失败可见：账号密码错误、CAS 不可达（VPN 未连）、CAS 页面结构变化、浏览器打开失败。
 
 非目标：
@@ -98,7 +98,7 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 | `oa_accounts()` | 账号列表（无密码） |
 | `oa_account_save(input)` | 新增（无 id）或编辑（有 id）；返回最新列表 |
 | `oa_account_delete(id)` | 删除；返回最新列表 |
-| `oa_login(account_id, browser_id)` | 登录拿 ticket → 打开浏览器；返回 `{browser, opened, open_error}` |
+| `oa_login(account_id, browser_id)` | 登录拿 ticket → 打开浏览器；`browser_id = "default"` 走系统默认浏览器，否则按探测结果打开；返回 `{browser, opened, open_error}` |
 
 `oa_login` 是 async；请求失败/超时/证书错误都带上下文。成功后在打开浏览器之后更新
 `last_login_at`（不阻塞打开）。
@@ -124,9 +124,9 @@ SSO 并写 HttpOnly cookie。这样不用改浏览器插件，也不用把 cooki
 - 账号卡片网格（`minmax(240px, 1fr)`）：首字母头像、账号、备注、上次登录时间、
   [登录] [编辑] [删除]。
 - 空态：还没有账号，提示添加。
-- 登录：未检测到浏览器时禁用并提示；多个浏览器时「登录」挂 antd Dropdown（带图标）；
-  单个直接登录。登录中该行按钮 loading；成功 toast「已在 Google Chrome 打开 Risen OA」；
-  `opened=false` 时 toast 警告原因。
+- 登录：分体按钮（antd `Dropdown.Button`）——主按钮用系统默认浏览器，右侧箭头菜单列出
+  「默认浏览器」+ 探测到的浏览器（带图标）。默认浏览器始终可用；登录中该行按钮 loading；
+  成功 toast「已在 <浏览器> 打开 Risen OA」；`opened=false` 时 toast 警告原因。
 - 添加/编辑弹窗：账号、密码（编辑态留空不修改）、备注；提交后刷新列表，错误留在弹窗里。
 - 删除二次确认。
 

@@ -479,7 +479,10 @@ fn chrome_extension_status(status: &crate::browser_ext::ExtensionStatus) -> Reso
 }
 
 fn extension_status_now(data_dir: &Path, force: bool) -> ResourceStatus {
-    let browsers = crate::browser_ext::detect_browsers(false);
+    let browsers: Vec<_> = crate::browser_ext::detect_browsers(false)
+        .into_iter()
+        .filter(|browser| browser.supports_extensions)
+        .collect();
     let loaded = |id: &str, path: &Path| crate::browser_ext::is_loaded(id, path);
     let status = crate::browser_ext::extension_status(data_dir, &browsers, force, &loaded);
     chrome_extension_status(&status)
@@ -490,7 +493,10 @@ fn extension_status_now(data_dir: &Path, force: bool) -> ResourceStatus {
 #[tauri::command]
 pub async fn resource_list(app: AppHandle, force: bool) -> Result<Vec<ResourceStatus>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let browsers = crate::browser_ext::detect_browsers(force);
+        let browsers: Vec<_> = crate::browser_ext::detect_browsers(force)
+            .into_iter()
+            .filter(|browser| browser.supports_extensions)
+            .collect();
         let home = dsh_home()?;
         let mut items = vec![dsh_plugin_status(&home, force)];
         if !browsers.is_empty() {
@@ -531,12 +537,15 @@ pub async fn browser_extension_install(
     browser_id: String,
 ) -> Result<BrowserInstallResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let browsers = crate::browser_ext::detect_browsers(true);
+        let browsers: Vec<_> = crate::browser_ext::detect_browsers(true)
+            .into_iter()
+            .filter(|browser| browser.supports_extensions)
+            .collect();
         let browser = browsers
             .iter()
             .find(|browser| browser.id == browser_id)
             .cloned()
-            .ok_or_else(|| format!("未检测到浏览器 {browser_id}"))?;
+            .ok_or_else(|| format!("未检测到支持扩展的浏览器 {browser_id}"))?;
         let data_dir = crate::config::data_dir(&app)?;
         crate::browser_ext::ensure_latest(&data_dir)?;
         let dir = crate::browser_ext::managed_dir(&data_dir);

@@ -89,38 +89,32 @@ function remove(account: OaAccount) {
 
 function loginMenu(account: OaAccount) {
   return {
-    items: browsers.value.map((browser) => ({
-      key: browser.id,
-      label: browser.name,
-      icon: browser.icon
-        ? () =>
-            h('img', {
-              src: browser.icon!,
-              alt: '',
-              style: 'width:16px;height:16px;border-radius:4px;object-fit:cover',
-            })
-        : undefined,
-    })),
+    items: [
+      { key: 'default', label: '默认浏览器（默认）' },
+      ...browsers.value.map((browser) => ({
+        key: browser.id,
+        label: browser.name,
+        icon: browser.icon
+          ? () =>
+              h('img', {
+                src: browser.icon!,
+                alt: '',
+                style: 'width:16px;height:16px;border-radius:4px;object-fit:cover',
+              })
+          : undefined,
+      })),
+    ],
     onClick: ({ key }: { key: string | number }) => {
-      const browser = browsers.value.find((item) => item.id === String(key))
-      if (browser) void doLogin(account, browser)
+      void doLogin(account, String(key))
     },
   }
 }
 
-async function directLogin(account: OaAccount) {
-  if (browsers.value.length === 0) {
-    message.warning('未检测到浏览器，请先安装 Google Chrome')
-    return
-  }
-  await doLogin(account, browsers.value[0])
-}
-
-async function doLogin(account: OaAccount, browser: BrowserInfo) {
+async function doLogin(account: OaAccount, browserId: string) {
   if (loggingId.value) return
   loggingId.value = account.id
   try {
-    const result = await loginOa(account.id, browser.id)
+    const result = await loginOa(account.id, browserId)
     if (result.opened) {
       message.success(`已在 ${result.browser.name} 打开 Risen OA`)
     } else {
@@ -174,25 +168,13 @@ async function doLogin(account: OaAccount, browser: BrowserInfo) {
         <p class="oa-meta">{{ formatLastLogin(account.last_login_at) }}</p>
 
         <div class="oa-actions">
-          <Dropdown
-            v-if="browsers.length > 1"
-            :trigger="['click']"
-            :menu="loginMenu(account)"
-          >
-            <Button
-              size="small"
-              :loading="loggingId === account.id"
-              :disabled="!!loggingId && loggingId !== account.id"
-            >登录</Button>
-          </Dropdown>
-          <Button
-            v-else
+          <Dropdown.Button
             size="small"
+            :menu="loginMenu(account)"
             :loading="loggingId === account.id"
-            :disabled="!browsers.length || (!!loggingId && loggingId !== account.id)"
-            :title="!browsers.length ? '未检测到浏览器' : undefined"
-            @click="directLogin(account)"
-          >登录</Button>
+            :disabled="!!loggingId && loggingId !== account.id"
+            @click="doLogin(account, 'default')"
+          >登录</Dropdown.Button>
           <Button size="small" @click="openEdit(account)">编辑</Button>
           <Button size="small" danger @click="remove(account)">删除</Button>
         </div>

@@ -83,7 +83,9 @@ function isExtension(resource: ResourceStatus) {
 
 /** 还没加载这个扩展的浏览器；用于「安装到浏览器」 */
 function installCandidates(resource: ResourceStatus) {
-  return browsers.value.filter((browser) => !resource.loaded_in.includes(browser.id));
+  return browsers.value.filter(
+    (browser) => browser.supports_extensions && !resource.loaded_in.includes(browser.id),
+  );
 }
 
 async function install(resource: ResourceStatus) {
