@@ -39,6 +39,50 @@ pub fn extension_url(browser_id: &str) -> &'static str {
     }
 }
 
+/// 用 AppleScript 在已运行的浏览器里新开扩展页标签。
+///
+/// 直接把 `chrome://extensions` 交给浏览器命令行时，已开的 Chromium 只当普通参数，
+/// 经常只激活窗口、不导航；所以 macOS 和 Windows 一样，要主动把扩展页放进标签。
+fn extension_tab_script(browser_id: &str) -> Option<(&'static str, String)> {
+    let (app, url) = match browser_id {
+        "chrome" => ("Google Chrome", "chrome://extensions"),
+        "edge" => ("Microsoft Edge", "edge://extensions"),
+        _ => return None,
+    };
+    let script = format!(
+        r#"tell application "{app}"
+  activate
+  if (count of windows) = 0 then
+    make new window
+  end if
+  make new tab at end of tabs of window 1 with properties {{URL:"{url}"}}
+  set active tab index of window 1 to (count of tabs of window 1)
+end tell"#
+    );
+    Some((app, script))
+}
+
+pub fn open_extensions(browser_id: &str) -> Result<(), String> {
+    let Some((app, script)) = extension_tab_script(browser_id) else {
+        return Err(format!("macOS 暂不支持打开 {browser_id} 的扩展页"));
+    };
+    let output = crate::process::hidden("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|err| format!("运行 AppleScript 失败: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        let hint = if detail.contains("-1743") || detail.to_lowercase().contains("not authorized") {
+            "；请在系统设置 → 隐私与安全性 → 自动化中允许 ws-workbench 控制浏览器"
+        } else {
+            ""
+        };
+        return Err(format!("打开 {app} 扩展页失败: {detail}{hint}"));
+    }
+    Ok(())
+}
+
 fn profile_roots(browser_id: &str) -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME") else {
         return Vec::new();
@@ -66,6 +110,18 @@ pub fn is_loaded(browser_id: &str, managed: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_tab_script_targets_running_browser() {
+        let (app, script) = extension_tab_script("chrome").unwrap();
+        assert_eq!(app, "Google Chrome");
+        assert!(script.contains("chrome://extensions"));
+        assert!(script.contains("make new tab"));
+        let (app, script) = extension_tab_script("edge").unwrap();
+        assert_eq!(app, "Microsoft Edge");
+        assert!(script.contains("edge://extensions"));
+        assert!(extension_tab_script("safari").is_none());
+    }
 
     #[test]
     fn extension_url_maps_chromium_browsers() {

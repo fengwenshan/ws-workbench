@@ -6,5 +6,8 @@
 	     该文件由 Tauri 打包时与自动生成的 Info.plist 合并。 -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于在局域网内发现同样运行 ws-workbench 的设备，并在双方确认后互传文件。</string>
+	<!-- 从弹窗「打开扩展页」时用 AppleScript 在浏览器新标签打开 chrome://extensions / edge://extensions。 -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>用于控制本机浏览器打开扩展管理页，安装或管理 Risen OA 插件。</string>
 </dict>
 </plist>

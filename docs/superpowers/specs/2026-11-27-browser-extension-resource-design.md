@@ -242,6 +242,12 @@ pub struct BrowserInstallResult {
 - 不自动打开浏览器，也不自动打开 Finder / 资源管理器：安装成功后前端直接弹出引导弹窗，
   由用户点 [打开插件目录] / [打开扩展页] 触发（命令见 §7.4）。
 - 引导弹窗里的 [打开扩展页] 仍按平台打开扩展管理页；失败在弹窗里提示。
+- macOS 不能把 `chrome://extensions` / `edge://extensions/` 直接交给浏览器命令行：已开的 Chromium
+  只会激活窗口，不导航。实现改为 `/usr/bin/osascript` 执行 AppleScript：activate 对应浏览器，
+  没有窗口就新建，`make new tab at end of tabs of window 1 with properties {URL:"..."}`，再把新标签
+  设为 active；Chrome 用 `Google Chrome` + `chrome://extensions`，Edge 用 `Microsoft Edge` +
+  `edge://extensions`。首次使用需要用户在系统设置 → 隐私与安全性 → 自动化里允许 ws-workbench
+  控制浏览器；`src-tauri/Info.plist` 已声明 `NSAppleEventsUsageDescription`。不关闭用户已有窗口。
 - Windows 不能把 `chrome://extensions` / `edge://extensions/` 直接交给浏览器命令行：Chromium 会拦截
   外部来源的内部 URL，已开实例只得到一个「新标签页」。Windows 实现改为先聚焦对应浏览器窗口，再用
   UI Automation 把地址写进 omnibox 并回车；360 安全浏览器不暴露 UIA 编辑框，退回 `Ctrl+L` +

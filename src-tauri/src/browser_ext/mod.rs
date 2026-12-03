@@ -65,7 +65,7 @@ pub fn extension_url(browser_id: &str) -> &'static str {
 pub fn open_extensions(browser_id: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        open_url(browser_id, extension_url(browser_id))
+        macos::open_extensions(browser_id)
     }
     #[cfg(target_os = "windows")]
     {
