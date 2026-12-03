@@ -12,6 +12,11 @@ export function openFile(path: string): Promise<void> {
   return invoke('open_file', { path })
 }
 
+/** 在系统文件管理器中显示并选中：macOS 是 Finder，Windows 是资源管理器 */
+export function revealPath(path: string): Promise<void> {
+  return invoke('reveal_path', { path })
+}
+
 /** 打开方式菜单里的一项：后端按平台探测到的、真正装了的外部应用 */
 export interface OpenWithApp {
   id: string

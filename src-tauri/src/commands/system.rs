@@ -118,6 +118,14 @@ pub fn open_file(path: String) -> Result<(), String> {
     open_path(&path)
 }
 
+/// 在系统文件管理器中显示并选中路径（打包产物用）。
+///
+/// macOS 是 Finder 的「在 Finder 中显示」，Windows 是资源管理器的「显示更多选项」效果。
+#[tauri::command]
+pub fn reveal_path(path: String) -> Result<(), String> {
+    crate::reveal::reveal_path(&path)
+}
+
 // ============================== 平台与网络信息 ==============================
 
 /// 平台信息：前端据此决定是否展示 Windows 专有的设置项

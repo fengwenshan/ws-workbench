@@ -45,6 +45,7 @@ import AttachmentPreview from "@/components/AttachmentPreview.vue";
 import { detectVcsMany } from "@/api/project";
 import { getAppName, getAppVersion, isDevBuild, isPrereleaseBuild } from "@/api/app";
 import { isOaVpnServer } from "@/api/oa";
+import { revealPath } from "@/api/system";
 
 /** 主题：mode 来自 useTheme，antd token 跟着解析结果切换（亮/暗） */
 const { resolved: themeResolved } = useTheme();
@@ -763,6 +764,17 @@ async function handlePack(project: ProjectConfig, asZip: boolean = false) {
     ? project.pack_exclude
     : config.value.default_exclude;
   await pack(project, exclude, asZip);
+
+  // 打包成功且有产物时，按项目开关在 Finder / 资源管理器里显示并选中；
+  // 打开失败只提示，不把已经成功的打包改成失败。
+  if (!(project.pack_reveal_output ?? true)) return;
+  const result = packResult.value;
+  if (!result?.success || !result.output_path || result.copied_files === 0) return;
+  try {
+    await revealPath(result.output_path);
+  } catch (err) {
+    message.error(`打开打包目录失败: ${err}`);
+  }
 }
 </script>
 
@@ -1545,7 +1557,7 @@ async function handlePack(project: ProjectConfig, asZip: boolean = false) {
   opacity: 0.6;
   cursor: not-allowed;
 }
-/* 有更新时用「开始打包」同一套主色实心样式，避免标题栏里冒出第二个强调色 */
+/* 有更新时用「打包」同一套主色实心样式，避免标题栏里冒出第二个强调色 */
 .update-btn-primary {
   border-color: var(--primary);
   background: var(--primary);

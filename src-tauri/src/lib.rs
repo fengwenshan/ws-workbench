@@ -21,6 +21,8 @@ mod hosts;
 mod lanshare;
 mod netwatch;
 mod packer;
+/// 在系统文件管理器中显示并选中（打包产物）
+mod reveal;
 pub mod apps;
 mod platform;
 mod netinfo;
@@ -1431,6 +1433,7 @@ pub fn run() {
             commands::detect_vcs_many,
             commands::open_dir,
             commands::open_file,
+            commands::reveal_path,
             commands::list_open_with_apps,
             commands::refresh_open_with_apps,
             commands::open_with,

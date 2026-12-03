@@ -72,6 +72,8 @@ export interface ProjectConfig {
   pack_skip_spaced_dirs?: boolean
   /** 打包时跳过文件名含空格的路径；缺省 / true = 跳过，false = 照常打包 */
   pack_skip_spaced_files?: boolean
+  /** 打包成功后打开产物目录并选中产物；缺省 / true = 打开，false = 不打开 */
+  pack_reveal_output?: boolean
 }
 
 export interface ProjectGroup {
@@ -112,6 +114,8 @@ export interface PackResult {
   skipped_files: number
   elapsed_ms: number
   errors: string[]
+  /** 产物的绝对路径：普通打包是输出目录，ZIP 打包是 zip 文件 */
+  output_path: string
 }
 
 export interface PackProgress {

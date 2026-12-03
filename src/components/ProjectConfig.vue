@@ -9,6 +9,7 @@ import {
 import { checkDir } from '@/api/system'
 import { pickDirectory } from '@/utils/dialog'
 import { basename, joinPath } from '@/utils/path'
+import { platform } from '@/platform'
 import RulesEditor from '@/components/RulesEditor.vue'
 
 const sourceTextarea = ref<HTMLTextAreaElement | null>(null)
@@ -310,6 +311,21 @@ const skipSpacedFiles = computed({
     debouncedSave()
   },
 })
+/** 打包成功后打开产物所在目录并选中产物；老项目没有字段时默认打开 */
+const revealOutput = computed({
+  get: () => localProject.value?.pack_reveal_output ?? true,
+  set: (value: boolean) => {
+    if (!localProject.value) return
+    localProject.value.pack_reveal_output = value
+    debouncedSave()
+  },
+})
+/** 系统文件管理器的说法不同：Finder / 资源管理器 */
+const revealLabel = computed(() => {
+  if (platform.is_windows) return '打包后在文件资源管理器中显示'
+  if (platform.is_macos) return '打包后在 Finder 中显示'
+  return '打包后在文件管理器中显示'
+})
 
 /** 恢复默认 = 取消项目自己的规则，重新继承全局默认 */
 function resetPackRules() {
@@ -327,6 +343,7 @@ function saveProjectNow() {
     pack_exclude: localProject.value.pack_exclude ?? null,
     pack_skip_spaced_dirs: localProject.value.pack_skip_spaced_dirs ?? true,
     pack_skip_spaced_files: localProject.value.pack_skip_spaced_files ?? true,
+    pack_reveal_output: localProject.value.pack_reveal_output ?? true,
   })
 }
 
@@ -482,9 +499,10 @@ defineExpose({
           v-model="packRules"
           placeholder="输入 .gitignore 规则后回车，如 *.md、.*、node_modules/、!README.md"
         />
-        <div class="pack-spaces">
+        <div class="pack-options">
           <Checkbox v-model:checked="skipSpacedDirs">文件夹含空格始终跳过</Checkbox>
           <Checkbox v-model:checked="skipSpacedFiles">文件含空格始终跳过</Checkbox>
+          <Checkbox v-model:checked="revealOutput">{{ revealLabel }}</Checkbox>
         </div>
       </div>
 
@@ -551,7 +569,7 @@ defineExpose({
   align-items: center;
   gap: 8px;
 }
-.pack-spaces {
+.pack-options {
   display: flex;
   flex-direction: column;
   align-items: flex-start;

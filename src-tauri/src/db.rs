@@ -726,6 +726,7 @@ mod tests {
             pack_exclude: None,
             pack_skip_spaced_dirs: true,
             pack_skip_spaced_files: true,
+            pack_reveal_output: true,
         }
     }
 
