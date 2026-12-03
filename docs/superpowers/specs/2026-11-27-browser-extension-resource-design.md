@@ -200,7 +200,7 @@ pub struct ExtensionStatus {
 | --- | --- | --- |
 | `list_browsers(force)` | 新增 | 返回探测到的浏览器（含图标）；前端选择器与状态文案用 |
 | `browser_extension_install(app, browser_id)` | 新增 | 确保包是最新 → 返回浏览器、路径、最新状态；不自动打开浏览器或目录 |
-| `browser_extension_loaded(browser_id)` | 新增 | 只读扫描 Chrome profile，确认托管目录已加载 |
+| `browser_extension_loaded(browser_id)` | 新增 | 只读扫描 Chrome / Edge profile，确认托管目录已加载 |
 | `browser_extension_update(app)` | 新增 | 只更新包（下载 + 换目录），不打开浏览器；更新后由用户点「重新加载」 |
 | `resource_list(app, force)` | 签名加 `app` | 没探测到浏览器时省略扩展行；扩展行带 `loaded_in` |
 | `resource_uninstall(app, id)` | 签名加 `app` | 扩展：删托管目录 |
@@ -251,10 +251,11 @@ pub struct BrowserInstallResult {
 
 ### 7.7 加载检测
 
-只读扫描 Chrome profile，判断托管目录是否已被加载：
+只读扫描 Chrome / Edge profile，判断托管目录是否已被加载：
 
-- profile 根目录：macOS `~/Library/Application Support/Google/Chrome`；
-  Windows `%LOCALAPPDATA%\Google\Chrome\User Data`。
+- profile 根目录：macOS Chrome `~/Library/Application Support/Google/Chrome`、
+  Edge `~/Library/Application Support/Microsoft Edge`；Windows Chrome
+  `%LOCALAPPDATA%\Google\Chrome\User Data`、Edge `%LOCALAPPDATA%\Microsoft\Edge\User Data`。
 - 遍历根目录下含 `Preferences` / `Secure Preferences` 的子目录（`Default`、`Profile *`、
   `Guest Profile` 等），两个文件都看。
 - 解析 JSON，遍历 `extensions.settings.*`：

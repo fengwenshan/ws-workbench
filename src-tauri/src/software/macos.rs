@@ -43,7 +43,7 @@ struct BrowserApp {
 
 const BROWSER_CATALOG: &[BrowserApp] = &[
     BrowserApp { id: "chrome", name: "Google Chrome", bundles: &["Google Chrome.app"], exe: "Google Chrome", supports_extensions: true },
-    BrowserApp { id: "edge", name: "Microsoft Edge", bundles: &["Microsoft Edge.app"], exe: "Microsoft Edge", supports_extensions: false },
+    BrowserApp { id: "edge", name: "Microsoft Edge", bundles: &["Microsoft Edge.app"], exe: "Microsoft Edge", supports_extensions: true },
     BrowserApp { id: "safari", name: "Safari", bundles: &["Safari.app"], exe: "Safari", supports_extensions: false },
     BrowserApp { id: "firefox", name: "Firefox", bundles: &["Firefox.app"], exe: "firefox", supports_extensions: false },
     BrowserApp { id: "arc", name: "Arc", bundles: &["Arc.app"], exe: "Arc", supports_extensions: false },
@@ -352,9 +352,12 @@ mod tests {
         assert!(chrome.program.is_file());
         assert!(chrome.supports_extensions);
         for app in &browsers {
-            if app.id != "chrome" {
-                assert!(!app.supports_extensions, "只有 Chrome 支持加载扩展");
-            }
+            let expected = matches!(app.id.as_str(), "chrome" | "edge");
+            assert_eq!(
+                app.supports_extensions, expected,
+                "{} 的 supports_extensions 不对",
+                app.id
+            );
         }
     }
 }

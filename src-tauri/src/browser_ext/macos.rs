@@ -31,16 +31,24 @@ pub fn open_url(browser: &InstalledApp, url: &str) -> Result<(), String> {
         .map_err(|err| format!("打开浏览器失败: {err}"))
 }
 
-/// macOS 只支持 Chrome，扩展页固定是 `chrome://extensions`。
-pub fn extension_url(_browser_id: &str) -> &'static str {
-    "chrome://extensions"
+/// macOS 的 Chromium 浏览器各自有扩展页；Edge 用 `edge://extensions`。
+pub fn extension_url(browser_id: &str) -> &'static str {
+    match browser_id {
+        "edge" => "edge://extensions",
+        _ => "chrome://extensions",
+    }
 }
 
-fn chrome_profile_roots() -> Vec<PathBuf> {
+fn profile_roots(browser_id: &str) -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME") else {
         return Vec::new();
     };
-    let root = PathBuf::from(home).join("Library/Application Support/Google/Chrome");
+    let relative = match browser_id {
+        "chrome" => "Library/Application Support/Google/Chrome",
+        "edge" => "Library/Application Support/Microsoft Edge",
+        _ => return Vec::new(),
+    };
+    let root = PathBuf::from(home).join(relative);
     if root.is_dir() {
         vec![root]
     } else {
@@ -49,15 +57,21 @@ fn chrome_profile_roots() -> Vec<PathBuf> {
 }
 
 pub fn is_loaded(browser_id: &str, managed: &Path) -> bool {
-    if browser_id != "chrome" {
+    if browser_id != "chrome" && browser_id != "edge" {
         return false;
     }
-    profile_contains_path(&chrome_profile_roots(), managed, false)
+    profile_contains_path(&profile_roots(browser_id), managed, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_url_maps_chromium_browsers() {
+        assert_eq!(extension_url("chrome"), "chrome://extensions");
+        assert_eq!(extension_url("edge"), "edge://extensions");
+    }
 
     #[test]
     #[ignore = "读本机 /Applications 并调用 sips，手动跑"]
@@ -68,6 +82,6 @@ mod tests {
             .find(|browser| browser.id == "chrome")
             .expect("本机应装 Google Chrome");
         assert!(chrome.program.is_file(), "Chrome 可执行文件不存在");
-        assert!(!chrome_profile_roots().is_empty(), "Chrome profile 目录不存在");
+        assert!(!profile_roots("chrome").is_empty(), "Chrome profile 目录不存在");
     }
 }
