@@ -1,9 +1,9 @@
 # 打包完成钉钉群通知设计
 
 日期：2026-12-03
-状态：已实现（2026-12-03），待用真实群 webhook 实机验收
-关联：实现见 `src-tauri/src/dingtalk/`（`mod.rs` / `webhook.rs`）、
-`src-tauri/src/commands/dingtalk.rs`、`src/components/ProjectConfig.vue`
+状态：已废弃（2026-12-03）——webhook 无法发送文件，被
+[2026-12-03-dingtalk-cli-wrapper-design.md](2026-12-03-dingtalk-cli-wrapper-design.md) 取代
+关联：无（本方案的 `webhook.rs` 已删除）
 
 ## 1. 背景与问题
 

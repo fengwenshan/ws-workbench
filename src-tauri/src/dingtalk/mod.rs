@@ -1,24 +1,119 @@
-//! 钉钉群通知：打包结束后往项目配置的自定义机器人 webhook 发一条 Markdown 消息。
+//! 钉钉群消息：对本机 `dws`（DingTalk Workspace CLI）的薄封装。
 //!
-//! 只用群机器人（incoming webhook），不走 OAuth / `dws`：群通知不需要每个使用者
-//! 登录，也不依赖本机装任何外部二进制。纯 HTTP，不碰系统 API，所以没有
-//! `macos.rs` / `windows.rs` 平台分支。
+//! 打包结束发通知、发 zip 文件都走这里；将来别的地方要发消息，直接调
+//! [`send_markdown`] / [`send_file`]，不要再各写一份命令行拼接。
 //!
-//! webhook 和加签密钥是凭证：只落在加密的 `payload` 列里，日志和错误文案只出现
-//! 脱敏后的 `scheme://host`（见 [`webhook::mask_webhook`]）。
+//! 为什么不是直接打钉钉 OpenAPI：文件消息要企业内部应用的 accessToken、
+//! 媒体上传、机器人编码三套东西，`dws` 已经封好了，还自带登录态与密钥链管理。
+//! 代价是使用者本机要装 `dws` 并 `dws auth login` 一次——`status()` 会把这两件事
+//! 的状态如实报给界面。
+
+pub mod cli;
+
+use std::path::Path;
 
 use crate::models::{NotifyOutcome, PackResult, ProjectConfig, ProjectType};
 
-mod webhook;
+/// 本机 dws 的可用状态，供设置页 / 配置页展示。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Status {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub authenticated: bool,
+    /// 给用户看的一句话（未安装时给安装命令，未登录时给登录命令）
+    pub message: String,
+}
 
-/// 打包成功（或带错误完成）后发通知。
+/// 探测 dws 是否安装、是否已登录。
 ///
-/// 没配 webhook 时返回 `None`：不发请求、不建 HTTP 客户端、不占超时。
-pub async fn notify_pack_finished(
+/// 只读本地快照（`auth status --readonly`），不触发刷新、不卡认证锁。
+pub fn status() -> Status {
+    let Some(bin) = cli::locate() else {
+        return Status {
+            installed: false,
+            version: None,
+            authenticated: false,
+            message: "未找到 dws 命令，请先安装：npm i -g dingtalk-workspace-cli".to_string(),
+        };
+    };
+
+    let version = cli::version(&bin);
+    match cli::auth_status(&bin) {
+        Ok(auth) if auth.authenticated => Status {
+            installed: true,
+            version,
+            authenticated: true,
+            message: "钉钉已登录".to_string(),
+        },
+        Ok(auth) => Status {
+            installed: true,
+            version,
+            authenticated: false,
+            message: if auth.message.trim().is_empty() {
+                "钉钉未登录，请先执行 dws auth login".to_string()
+            } else {
+                format!("钉钉未登录（{}），请先执行 dws auth login", auth.message)
+            },
+        },
+        Err(err) => Status {
+            installed: true,
+            version,
+            authenticated: false,
+            message: err.user_message(),
+        },
+    }
+}
+
+/// 以当前登录用户身份发一条 Markdown 群消息。
+pub fn send_markdown(chat_id: &str, title: &str, content: &str) -> Result<(), String> {
+    let bin = cli::locate().ok_or_else(|| cli::Error::NotInstalled.user_message())?;
+    cli::send_markdown(&bin, chat_id, title, content).map_err(|err| err.user_message())
+}
+
+/// 以当前登录用户身份把本地文件发到群（钉钉里显示为可下载附件）。
+pub fn send_file(chat_id: &str, file: &Path) -> Result<(), String> {
+    let bin = cli::locate().ok_or_else(|| cli::Error::NotInstalled.user_message())?;
+    cli::send_file(&bin, chat_id, file).map_err(|err| err.user_message())
+}
+
+/// 配置页的「发送测试」：发一条固定文案，验证群 ID 和登录态。
+pub fn send_test(chat_id: &str) -> Result<(), String> {
+    let mut lines = vec!["### 钉钉通知测试".to_string(), "- 来自 ws-workbench".to_string()];
+    if let Some(host) = host_name() {
+        lines.push(format!("- 机器：{host}"));
+    }
+    send_markdown(chat_id, "钉钉通知测试", &lines.join("\n"))
+}
+
+/// 打包结束后发消息。
+///
+/// - ZIP 打包成功：把产物文件本身发进群（这是主要用法）
+/// - 其它情况（普通打包成功、带错误完成、产物丢了）：发一条 Markdown 说明
+///
+/// 返回 `None` 表示项目没配群，什么都不用发。
+pub fn notify_pack_finished(
     project: &ProjectConfig,
     result: &PackResult,
+    as_zip: bool,
 ) -> Option<NotifyOutcome> {
-    let webhook = webhook_of(project)?;
+    let chat_id = chat_id_of(project)?;
+
+    if as_zip && result.success {
+        let file = Path::new(&result.output_path);
+        if file.is_file() {
+            return Some(match send_file(chat_id, file) {
+                Ok(()) => NotifyOutcome {
+                    ok: true,
+                    message: "已把 zip 发到钉钉群".to_string(),
+                },
+                Err(message) => {
+                    eprintln!("[dingtalk] 发送 zip 失败: {message}");
+                    NotifyOutcome { ok: false, message }
+                }
+            });
+        }
+    }
+
     let host = host_name();
     let (title, text) = build_finished(
         &project.name,
@@ -26,28 +121,24 @@ pub async fn notify_pack_finished(
         result,
         host.as_deref(),
     );
-
-    match webhook::send_markdown(webhook, secret_of(project), &title, &text).await {
-        Ok(()) => Some(NotifyOutcome {
+    Some(match send_markdown(chat_id, &title, &text) {
+        Ok(()) => NotifyOutcome {
             ok: true,
             message: "已发送到钉钉群".to_string(),
-        }),
-        Err(err) => {
-            eprintln!("[dingtalk] 打包完成通知发送失败: {err}");
-            Some(NotifyOutcome {
-                ok: false,
-                message: err,
-            })
+        },
+        Err(message) => {
+            eprintln!("[dingtalk] 打包完成通知发送失败: {message}");
+            NotifyOutcome { ok: false, message }
         }
-    }
+    })
 }
 
-/// 打包直接失败（源目录没了、类型不支持…）后发通知。
+/// 打包直接失败（源目录没了、类型不支持…）后发一条文字说明。
 ///
-/// 返回 `Some(错误)` 表示「配了 webhook 但没发出去」，调用方把它并进返回给前端的
-/// 错误文案，避免通知失败被静默吞掉；没配 webhook 或发送成功都返回 `None`。
-pub async fn notify_pack_failed(project: &ProjectConfig, error: &str) -> Option<String> {
-    let webhook = webhook_of(project)?;
+/// 返回 `Some(错误)` 表示「配了群但没发出去」，调用方并进返回给前端的错误文案，
+/// 避免通知失败被静默吞掉；没配群或发送成功都返回 `None`。
+pub fn notify_pack_failed(project: &ProjectConfig, error: &str) -> Option<String> {
+    let chat_id = chat_id_of(project)?;
     let host = host_name();
     let (title, text) = build_failed(
         &project.name,
@@ -56,47 +147,25 @@ pub async fn notify_pack_failed(project: &ProjectConfig, error: &str) -> Option<
         host.as_deref(),
     );
 
-    match webhook::send_markdown(webhook, secret_of(project), &title, &text).await {
+    match send_markdown(chat_id, &title, &text) {
         Ok(()) => None,
-        Err(err) => {
-            eprintln!("[dingtalk] 打包失败通知发送失败: {err}");
-            Some(err)
+        Err(message) => {
+            eprintln!("[dingtalk] 打包失败通知发送失败: {message}");
+            Some(message)
         }
     }
 }
 
-/// 「发送测试消息」：配置页点一下就能知道 webhook 通不通，不用真打一次包。
-pub async fn test_webhook(webhook: &str, secret: Option<&str>) -> Result<(), String> {
-    let host = host_name();
-    let mut lines = vec![
-        "### 钉钉通知测试".to_string(),
-        "- 来自 ws-workbench 的项目打包通知".to_string(),
-    ];
-    if let Some(host) = host {
-        lines.push(format!("- 机器：{host}"));
-    }
-    webhook::send_markdown(webhook, secret, "钉钉通知测试", &lines.join("\n")).await
-}
-
-/// 项目配了 webhook 才算配了通知；只填空白等于没填。
-fn webhook_of(project: &ProjectConfig) -> Option<&str> {
+/// 项目配了群才算配了通知；只填空白等于没填。
+fn chat_id_of(project: &ProjectConfig) -> Option<&str> {
     project
-        .dingtalk_webhook
+        .dingtalk_chat_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
 }
 
-/// 加签密钥可空；机器人没开加签时是空串或 `None`。
-fn secret_of(project: &ProjectConfig) -> Option<&str> {
-    project
-        .dingtalk_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-/// 主机名只用来在群里区分「谁打的包」；取不到就整行省略，不显示「未知」。
+/// 主机名只用来在群里区分「谁打的包」；取不到就整行省略。
 fn host_name() -> Option<String> {
     sysinfo::System::host_name()
         .ok()
@@ -210,6 +279,25 @@ mod tests {
         }
     }
 
+    fn sample_project() -> ProjectConfig {
+        ProjectConfig {
+            id: "p1".to_string(),
+            name: "项目".to_string(),
+            source_dir: "/tmp/not-exists-for-test".to_string(),
+            output_dir: "/tmp/not-exists-for-test-dist".to_string(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            note: String::new(),
+            attachments: Vec::new(),
+            pack_exclude: None,
+            pack_skip_spaced_dirs: true,
+            pack_skip_spaced_files: true,
+            pack_reveal_output: true,
+            dingtalk_chat_id: None,
+            dingtalk_chat_name: None,
+        }
+    }
+
     #[test]
     fn finished_message_contains_expected_fields() {
         let result = pack_result(true, vec![]);
@@ -249,8 +337,6 @@ mod tests {
         let (title, text) = build_failed("项目", Some("Layui"), &long, Some("mac-1"));
 
         assert_eq!(title, "❌ 打包失败 · 项目");
-        assert!(text.contains("- 原因："), "{text}");
-        // 200 个字符 + 省略号
         assert!(text.contains(&format!("- 原因：{}…", "错".repeat(200))), "{text}");
     }
 
@@ -264,44 +350,36 @@ mod tests {
     #[test]
     fn missing_source_dir_yields_no_type_label() {
         // 源目录没了（失败通知的常见场景）时识别为 Unknown，不写「类型」行也不 panic
-        let project = sample_project();
-        assert!(detected_type_label(&project).is_none());
+        assert!(detected_type_label(&sample_project()).is_none());
     }
 
     #[test]
-    fn blank_webhook_means_no_notification() {
+    fn blank_chat_id_means_no_notification() {
         let mut project = sample_project();
-        project.dingtalk_webhook = Some("   ".to_string());
-        assert!(webhook_of(&project).is_none());
-        project.dingtalk_webhook = Some(" https://example.com/x ".to_string());
-        assert_eq!(webhook_of(&project), Some("https://example.com/x"));
+        project.dingtalk_chat_id = Some("   ".to_string());
+        assert!(chat_id_of(&project).is_none());
+        project.dingtalk_chat_id = Some(" cid123 ".to_string());
+        assert_eq!(chat_id_of(&project), Some("cid123"));
     }
 
+    /// 用本机真实 dws 跑一次状态探测，验证版本号与登录态的解析没跟真实输出脱节。
+    /// 不联网、不发送；没设 WS_DWS_PATH 时直接跳过。
     #[test]
-    fn blank_secret_treated_as_missing() {        let mut project = sample_project();
-        project.dingtalk_secret = Some("".to_string());
-        assert!(secret_of(&project).is_none());
-        project.dingtalk_secret = Some(" SECabc ".to_string());
-        assert_eq!(secret_of(&project), Some("SECabc"));
+    #[ignore = "需要本机真实 dws：WS_DWS_PATH=/path/to/dws cargo test --lib -- --ignored real_dws"]
+    fn real_dws_status_smoke() {
+        if std::env::var_os("WS_DWS_PATH").is_none() {
+            return;
+        }
+        let status = status();
+        assert!(status.installed, "{}", status.message);
+        assert!(status.version.is_some(), "应解析出版本号");
     }
 
-    fn sample_project() -> ProjectConfig {
-        ProjectConfig {
-            id: "p1".to_string(),
-            name: "项目".to_string(),
-            source_dir: "/tmp/not-exists-for-test".to_string(),
-            output_dir: "/tmp/not-exists-for-test-dist".to_string(),
-            created_at: String::new(),
-            updated_at: String::new(),
-            note: String::new(),
-            attachments: Vec::new(),
-            pack_exclude: None,
-            pack_skip_spaced_dirs: true,
-            pack_skip_spaced_files: true,
-            pack_reveal_output: true,
-            dingtalk_webhook: None,
-            dingtalk_secret: None,
-            dingtalk_keyword: None,
-        }
+    /// 没配群时，任何打包路径都不该去碰 CLI（本机没装 dws 也不会报错）。
+    #[test]
+    fn no_chat_id_skips_sending_entirely() {
+        let project = sample_project();
+        assert!(notify_pack_finished(&project, &pack_result(true, vec![]), true).is_none());
+        assert!(notify_pack_failed(&project, "源目录不存在").is_none());
     }
 }

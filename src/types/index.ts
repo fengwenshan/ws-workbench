@@ -74,12 +74,10 @@ export interface ProjectConfig {
   pack_skip_spaced_files?: boolean
   /** 打包成功后打开产物目录并选中产物；缺省 / true = 打开，false = 不打开 */
   pack_reveal_output?: boolean
-  /** 钉钉群机器人 webhook 完整地址；空 = 该项目打包完不发通知 */
-  dingtalk_webhook?: string | null
-  /** 机器人「加签」密钥（SEC 开头）；空 = 机器人没开加签 */
-  dingtalk_secret?: string | null
-  /** 机器人安全设置为「自定义关键词」时的关键词；当前版本未使用 */
-  dingtalk_keyword?: string | null
+  /** 钉钉群 openConversationId；空 = 该项目打包完不发消息 */
+  dingtalk_chat_id?: string | null
+  /** 群名，仅用于展示 */
+  dingtalk_chat_name?: string | null
 }
 
 export interface ProjectGroup {
@@ -126,7 +124,16 @@ export interface PackResult {
   notify?: NotifyOutcome | null
 }
 
-/** 一次钉钉群通知的结果；message 已脱敏，不含 webhook / token */
+/** 本机 dws（钉钉 CLI）的可用状态 */
+export interface DingtalkStatus {
+  installed: boolean
+  version: string | null
+  authenticated: boolean
+  /** 给用户看的一句话（未安装给安装命令，未登录给登录命令） */
+  message: string
+}
+
+/** 一次钉钉群通知的结果 */
 export interface NotifyOutcome {
   ok: boolean
   message: string

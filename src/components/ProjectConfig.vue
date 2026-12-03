@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { ref, reactive, watch, computed, nextTick, onUnmounted } from 'vue'
+import { ref, reactive, watch, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { Checkbox, message } from 'ant-design-vue'
-import type { LogLevel, ProjectConfig, ProjectType, VcsInfo } from '@/types'
+import type { DingtalkStatus, LogLevel, ProjectConfig, ProjectType, VcsInfo } from '@/types'
 import {
   detectProjectType as detectProjectTypeCommand,
   detectVcs as detectVcsCommand,
 } from '@/api/project'
-import { testDingtalkWebhook } from '@/api/dingtalk'
+import { dingtalkTestSend, getDingtalkStatus } from '@/api/dingtalk'
 import { checkDir } from '@/api/system'
 import { pickDirectory } from '@/utils/dialog'
 import { basename, joinPath } from '@/utils/path'
@@ -330,43 +330,64 @@ const revealLabel = computed(() => {
 
 // ============================ 钉钉通知 ============================
 
-/** 打包完成后要发通知的群机器人地址；空 = 该项目不发通知 */
-const dingtalkWebhook = computed({
-  get: () => localProject.value?.dingtalk_webhook ?? '',
+/** 打包结束后把 zip 发到哪个群（openConversationId）；空 = 不发 */
+const dingtalkChatId = computed({
+  get: () => localProject.value?.dingtalk_chat_id ?? '',
   set: (value: string) => {
     if (!localProject.value) return
-    localProject.value.dingtalk_webhook = value === '' ? null : value
+    localProject.value.dingtalk_chat_id = value === '' ? null : value
     debouncedSave()
   },
 })
 
-/** 机器人「加签」密钥；空 = 机器人没开加签 */
-const dingtalkSecret = computed({
-  get: () => localProject.value?.dingtalk_secret ?? '',
-  set: (value: string) => {
-    if (!localProject.value) return
-    localProject.value.dingtalk_secret = value === '' ? null : value
-    debouncedSave()
-  },
-})
-
+/** 本机 dws 的安装 / 登录状态。异步状态必须显示，否则发送失败时用户不知道原因 */
+const dingtalkStatus = ref<DingtalkStatus | null>(null)
 const testingNotify = ref(false)
 
-/** 发一条测试消息：不用为了验证配置真打一次包 */
+async function refreshDingtalkStatus() {
+  try {
+    dingtalkStatus.value = await getDingtalkStatus()
+  } catch (err) {
+    dingtalkStatus.value = {
+      installed: false,
+      version: null,
+      authenticated: false,
+      message: `检测 dws 失败：${err}`,
+    }
+  }
+}
+
+onMounted(refreshDingtalkStatus)
+
+/** 状态行文案：未安装给安装命令，未登录给登录命令，已登录给版本 */
+const dingtalkStatusText = computed(() => {
+  const status = dingtalkStatus.value
+  if (!status) return '检测中…'
+  if (!status.installed || !status.authenticated) return status.message
+  return status.version ? `dws ${status.version} 已登录` : 'dws 已登录'
+})
+
+const dingtalkStatusBroken = computed(() => {
+  const status = dingtalkStatus.value
+  return !!status && (!status.installed || !status.authenticated)
+})
+
+/** 发一条测试消息：验证群 ID 与登录态，不用真打一次包 */
 async function sendTestNotification() {
-  const webhook = dingtalkWebhook.value.trim()
-  if (!webhook) {
-    message.warning('请先填写群机器人 Webhook 地址')
+  const chatId = dingtalkChatId.value.trim()
+  if (!chatId) {
+    message.warning('请先填写群 ID')
     return
   }
   testingNotify.value = true
   try {
-    await testDingtalkWebhook(webhook, dingtalkSecret.value)
+    await dingtalkTestSend(chatId)
     message.success('测试消息已发送，请到群里确认')
   } catch (err) {
-    message.error(`钉钉通知发送失败：${err}`)
+    message.error(`钉钉发送失败：${err}`)
   } finally {
     testingNotify.value = false
+    await refreshDingtalkStatus()
   }
 }
 
@@ -387,9 +408,8 @@ function saveProjectNow() {
     pack_skip_spaced_dirs: localProject.value.pack_skip_spaced_dirs ?? true,
     pack_skip_spaced_files: localProject.value.pack_skip_spaced_files ?? true,
     pack_reveal_output: localProject.value.pack_reveal_output ?? true,
-    dingtalk_webhook: localProject.value.dingtalk_webhook ?? null,
-    dingtalk_secret: localProject.value.dingtalk_secret ?? null,
-    dingtalk_keyword: localProject.value.dingtalk_keyword ?? null,
+    dingtalk_chat_id: localProject.value.dingtalk_chat_id ?? null,
+    dingtalk_chat_name: localProject.value.dingtalk_chat_name ?? null,
   })
 }
 
@@ -552,7 +572,7 @@ defineExpose({
         </div>
       </div>
 
-      <!-- 钉钉通知：打包结束（成功或失败）往这个群发一条消息；留空就不发 -->
+      <!-- 钉钉通知：打包 ZIP 结束后把产物文件发到这个群；留空就不发 -->
       <div v-if="showPackRules" class="form-row dingtalk-notify">
         <div class="form-row-head">
           <div class="pack-rules-title">
@@ -568,16 +588,17 @@ defineExpose({
         </div>
         <div class="dingtalk-fields">
           <input
-            v-model="dingtalkWebhook"
+            v-model="dingtalkChatId"
             class="form-input mono"
-            placeholder="群机器人 Webhook，https://oapi.dingtalk.com/robot/send?access_token=..."
+            placeholder="群 ID（openConversationId）"
+            title="终端执行 dws chat search --query &quot;群名&quot; 可查到 openConversationId"
           />
-          <input
-            v-model="dingtalkSecret"
-            class="form-input mono"
-            placeholder="加签密钥（可选），SEC 开头"
-            title="机器人「安全设置」选「加签」时填这里；选「自定义关键词」或「IP 地址白名单」的机器人本通知不支持"
-          />
+          <div
+            class="dingtalk-status"
+            :class="{ 'dingtalk-status-error': dingtalkStatusBroken }"
+          >
+            {{ dingtalkStatusText }}
+          </div>
         </div>
       </div>
 
@@ -651,11 +672,19 @@ defineExpose({
   gap: 8px;
   margin-top: 8px;
 }
-/* 钉钉通知：地址和加签密钥上下排，和打包选项同一档间距 */
+/* 钉钉通知：群 ID 和状态行上下排，和打包选项同一档间距 */
 .dingtalk-fields {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+.dingtalk-status {
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.dingtalk-status-error {
+  color: var(--danger-text);
 }
 .form-input {
   width: 100%;

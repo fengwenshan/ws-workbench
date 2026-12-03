@@ -507,9 +507,8 @@ mod tests {
             pack_skip_spaced_dirs: true,
             pack_skip_spaced_files: true,
             pack_reveal_output: true,
-            dingtalk_webhook: None,
-            dingtalk_secret: None,
-            dingtalk_keyword: None,
+            dingtalk_chat_id: None,
+            dingtalk_chat_name: None,
         });
         let merged = AppSettings::default().into_config(data);
         assert_eq!(merged.projects.len(), 1);

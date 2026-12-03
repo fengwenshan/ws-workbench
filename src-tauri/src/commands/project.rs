@@ -12,7 +12,7 @@ pub async fn pack_project(
     default_exclude: Vec<String>,
 ) -> Result<PackResult, String> {
     let packed = packer::pack_project(&app, &project, &default_exclude);
-    with_dingtalk_notify(&project, packed).await
+    with_dingtalk_notify(&project, packed, false).await
 }
 
 #[tauri::command]
@@ -22,24 +22,34 @@ pub async fn pack_to_zip(
     default_exclude: Vec<String>,
 ) -> Result<PackResult, String> {
     let packed = packer::pack_to_zip(&app, &project, &default_exclude);
-    with_dingtalk_notify(&project, packed).await
+    with_dingtalk_notify(&project, packed, true).await
 }
 
-/// 打包结束后按项目配置发钉钉群通知。
-///
-/// 通知**不改变打包结果**：包已经打好就照常返回 `Ok`，发送失败只体现在
-/// `PackResult.notify` 里；打包本身失败时，通知失败会并进错误文案，不让它被静默吞掉。
+/// 打包结束后按项目配置发钉钉群消息（`dws` 子进程，放阻塞线程池跑）。
 async fn with_dingtalk_notify(
     project: &ProjectConfig,
     packed: Result<PackResult, String>,
+    as_zip: bool,
+) -> Result<PackResult, String> {
+    let project = project.clone();
+    tauri::async_runtime::spawn_blocking(move || apply_notify(&project, packed, as_zip))
+        .await
+        .unwrap_or_else(|err| Err(format!("钉钉通知任务失败: {err}")))
+}
+
+/// 通知**不改变打包结果**：包已经打好就照常返回 `Ok`，发送失败只体现在
+/// `PackResult.notify` 里；打包本身失败时，通知失败会并进错误文案，不让它被静默吞掉。
+fn apply_notify(
+    project: &ProjectConfig,
+    packed: Result<PackResult, String>,
+    as_zip: bool,
 ) -> Result<PackResult, String> {
     match packed {
         Ok(mut pack) => {
-            let notify = crate::dingtalk::notify_pack_finished(project, &pack).await;
-            pack.notify = notify;
+            pack.notify = crate::dingtalk::notify_pack_finished(project, &pack, as_zip);
             Ok(pack)
         }
-        Err(err) => match crate::dingtalk::notify_pack_failed(project, &err).await {
+        Err(err) => match crate::dingtalk::notify_pack_failed(project, &err) {
             Some(notify_err) => Err(format!("{err}\n钉钉通知失败：{notify_err}")),
             None => Err(err),
         },
@@ -82,7 +92,7 @@ pub async fn detect_vcs_many(source_dirs: Vec<String>) -> Vec<VcsInfo> {
 mod tests {
     use super::*;
 
-    fn project(webhook: Option<&str>) -> ProjectConfig {
+    fn project(chat_id: Option<&str>) -> ProjectConfig {
         ProjectConfig {
             id: "p1".to_string(),
             name: "测试项目".to_string(),
@@ -96,9 +106,8 @@ mod tests {
             pack_skip_spaced_dirs: true,
             pack_skip_spaced_files: true,
             pack_reveal_output: true,
-            dingtalk_webhook: webhook.map(str::to_string),
-            dingtalk_secret: None,
-            dingtalk_keyword: None,
+            dingtalk_chat_id: chat_id.map(str::to_string),
+            dingtalk_chat_name: None,
         }
     }
 
@@ -115,42 +124,18 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn no_webhook_leaves_pack_result_untouched() {
-        let out = with_dingtalk_notify(&project(None), Ok(packed()))
-            .await
-            .unwrap();
+    /// 没配群的项目不该启动任何子进程，打包结果原样返回。
+    #[test]
+    fn no_chat_id_leaves_pack_result_untouched() {
+        let out = apply_notify(&project(None), Ok(packed()), true).unwrap();
         assert!(out.notify.is_none());
         assert_eq!(out.copied_files, 3);
     }
 
-    /// 地址写错时通知必定失败；但包已经打好，返回值仍然是 Ok。
-    #[tokio::test]
-    async fn notify_failure_never_fails_the_pack() {
-        let out = with_dingtalk_notify(&project(Some("not a url")), Ok(packed()))
-            .await
-            .unwrap();
-        let notify = out.notify.expect("配了 webhook 就应有通知结果");
-        assert!(!notify.ok);
-        assert!(notify.message.contains("格式不正确"), "{}", notify.message);
-        assert_eq!(out.copied_files, 3);
-    }
-
-    /// 打包本身失败时，通知失败要并进错误文案，不能静默。
-    #[tokio::test]
-    async fn pack_error_mentions_notify_failure() {
-        let err = with_dingtalk_notify(&project(Some("not a url")), Err("源目录不存在".to_string()))
-            .await
-            .unwrap_err();
-        assert!(err.contains("源目录不存在"), "{err}");
-        assert!(err.contains("钉钉通知失败"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn pack_error_unchanged_without_webhook() {
-        let err = with_dingtalk_notify(&project(None), Err("源目录不存在".to_string()))
-            .await
-            .unwrap_err();
+    /// 没配群时，打包本身的错误保持原样，不追加通知失败。
+    #[test]
+    fn pack_error_unchanged_without_chat_id() {
+        let err = apply_notify(&project(None), Err("源目录不存在".to_string()), true).unwrap_err();
         assert_eq!(err, "源目录不存在");
     }
 }

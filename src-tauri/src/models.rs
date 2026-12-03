@@ -261,16 +261,13 @@ pub struct ProjectConfig {
     /// 打包成功后打开产物所在目录并选中产物（macOS Finder / Windows 资源管理器）
     #[serde(default = "default_true")]
     pub pack_reveal_output: bool,
-    /// 钉钉群机器人 webhook 完整地址（含 access_token）。`None` = 该项目打包完不发通知。
-    /// 这是凭证，只在加密的 `payload` 列里落盘，不进日志、不进错误文案。
+    /// 钉钉群的 openConversationId。`None` = 该项目打包完不发消息。
+    /// 通过钉钉 CLI（`dws chat search --query "<群名>"`）查得。
     #[serde(default)]
-    pub dingtalk_webhook: Option<String>,
-    /// 机器人「加签」密钥（SEC 开头）。`None` = 机器人安全设置不是加签模式。
+    pub dingtalk_chat_id: Option<String>,
+    /// 群名，仅用于界面展示；发送时只用 `dingtalk_chat_id`。
     #[serde(default)]
-    pub dingtalk_secret: Option<String>,
-    /// 机器人安全设置为「自定义关键词」时的关键词。当前版本不使用，先占位（见设计文档 §9）。
-    #[serde(default)]
-    pub dingtalk_keyword: Option<String>,
+    pub dingtalk_chat_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

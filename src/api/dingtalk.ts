@@ -1,17 +1,17 @@
 import { invoke } from '@tauri-apps/api/core'
+import type { DingtalkStatus } from '@/types'
+
+/** 探测本机 dws 是否安装、是否已登录（只读本地快照，不触发刷新） */
+export function getDingtalkStatus(): Promise<DingtalkStatus> {
+  return invoke<DingtalkStatus>('dingtalk_status')
+}
 
 /**
- * 往群机器人发一条测试消息。
+ * 往指定群发一条测试消息。
  *
- * 失败时 reject 的是后端已经脱敏的文案（不含 webhook / access_token），
+ * 失败时 reject 的是后端整理过的一句话（未安装 / 未登录 / dws 自己的错误文案），
  * 可以直接显示给用户。
  */
-export function testDingtalkWebhook(
-  webhook: string,
-  secret?: string | null,
-): Promise<void> {
-  return invoke<void>('dingtalk_test_webhook', {
-    webhook,
-    secret: secret?.trim() ? secret.trim() : null,
-  })
+export function dingtalkTestSend(chatId: string): Promise<void> {
+  return invoke<void>('dingtalk_test_send', { chatId })
 }
