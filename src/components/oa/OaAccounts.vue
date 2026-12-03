@@ -9,6 +9,7 @@ import {
   type OaAccount,
 } from '@/api/oa'
 import OaAccountModal from './OaAccountModal.vue'
+import { oaLoginErrorMessage } from '@/utils/oa'
 
 const props = withDefaults(defineProps<{ vpnConnected?: boolean }>(), {
   vpnConnected: false,
@@ -105,24 +106,6 @@ function onAccountMenuClick(account: OaAccount, info: { key: string | number }) 
   }
 }
 
-/**
- * 网络类错误统一成一句人话：不把接口地址、uuid、reqwest 细节带到界面上。
- * 具体错误只写控制台 / 后端日志，方便排查。
- */
-function loginErrorMessage(err: unknown): string {
-  const raw = String(err ?? '').replace(/\s+/g, ' ').trim()
-  const networkLike =
-    !raw ||
-    raw === '无法连接 OA' ||
-    /error sending request|https?:\/\/|uuid=/i.test(raw)
-  if (networkLike) {
-    return props.vpnConnected
-      ? '登录失败：暂时无法访问 OA，请稍后重试'
-      : '登录失败：当前未连接 VPN，无法访问 OA。请先连接 VPN，或确认当前在公司内网'
-  }
-  return raw.startsWith('登录失败') ? raw : `登录失败：${raw}`
-}
-
 async function doLogin(account: OaAccount, browserId: string) {
   if (loggingId.value) return
   loggingId.value = account.id
@@ -146,7 +129,7 @@ async function doLogin(account: OaAccount, browserId: string) {
     await load()
   } catch (err) {
     console.error('[oa] 登录失败', err)
-    message.error(loginErrorMessage(err))
+    message.error(oaLoginErrorMessage(err, props.vpnConnected))
   } finally {
     loggingId.value = ''
   }
