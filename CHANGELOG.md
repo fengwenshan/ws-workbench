@@ -6,6 +6,7 @@
 
 自 v1.0.27 以来的变更：
 
+* docs(dingtalk): 新增打包完成钉钉群通知设计 (7864394)
 * feat(project): 打包后定位产物并调整打包按钮 (d3534d3)
 * style(resources): 资源卡操作按钮补间距 (f279fcc)
 * fix(resources): macOS 打开扩展页改为 AppleScript 新标签 (c4d4990)
