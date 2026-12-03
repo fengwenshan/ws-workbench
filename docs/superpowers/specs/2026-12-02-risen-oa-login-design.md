@@ -52,7 +52,7 @@ cookie 同步，项目管理系统等子系统才不会再跳登录页。
   ├─ GET  /cas/login?service=<OA_SERVICE>（cookie jar 保存 JSESSIONID）
   │    解析隐藏字段 lt / execution / locale / _eventId
   ├─ POST /cas/login?service=<OA_SERVICE>
-  │    form: 隐藏字段 + usercode=<明文账号>
+  │    form: 隐藏字段 + usercode=<doLogin 返回的 accounts[0].userCode，缺失时回退登录名>
   │          username=<AES 密文> + password=<AES 密文> + _eventId=submit
   │    302 Location 必须含 ticket=ST-...，且 host 是 oa.risencn.com
   └─ 立刻用浏览器打开 Location（浏览器兑换 ticket、写 cookie、进 OA 首页）
@@ -66,6 +66,9 @@ cookie 同步，项目管理系统等子系统才不会再跳登录页。
   `杭州瑞成信息技术`（24 字节 UTF-8），与现有 Node 客户端保持一致。已用
   `mib5ucBofSr6OhTiH4NGXw==`（明文 `testuser`）对齐 CryptoJS/OpenSSL 结果。
 - CAS 证书链正常（实测 `https://cas.risencn.com:9501/cas/login` 校验通过），不关 TLS 校验。
+- CAS 的 `usercode` 必须用 `/cas/doLogin` 返回的 `accounts[0].userCode`。中文名登录时
+  登录名和账号编码不同；直接用登录名提交会拿到 200 登录页而不是 ticket（郑柳青账号实测）。
+  `userCode` 缺失时才回退到登录名。
 - service 固定为用户确认的 `/typt/api/risen/home/index.do`；`Location` 里的 ticket URL
   直接打开，浏览器落地就是 OA 首页。
 

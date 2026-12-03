@@ -127,9 +127,12 @@ fn build_fields(
     hidden: HashMap<String, String>,
     username: &str,
     password: &str,
+    usercode: &str,
 ) -> Result<HashMap<String, String>, String> {
     let mut fields = hidden;
-    fields.insert("usercode".to_string(), username.to_string());
+    // CAS 页面的 JS 在 doLogin 成功后把 accounts[0].userCode 填进 usercode；
+    // 中文名登录时 userCode 往往不等于登录名，直接用登录名会被 CAS 退回登录页。
+    fields.insert("usercode".to_string(), usercode.to_string());
     fields.insert("username".to_string(), encrypt_credential(username)?);
     fields.insert("password".to_string(), encrypt_credential(password)?);
     fields.insert("locale".to_string(), "zh_CN".to_string());
@@ -166,7 +169,7 @@ async fn check_login(
     client: &Client,
     username: &str,
     password: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let mut form = HashMap::new();
     form.insert("username", encrypt_credential(username)?);
     form.insert("password", encrypt_credential(password)?);
@@ -178,7 +181,7 @@ async fn check_login(
         .map_err(|err| format!("连接 CAS 失败，请检查网络（公司内网可直接登录，否则先连接 VPN）: {err}"))?;
     let status = response.status();
     if status.is_redirection() {
-        return Ok(());
+        return Ok(None);
     }
     if !status.is_success() {
         return Err(format!("CAS 校验账号失败（HTTP {status}）"));
@@ -187,17 +190,31 @@ async fn check_login(
         .text()
         .await
         .map_err(|err| format!("读取 CAS 校验结果失败: {err}"))?;
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
-        if let Some(error) = value
-            .get("error")
-            .and_then(|error| error.as_str())
-            .map(str::trim)
-            .filter(|error| !error.is_empty())
-        {
-            return Err(error.to_string());
-        }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Ok(None);
+    };
+    if let Some(error) = value
+        .get("error")
+        .and_then(|error| error.as_str())
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+    {
+        return Err(error.to_string());
     }
-    Ok(())
+    let accounts = value.get("accounts").and_then(|accounts| accounts.as_array());
+    let account_count = accounts.map(Vec::len).unwrap_or(0);
+    let user_code = accounts
+        .and_then(|accounts| accounts.first())
+        .and_then(|account| account.get("userCode"))
+        .and_then(|code| code.as_str())
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(str::to_string);
+    eprintln!(
+        "[oa] CAS 校验通过：accounts={account_count}，userCode={}",
+        if user_code.is_some() { "有" } else { "无" }
+    );
+    Ok(user_code)
 }
 
 /// 走 CAS 登录，返回带 ticket 的 OA 地址。调用方必须**立刻**把它交给浏览器。
@@ -216,7 +233,7 @@ async fn login_location_at(
     if username.trim().is_empty() || password.is_empty() {
         return Err("账号或密码为空".to_string());
     }
-    check_login(cas_base, client, username, password).await?;
+    let cas_usercode = check_login(cas_base, client, username, password).await?;
 
     let page = client
         .get(format!("{cas_base}/cas/login"))
@@ -244,7 +261,12 @@ async fn login_location_at(
     if !hidden.contains_key("execution") {
         return Err("CAS 登录页结构变化，暂时无法登录".to_string());
     }
-    let fields = build_fields(hidden, username, password)?;
+    let fields = build_fields(
+        hidden,
+        username,
+        password,
+        cas_usercode.as_deref().unwrap_or(username),
+    )?;
 
     let response = client
         .post(format!("{cas_base}/cas/login"))
@@ -263,7 +285,17 @@ async fn login_location_at(
             .ok_or_else(|| "CAS 登录后没有返回跳转地址".to_string());
     }
     if status.is_success() {
-        return Err("CAS 没有返回 ticket，请检查账号密码或稍后再试".to_string());
+        let body = response.text().await.unwrap_or_default();
+        let hint = if body.contains("修改密码") || body.contains("密码已过期") || body.contains("密码过期") {
+            "，CAS 要求先修改密码，请先在浏览器里登录并修改后再试"
+        } else if body.contains("验证码") {
+            "，CAS 要求验证码，请先在浏览器里完成验证"
+        } else if body.contains("锁定") {
+            "，CAS 账号可能已被锁定"
+        } else {
+            "，请检查账号密码或稍后再试"
+        };
+        return Err(format!("CAS 没有返回 ticket{hint}"));
     }
     Err(format!("CAS 登录失败（HTTP {status}）"))
 }
@@ -431,8 +463,8 @@ mod tests {
         let mut hidden = HashMap::new();
         hidden.insert("execution".to_string(), "e1".to_string());
         hidden.insert("usercode".to_string(), "".to_string());
-        let fields = build_fields(hidden, "alice", "secret").unwrap();
-        assert_eq!(fields.get("usercode").map(String::as_str), Some("alice"));
+        let fields = build_fields(hidden, "alice", "secret", "usercode-1").unwrap();
+        assert_eq!(fields.get("usercode").map(String::as_str), Some("usercode-1"));
         assert_eq!(fields.get("execution").map(String::as_str), Some("e1"));
         let expected = encrypt_credential("alice").unwrap();
         assert_eq!(fields.get("username").map(String::as_str), Some(expected.as_str()));
@@ -461,7 +493,7 @@ mod tests {
                     0 => (
                         "200 OK",
                         "Content-Type: application/json\r\n",
-                        r#"{"num":1}"#.to_string(),
+                        r#"{"num":1,"accounts":[{"userCode":"u-123"}]}"#.to_string(),
                     ),
                     1 => (
                         "200 OK",
@@ -500,6 +532,11 @@ mod tests {
         assert!(
             requests[2].to_lowercase().contains("cookie: jsessionid=abc"),
             "提交登录时应带上 CAS cookie: {}",
+            requests[2]
+        );
+        assert!(
+            requests[2].contains("usercode=u-123"),
+            "提交登录时应使用 doLogin 返回的 userCode: {}",
             requests[2]
         );
     }
