@@ -9,6 +9,7 @@
 import { computed } from 'vue'
 import { Button, Modal, Spin, message } from 'ant-design-vue'
 import { openBrowserExtensions, openDir, type BrowserInfo } from '@/api/system'
+import { platform } from '@/platform'
 
 const props = defineProps<{
   open: boolean
@@ -56,6 +57,9 @@ async function openFolder() {
 }
 
 async function openPage(browser: BrowserInfo) {
+  // 扩展页的「加载已解压」会弹文件选择器；先把目录复制好，macOS 可直接
+  // Command + Shift + G 粘贴路径跳到目录，Windows 也能在地址栏粘贴。
+  if (props.path) await copyPath()
   try {
     await openBrowserExtensions(browser.id)
     emit('open-page', browser)
@@ -69,6 +73,9 @@ async function openPage(browser: BrowserInfo) {
   <Modal :open="open" :title="title" :footer="null" :width="620" @cancel="emit('close')">
     <p class="guide-hint">
       在扩展页打开「开发者模式」，点「加载已解压的扩展程序」，选择下面的目录。
+    </p>
+    <p v-if="platform.is_macos" class="guide-hint">
+      macOS：在访达中按 Command + Shift + G，粘贴插件目录路径可直达对应文件夹。
     </p>
 
     <div class="guide-list">
