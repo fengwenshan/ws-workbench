@@ -768,7 +768,7 @@ async function handlePack(project: ProjectConfig, asZip: boolean = false) {
   // 钉钉通知失败不影响打包结果（包已经打好），但要把原因显示出来，不能静默
   const notify = packResult.value?.notify;
   if (notify && !notify.ok) {
-    message.error(`钉钉通知发送失败：${notify.message}`);
+    message.error(`钉钉通知：${notify.message}`);
   }
 
   // 打包成功且有产物时，按项目开关在 Finder / 资源管理器里显示并选中；

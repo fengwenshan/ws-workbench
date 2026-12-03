@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { ref, reactive, watch, computed, nextTick, onMounted, onUnmounted } from 'vue'
-import { Checkbox, message } from 'ant-design-vue'
-import type { DingtalkStatus, LogLevel, ProjectConfig, ProjectType, VcsInfo } from '@/types'
+import { Checkbox, Select, message } from 'ant-design-vue'
+import type { DingtalkGroup, DingtalkStatus, LogLevel, ProjectConfig, ProjectType, VcsInfo } from '@/types'
 import {
   detectProjectType as detectProjectTypeCommand,
   detectVcs as detectVcsCommand,
 } from '@/api/project'
-import { dingtalkTestSend, getDingtalkStatus } from '@/api/dingtalk'
+import { dingtalkTestSend, getDingtalkStatus, searchDingtalkGroups } from '@/api/dingtalk'
 import { checkDir } from '@/api/system'
 import { pickDirectory } from '@/utils/dialog'
 import { basename, joinPath } from '@/utils/path'
@@ -381,6 +381,49 @@ const dingtalkStatusBroken = computed(() => {
   return !!status && (!status.installed || !status.authenticated)
 })
 
+/** 消息是否带「AI 发送」角标；钉钉默认带，默认勾选 */
+const dingtalkAiTag = computed({
+  get: () => localProject.value?.dingtalk_ai_tag ?? true,
+  set: (value: boolean) => {
+    if (!localProject.value) return
+    localProject.value.dingtalk_ai_tag = value
+    debouncedSave()
+  },
+})
+
+/** 按群名搜索，选中的群回填 ID 与群名 */
+const groupQuery = ref('')
+const searchingGroups = ref(false)
+const groupOptions = ref<{ label: string; value: string }[]>([])
+
+async function searchGroups() {
+  const query = groupQuery.value.trim()
+  if (!query) {
+    message.warning('请先输入群名关键词')
+    return
+  }
+  searchingGroups.value = true
+  try {
+    const groups: DingtalkGroup[] = await searchDingtalkGroups(query)
+    groupOptions.value = groups.map((group) => ({ label: group.name, value: group.id }))
+    if (!groups.length) message.info('没有搜到匹配的群')
+  } catch (err) {
+    message.error(`搜索群失败：${err}`)
+  } finally {
+    searchingGroups.value = false
+    await refreshDingtalkStatus()
+  }
+}
+
+function selectGroup(value: unknown) {
+  const id = String(value ?? '')
+  const picked = groupOptions.value.find((option) => option.value === id)
+  if (!localProject.value || !picked) return
+  localProject.value.dingtalk_chat_id = picked.value
+  localProject.value.dingtalk_chat_name = picked.label
+  debouncedSave()
+}
+
 /** 发一条测试消息：验证群 ID 与登录态，不用真打一次包 */
 async function sendTestNotification() {
   const chatId = dingtalkChatId.value.trim()
@@ -420,6 +463,7 @@ function saveProjectNow() {
     pack_reveal_output: localProject.value.pack_reveal_output ?? true,
     dingtalk_chat_id: localProject.value.dingtalk_chat_id ?? null,
     dingtalk_chat_name: localProject.value.dingtalk_chat_name ?? null,
+    dingtalk_ai_tag: localProject.value.dingtalk_ai_tag ?? true,
   })
 }
 
@@ -593,12 +637,37 @@ defineExpose({
           </button>
         </div>
         <div class="dingtalk-fields">
+          <div class="dingtalk-search">
+            <input
+              v-model="groupQuery"
+              class="form-input"
+              placeholder="输入群名关键词搜索"
+              @keyup.enter="searchGroups"
+            />
+            <button
+              class="btn btn-secondary btn-xs"
+              :disabled="searchingGroups"
+              @click="searchGroups"
+            >
+              {{ searchingGroups ? '搜索中…' : '搜索' }}
+            </button>
+          </div>
+          <Select
+            v-if="groupOptions.length"
+            :value="dingtalkChatId || undefined"
+            :options="groupOptions"
+            placeholder="选择群"
+            size="middle"
+            class="dingtalk-select"
+            @change="selectGroup"
+          />
           <input
             v-model="dingtalkChatId"
             class="form-input mono"
             placeholder="群 ID（openConversationId）"
-            title="终端执行 dws chat search --query &quot;群名&quot; 可查到 openConversationId"
+            title="也可以直接粘贴群 ID；搜索到群后会自动填这里"
           />
+          <Checkbox v-model:checked="dingtalkAiTag">消息带「AI 发送」角标</Checkbox>
           <div
             class="dingtalk-status"
             :class="{ 'dingtalk-status-error': dingtalkStatusBroken }"
@@ -683,6 +752,18 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+.dingtalk-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.dingtalk-search .form-input {
+  flex: 1;
+  min-width: 0;
+}
+.dingtalk-select {
+  width: 100%;
 }
 .dingtalk-status {
   font-size: 14px;

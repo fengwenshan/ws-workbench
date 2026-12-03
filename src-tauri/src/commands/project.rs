@@ -109,6 +109,7 @@ mod tests {
             pack_reveal_output: true,
             dingtalk_chat_id: chat_id.map(str::to_string),
             dingtalk_chat_name: None,
+            dingtalk_ai_tag: true,
         }
     }
 

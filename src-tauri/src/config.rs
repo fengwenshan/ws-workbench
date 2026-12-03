@@ -510,6 +510,7 @@ mod tests {
             pack_reveal_output: true,
             dingtalk_chat_id: None,
             dingtalk_chat_name: None,
+            dingtalk_ai_tag: true,
         });
         let merged = AppSettings::default().into_config(data);
         assert_eq!(merged.projects.len(), 1);

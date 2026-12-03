@@ -94,7 +94,7 @@ node_modules
 
 打包过程中通过 `pack-progress` 事件推送进度，阶段依次为 `scanning` → `cleaning` → `copying` / `zipping` → `done`。
 
-打包 ZIP 成功后会把这个 **zip 文件本身**发到指定钉钉群：项目「配置 → 钉钉通知」里填群的 `openConversationId`（终端执行 `dws chat search --query "群名"` 可查），留空就不发。普通打包成功、打包失败、或 zip 产物缺失时改发一条 Markdown 说明（项目名、类型、文件数、耗时、产物路径、机器名，失败带原因）。发送走本机 `dws`（DingTalk Workspace CLI）：需要先 `npm i -g dingtalk-workspace-cli` 安装、再 `dws auth login` 登录一次；配置页会显示「未安装 / 未登录 / 已登录 vX」的实时状态。普通消息最多等 60 秒、带文件最多 6 分钟（dws 文件直传最低保留 5 分钟），发送失败不影响打包结果，界面弹提示。群 ID 跟项目数据一起存在加密的 `payload` 列里；配置页的「发送测试」可以直接验证群 ID 和登录态。
+打包 ZIP 成功后会把这个 **zip 文件本身**发到指定钉钉群：项目「配置 → 钉钉通知」里可以按群名关键词搜群、从结果里选一个（也可以直接粘 `openConversationId`），留空就不发。普通打包成功、打包失败、或 zip 产物缺失时改发一条 Markdown 说明（项目名、类型、文件数、耗时、产物路径、机器名，失败带原因）。发送走本机 `dws`（DingTalk Workspace CLI）：需要先 `npm i -g dingtalk-workspace-cli` 安装、再 `dws auth login` 登录一次；配置页会显示「未安装 / 未登录 / 已登录 vX」的实时状态。普通消息最多等 60 秒、带文件最多 6 分钟（dws 文件直传最低保留 5 分钟），发送失败不影响打包结果，界面弹提示。群 ID 跟项目数据一起存在加密的 `payload` 列里；配置页的「发送测试」可以直接验证群 ID 和登录态。「消息带「AI 发送」角标」默认勾选（钉钉默认行为），去掉勾选就传 `--ai-tag=false` 让消息不带角标。钉钉文件消息上限 20MB（`media/upload` 与 dws 都卡这条线）：zip 超过 20MB 时不硬传，改为发一条文字通知并在界面说明原因。
 
 ### 代理（VPN）
 

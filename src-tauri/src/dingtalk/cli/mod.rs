@@ -19,6 +19,10 @@ const TEXT_TIMEOUT: Duration = Duration::from_secs(60);
 /// 带文件的超时。dws 的文档写明文件直传最低保留 5 分钟，这里给到 6 分钟。
 const FILE_TIMEOUT: Duration = Duration::from_secs(360);
 
+/// 钉钉文件消息的大小上限。`media/upload` 对 type=file 限 20MB，
+/// dws 自己也有一句 `file size %d bytes exceeds 20MB limit`，两边一致。
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
@@ -127,19 +131,114 @@ pub fn auth_status(bin: &Path) -> Result<AuthStatus, Error> {
 }
 
 /// 以当前登录用户身份发一条 Markdown 群消息。
-pub fn send_markdown(bin: &Path, chat_id: &str, title: &str, content: &str) -> Result<(), Error> {
+pub fn send_markdown(
+    bin: &Path,
+    chat_id: &str,
+    title: &str,
+    content: &str,
+    ai_tag: bool,
+) -> Result<(), Error> {
     ensure_authenticated(bin)?;
-    let args = markdown_args(chat_id, title, content);
+    let args = markdown_args(chat_id, title, content, ai_tag);
     let output = run(bin, &args, TEXT_TIMEOUT)?;
     ensure_success(&output)
 }
 
 /// 以当前登录用户身份把本地文件发到群（钉钉显示为可下载附件）。
-pub fn send_file(bin: &Path, chat_id: &str, file: &Path) -> Result<(), Error> {
+pub fn send_file(bin: &Path, chat_id: &str, file: &Path, ai_tag: bool) -> Result<(), Error> {
     ensure_authenticated(bin)?;
-    let args = file_args(chat_id, file);
+    let args = file_args(chat_id, file, ai_tag);
     let output = run(bin, &args, FILE_TIMEOUT)?;
     ensure_success(&output)
+}
+
+/// 搜到的群。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GroupOption {
+    pub id: String,
+    pub name: String,
+}
+
+/// 按关键词搜群（只读）。返回空列表表示没搜到，不是错误。
+pub fn search_groups(bin: &Path, query: &str) -> Result<Vec<GroupOption>, Error> {
+    ensure_authenticated(bin)?;
+    let args = search_args(query);
+    let output = run(bin, &args, TEXT_TIMEOUT)?;
+    ensure_success(&output)?;
+    let value =
+        extract_json(&output.stdout).ok_or_else(|| Error::Unexpected(output.stdout.clone()))?;
+    Ok(parse_groups(&value))
+}
+
+/// `chat search` 的参数（纯函数）。
+pub fn search_args(query: &str) -> Vec<String> {
+    vec![
+        "chat".into(),
+        "search".into(),
+        "--query".into(),
+        query.into(),
+        "--limit".into(),
+        "30".into(),
+        "--format".into(),
+        "json".into(),
+    ]
+}
+
+/// 从搜索结果里抠出 `{id, name}`。
+///
+/// 不假定响应结构：`dws schema` 不提供响应 schema，不同版本把列表放在
+/// `result` / `data.list` / 顶层数组里都见过。这里递归扫描，凡是同时带
+/// 「会话 ID」和「名字」字段的对象都算一个候选，按 ID 去重。
+pub fn parse_groups(value: &serde_json::Value) -> Vec<GroupOption> {
+    let mut out: Vec<GroupOption> = Vec::new();
+    collect_groups(value, &mut out);
+    out
+}
+
+fn collect_groups(value: &serde_json::Value, out: &mut Vec<GroupOption>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(option) = group_from_object(map) {
+                if !out.iter().any(|existing| existing.id == option.id) {
+                    out.push(option);
+                }
+            }
+            for child in map.values() {
+                collect_groups(child, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_groups(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn group_from_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Option<GroupOption> {
+    let mut id: Option<String> = None;
+    let mut name: Option<String> = None;
+    for (key, value) in map {
+        let lower = key.to_ascii_lowercase();
+        let Some(text) = value.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        if id.is_none() && (lower == "openconversationid" || lower.ends_with("conversationid")) {
+            id = Some(text.to_string());
+        }
+        if name.is_none()
+            && matches!(
+                lower.as_str(),
+                "conversationtitle" | "groupname" | "title" | "name"
+            )
+        {
+            name = Some(text.to_string());
+        }
+    }
+    Some(GroupOption { id: id?, name: name? })
 }
 
 /// 发送前的登录检查。不确定时放行，让真正的命令给出准确错误。
@@ -154,7 +253,7 @@ fn ensure_authenticated(bin: &Path) -> Result<(), Error> {
 }
 
 /// `chat message send` 的参数（纯函数，单测覆盖）。
-pub fn markdown_args(chat_id: &str, title: &str, content: &str) -> Vec<String> {
+pub fn markdown_args(chat_id: &str, title: &str, content: &str, ai_tag: bool) -> Vec<String> {
     vec![
         "chat".into(),
         "message".into(),
@@ -169,13 +268,12 @@ pub fn markdown_args(chat_id: &str, title: &str, content: &str) -> Vec<String> {
         "json".into(),
         // stdin 是 null，任何交互提示都会把进程挂住；-y 直接跳过
         "--yes".into(),
-        // 打包通知不该带「AI 发送」角标
-        "--ai-tag=false".into(),
+        ai_tag_flag(ai_tag),
     ]
 }
 
 /// `chat message send --msg-type file` 的参数（纯函数，单测覆盖）。
-pub fn file_args(chat_id: &str, file: &Path) -> Vec<String> {
+pub fn file_args(chat_id: &str, file: &Path, ai_tag: bool) -> Vec<String> {
     vec![
         "chat".into(),
         "message".into(),
@@ -189,11 +287,16 @@ pub fn file_args(chat_id: &str, file: &Path) -> Vec<String> {
         "--format".into(),
         "json".into(),
         "--yes".into(),
-        "--ai-tag=false".into(),
+        ai_tag_flag(ai_tag),
         // 文件直传比普通请求慢，显式给足时间（秒）
         "--timeout".into(),
         "300".into(),
     ]
+}
+
+/// 显式传布尔值，避免依赖 dws 的默认值。
+fn ai_tag_flag(ai_tag: bool) -> String {
+    format!("--ai-tag={ai_tag}")
 }
 
 /// 执行 dws。stdout / stderr 分开收集：stdout 是 JSON 信封，stderr 是进度日志。
@@ -328,19 +431,26 @@ mod tests {
 
     #[test]
     fn markdown_args_are_non_interactive_and_unbadged() {
-        let args = markdown_args("cid123", "标题", "正文");
+        let args = markdown_args("cid123", "标题", "正文", false);
         assert_eq!(args[0], "chat");
         assert!(args.contains(&"cid123".to_string()));
         assert!(args.contains(&"--conversation-id".to_string()));
         assert!(args.contains(&"--yes".to_string()));
-        assert!(args.contains(&"--ai-tag=false".to_string()));
+        assert!(args.contains(&"--ai-tag=false".to_string()), "{args:?}");
         // 内容里有换行也不能被拼进 shell：这里是参数数组，原样传递
         assert_eq!(args.iter().filter(|arg| *arg == "正文").count(), 1);
     }
 
     #[test]
+    fn ai_tag_flag_is_explicit_both_ways() {
+        assert!(markdown_args("c", "t", "b", true).contains(&"--ai-tag=true".to_string()));
+        assert!(markdown_args("c", "t", "b", false).contains(&"--ai-tag=false".to_string()));
+        assert!(file_args("c", Path::new("/tmp/a.zip"), true).contains(&"--ai-tag=true".to_string()));
+    }
+
+    #[test]
     fn file_args_use_msg_type_file_and_long_timeout() {
-        let args = file_args("cid123", Path::new("/tmp/out/发布包.zip"));
+        let args = file_args("cid123", Path::new("/tmp/out/发布包.zip"), true);
         assert!(args.contains(&"--msg-type".to_string()));
         assert!(args.contains(&"file".to_string()));
         assert!(args.contains(&"/tmp/out/发布包.zip".to_string()));
@@ -437,7 +547,7 @@ fi
                 "#!/bin/sh\n{AUTH_OK}echo '{{\"ok\":true,\"outcome\":\"success\"}}'\nexit 0\n"
             ),
         );
-        send_markdown(&bin, "cid", "标题", "正文").expect("应发送成功");
+        send_markdown(&bin, "cid", "标题", "正文", false).expect("应发送成功");
     }
 
     #[test]
@@ -449,7 +559,7 @@ fi
                 "#!/bin/sh\n{AUTH_OK}echo '{{\"ok\":false,\"outcome\":\"failure\",\"error\":{{\"message\":\"群不存在\",\"exit_code\":7}}}}'\nexit 7\n"
             ),
         );
-        let err = send_markdown(&bin, "cid", "标题", "正文").unwrap_err();
+        let err = send_markdown(&bin, "cid", "标题", "正文", false).unwrap_err();
         match err {
             Error::Cli { message, code } => {
                 assert_eq!(message, "群不存在");
@@ -466,7 +576,7 @@ fi
             dir.path(),
             "#!/bin/sh\necho '{\"authenticated\":false,\"message\":\"未登录\"}'\nexit 0\n",
         );
-        let err = send_markdown(&bin, "cid", "标题", "正文").unwrap_err();
+        let err = send_markdown(&bin, "cid", "标题", "正文", false).unwrap_err();
         assert!(matches!(err, Error::NotLoggedIn(_)), "{err:?}");
         assert!(err.user_message().contains("dws auth login"));
     }
@@ -504,11 +614,56 @@ fi
                 argv_log.display()
             ),
         );
-        send_file(&bin, "cid", &file).expect("应发送成功");
+        send_file(&bin, "cid", &file, false).expect("应发送成功");
         let argv = std::fs::read_to_string(&argv_log).unwrap();
         assert!(argv.contains("--msg-type\nfile"), "{argv}");
         assert!(argv.contains("发布包.zip"), "{argv}");
     }
 }
 
+
+    #[test]
+    fn parses_groups_from_result_array() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"ok":true,"result":[{"openConversationId":"cid1","conversationTitle":"项目冲刺群"}]}"#,
+        )
+        .unwrap();
+        let groups = parse_groups(&value);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, "cid1");
+        assert_eq!(groups[0].name, "项目冲刺群");
+    }
+
+    #[test]
+    fn parses_groups_from_nested_list_and_dedupes() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"data":{"list":[
+                {"openConversationId":"cid2","title":"另一个群","conversationType":"INTERNAL"},
+                {"openConversationId":"cid2","title":"另一个群"},
+                {"conversationId":"cid3","name":"普通群"}
+            ]}}"#,
+        )
+        .unwrap();
+        let groups = parse_groups(&value);
+        let ids: Vec<&str> = groups.iter().map(|group| group.id.as_str()).collect();
+        assert_eq!(ids, vec!["cid2", "cid3"]);
+    }
+
+    #[test]
+    fn ignores_objects_without_id_or_name() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"result":[{"openConversationId":"cid9"},{"title":"只有名字"}]}"#)
+                .unwrap();
+        assert!(parse_groups(&value).is_empty());
+    }
+
+    #[test]
+    fn search_args_are_read_only_and_capped() {
+        let args = search_args("项目");
+        assert_eq!(args[0], "chat");
+        assert_eq!(args[1], "search");
+        assert!(args.contains(&"--limit".to_string()));
+        // 搜索是只读命令，不需要 --yes
+        assert!(!args.contains(&"--yes".to_string()));
+    }
 }

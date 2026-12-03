@@ -1431,6 +1431,7 @@ pub fn run() {
             commands::pack_to_zip,
             commands::dingtalk_status,
             commands::dingtalk_test_send,
+            commands::dingtalk_search_groups,
             commands::validate_project,
             commands::detect_project_type,
             commands::detect_vcs,

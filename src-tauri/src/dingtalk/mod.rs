@@ -10,6 +10,8 @@
 
 pub mod cli;
 
+pub use cli::GroupOption;
+
 use std::path::Path;
 
 use crate::models::{NotifyOutcome, PackResult, ProjectConfig, ProjectType};
@@ -65,15 +67,26 @@ pub fn status() -> Status {
 }
 
 /// 以当前登录用户身份发一条 Markdown 群消息。
-pub fn send_markdown(chat_id: &str, title: &str, content: &str) -> Result<(), String> {
+pub fn send_markdown(
+    chat_id: &str,
+    title: &str,
+    content: &str,
+    ai_tag: bool,
+) -> Result<(), String> {
     let bin = cli::locate().ok_or_else(|| cli::Error::NotInstalled.user_message())?;
-    cli::send_markdown(&bin, chat_id, title, content).map_err(|err| err.user_message())
+    cli::send_markdown(&bin, chat_id, title, content, ai_tag).map_err(|err| err.user_message())
 }
 
 /// 以当前登录用户身份把本地文件发到群（钉钉里显示为可下载附件）。
-pub fn send_file(chat_id: &str, file: &Path) -> Result<(), String> {
+pub fn send_file(chat_id: &str, file: &Path, ai_tag: bool) -> Result<(), String> {
     let bin = cli::locate().ok_or_else(|| cli::Error::NotInstalled.user_message())?;
-    cli::send_file(&bin, chat_id, file).map_err(|err| err.user_message())
+    cli::send_file(&bin, chat_id, file, ai_tag).map_err(|err| err.user_message())
+}
+
+/// 按关键词搜群，供配置页的群选择器使用。
+pub fn search_groups(query: &str) -> Result<Vec<cli::GroupOption>, String> {
+    let bin = cli::locate().ok_or_else(|| cli::Error::NotInstalled.user_message())?;
+    cli::search_groups(&bin, query).map_err(|err| err.user_message())
 }
 
 /// 配置页的「发送测试」：发一条固定文案，验证群 ID 和登录态。
@@ -82,7 +95,7 @@ pub fn send_test(chat_id: &str) -> Result<(), String> {
     if let Some(host) = host_name() {
         lines.push(format!("- 机器：{host}"));
     }
-    send_markdown(chat_id, "钉钉通知测试", &lines.join("\n"))
+    send_markdown(chat_id, "钉钉通知测试", &lines.join("\n"), true)
 }
 
 /// 打包结束后发消息。
@@ -98,18 +111,46 @@ pub fn notify_pack_finished(
 ) -> Option<NotifyOutcome> {
     let chat_id = chat_id_of(project)?;
 
+    let ai_tag = project.dingtalk_ai_tag;
+
     if as_zip && result.success {
         let file = Path::new(&result.output_path);
         if file.is_file() {
-            return Some(match send_file(chat_id, file) {
+            let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+            if size <= cli::MAX_FILE_BYTES {
+                return Some(match send_file(chat_id, file, ai_tag) {
+                    Ok(()) => NotifyOutcome {
+                        ok: true,
+                        message: "已把 zip 发到钉钉群".to_string(),
+                    },
+                    Err(message) => {
+                        eprintln!("[dingtalk] 发送 zip 失败: {message}");
+                        NotifyOutcome { ok: false, message }
+                    }
+                });
+            }
+
+            // 超过钉钉 20MB 文件上限：不硬传（必然失败还慢），改发文字并说明原因
+            let note = format!(
+                "zip {:.1} MB 超过钉钉 20MB 文件上限，未发送文件；已改为发送文字通知",
+                size as f64 / 1024.0 / 1024.0
+            );
+            let host = host_name();
+            let (title, text) = build_finished(
+                &project.name,
+                detected_type_label(project),
+                result,
+                host.as_deref(),
+            );
+            return Some(match send_markdown(chat_id, &title, &text, ai_tag) {
                 Ok(()) => NotifyOutcome {
-                    ok: true,
-                    message: "已把 zip 发到钉钉群".to_string(),
+                    ok: false,
+                    message: note,
                 },
-                Err(message) => {
-                    eprintln!("[dingtalk] 发送 zip 失败: {message}");
-                    NotifyOutcome { ok: false, message }
-                }
+                Err(message) => NotifyOutcome {
+                    ok: false,
+                    message: format!("{note}；文字通知也没发出去：{message}"),
+                },
             });
         }
     }
@@ -121,7 +162,7 @@ pub fn notify_pack_finished(
         result,
         host.as_deref(),
     );
-    Some(match send_markdown(chat_id, &title, &text) {
+    Some(match send_markdown(chat_id, &title, &text, ai_tag) {
         Ok(()) => NotifyOutcome {
             ok: true,
             message: "已发送到钉钉群".to_string(),
@@ -147,7 +188,7 @@ pub fn notify_pack_failed(project: &ProjectConfig, error: &str) -> Option<String
         host.as_deref(),
     );
 
-    match send_markdown(chat_id, &title, &text) {
+    match send_markdown(chat_id, &title, &text, project.dingtalk_ai_tag) {
         Ok(()) => None,
         Err(message) => {
             eprintln!("[dingtalk] 打包失败通知发送失败: {message}");
@@ -296,6 +337,7 @@ mod tests {
             pack_reveal_output: true,
             dingtalk_chat_id: None,
             dingtalk_chat_name: None,
+            dingtalk_ai_tag: true,
         }
     }
 

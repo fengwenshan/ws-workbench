@@ -80,6 +80,8 @@ export interface ProjectConfig {
   dingtalk_chat_id?: string | null
   /** 群名，仅用于展示 */
   dingtalk_chat_name?: string | null
+  /** 消息带「AI 发送」角标；缺省 true */
+  dingtalk_ai_tag?: boolean
 }
 
 export interface ProjectGroup {
@@ -124,6 +126,12 @@ export interface PackResult {
   output_path: string
   /** 本次打包的钉钉通知结果；没配 webhook 时为 null / undefined */
   notify?: NotifyOutcome | null
+}
+
+/** 群搜索结果 */
+export interface DingtalkGroup {
+  id: string
+  name: string
 }
 
 /** 本机 dws（钉钉 CLI）的可用状态 */

@@ -271,6 +271,9 @@ pub struct ProjectConfig {
     /// 群名，仅用于界面展示；发送时只用 `dingtalk_chat_id`。
     #[serde(default)]
     pub dingtalk_chat_name: Option<String>,
+    /// 消息带「AI 发送」角标；默认 true（钉钉默认行为），关掉传 `--ai-tag=false`。
+    #[serde(default = "default_true")]
+    pub dingtalk_ai_tag: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
