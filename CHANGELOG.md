@@ -2,6 +2,61 @@
 
 > 由发布脚本自动维护：beta 发布按上一个 tag 生成，正式版按上一个正式版 tag 汇总。不要手改已生成的内容。
 
+## v1.0.28-beta.15 — 2026-12-03
+
+自 v1.0.27 以来的变更：
+
+* feat(project): 打包后定位产物并调整打包按钮 (d3534d3)
+* style(resources): 资源卡操作按钮补间距 (f279fcc)
+* fix(resources): macOS 打开扩展页改为 AppleScript 新标签 (c4d4990)
+* fix(oa): 使用 CAS 返回的 userCode 登录，修复中文名账号无 ticket (a701f97)
+* feat(resources): 打开扩展页自动复制路径并提示 macOS 访达快捷键 (5f96ea3)
+* fix(resources): 插件「更多」统一为安装/管理弹窗 (1cc4558)
+* feat(resources): macOS 浏览器插件支持 Edge 加载检测 (e1b8962)
+* fix(resources): 修复浏览器扩展页无法打开 (d51449d)
+* feat: 完善后台更新、安装目录与发布日志 (40c5e9a)
+* fix(resources): 定时重读插件加载状态 (023b85a)
+* feat(resources): 浏览器插件卡改成先下载、再按浏览器列表引导加载 (4a1f031)
+* refactor(cleaner): 移除弹窗拦截页签，实现整体留在 feat/popup-blocker 分支 (97a475b)
+* fix(cleaner): 弹窗拦截不再动本产品各构建与零尺寸辅助窗口 (3e1b797)
+* chore(tray): 低完整性自检补充窗口拖拽会失败 (98bef95)
+* test(windows): 修 profile 检测单测的 JSON 转义与 looks_physical 编译 (358ac31)
+* feat(resources): 浏览器插件支持 360 安全浏览器与 Edge (49f2fd4)
+* feat(oa): Chrome 登录同步完整 cookie，修复项目管理系统跳登录 (05911ed)
+* fix(resources): 已安装插件在删除 VPN 配置后仍显示 (7ed81d0)
+* feat(resources): Risen OA 插件卡仅在 OA VPN 配置存在时显示 (b8721b5)
+* fix(resources): 安装扩展不再自动打开浏览器和目录 (be3d3d9)
+* style(vpn): 去掉 OA 账号二级列表标题 (8eb6dae)
+* fix(vpn): OA 空态隐藏，添加入口并入配置行 (74d6b6c)
+* style(vpn): VPN 配置背景包住 OA 账号二级项 (58b31c5)
+* style(oa): OA 账号二级列表加边框容器 (974b71e)
+* feat(vpn): OA 账号移到 VPN 配置列表第二层 (5820792)
+* feat(vpn): Risen OA 账号区并入 vpn.risencn.com:1218 配置详情 (a384557)
+* fix(ui): 浏览器选择菜单改用 Menu overlay 修复空菜单 (4698a54)
+* refactor(software): 抽出本机软件探测供编辑器和浏览器共用 (4530aa2)
+* fix(oa): 浏览器选择菜单改为点击展开 (7b15f40)
+* feat(oa): 登录支持默认浏览器和浏览器选择 (4c3e47e)
+* test(oa): 用本地 mock CAS 覆盖 ticket 完整流程 (ee44f78)
+* feat(oa): 支持 Risen OA 多账号登录并打开已登录浏览器 (1260b75)
+* feat(resources): 支持浏览器插件下载、浏览器选择与加载检测 (ca2c99c)
+* docs(resources): 设计 Risen OA 浏览器插件资源卡 (d87bd03)
+* feat(lanshare): 补发现链路自检日志，现场不用抓包也能定位 (008fa03)
+* fix(lanshare): 身份取不到时每 30 秒重试一次，并区分失败原因 (33a252c)
+* fix(lanshare): 设备身份不再停在占位 MAC，网络就绪后自动重算 (212c718)
+* chore(release): beta 发布成功后清理本地构建产物 (83577ab)
+* perf(vpn): 断开时删路由和删 NRPT 合成一次 PowerShell (d91f5b0)
+* perf(vpn): 布线时并行解析已知子域，就绪少等一轮串行查询 (79de09b)
+* test(vpn): 补缓存直查的真机冒烟，接口配置标上实机验收 TODO (e3038b3)
+* perf(vpn): 接口配置与缓存直查都改原生，连接再省两秒 (4162a66)
+* perf(vpn): 布线并成一次进程启动，worker 启动不再清 NRPT (d3c5d3d)
+* perf(vpn): 隧道路由改走 Win32，布线少一次 PowerShell（2 秒） (0e4555e)
+* perf(vpn): 网络快照改读 Win32，连接少等 2.4 秒 (59393e7)
+* perf(vpn): 就绪探测改用 UDP DNS，布线少起一次 PowerShell (58fe03f)
+* perf(vpn): DTLS 卡住 5 秒就换路，重连不再重查网络快照 (95ce71b)
+* chore(release): 版本号抬到 1.0.28 (ef0a56c)
+* perf(vpn): 就绪判定不再干等，缓存扫描与清空合成一次 PowerShell (d70999a)
+* fix(release): 正式版也把 macOS 更新载荷镜像到 Gitee，避免下载更新走不通 (c7baf85)
+
 ## v1.0.28-beta.14 — 2026-12-03
 
 自 v1.0.27 以来的变更：
