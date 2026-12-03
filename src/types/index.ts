@@ -74,6 +74,12 @@ export interface ProjectConfig {
   pack_skip_spaced_files?: boolean
   /** 打包成功后打开产物目录并选中产物；缺省 / true = 打开，false = 不打开 */
   pack_reveal_output?: boolean
+  /** 钉钉群机器人 webhook 完整地址；空 = 该项目打包完不发通知 */
+  dingtalk_webhook?: string | null
+  /** 机器人「加签」密钥（SEC 开头）；空 = 机器人没开加签 */
+  dingtalk_secret?: string | null
+  /** 机器人安全设置为「自定义关键词」时的关键词；当前版本未使用 */
+  dingtalk_keyword?: string | null
 }
 
 export interface ProjectGroup {
@@ -116,6 +122,14 @@ export interface PackResult {
   errors: string[]
   /** 产物的绝对路径：普通打包是输出目录，ZIP 打包是 zip 文件 */
   output_path: string
+  /** 本次打包的钉钉通知结果；没配 webhook 时为 null / undefined */
+  notify?: NotifyOutcome | null
+}
+
+/** 一次钉钉群通知的结果；message 已脱敏，不含 webhook / token */
+export interface NotifyOutcome {
+  ok: boolean
+  message: string
 }
 
 export interface PackProgress {

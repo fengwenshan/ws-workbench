@@ -1,8 +1,9 @@
 # 打包完成钉钉群通知设计
 
 日期：2026-12-03
-状态：待实现
-关联：无（后续实施计划 `docs/superpowers/plans/2026-12-03-dingtalk-pack-notify.md`）
+状态：已实现（2026-12-03），待用真实群 webhook 实机验收
+关联：实现见 `src-tauri/src/dingtalk/`（`mod.rs` / `webhook.rs`）、
+`src-tauri/src/commands/dingtalk.rs`、`src/components/ProjectConfig.vue`
 
 ## 1. 背景与问题
 

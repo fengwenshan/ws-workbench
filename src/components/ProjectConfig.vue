@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { ref, reactive, watch, computed, nextTick, onUnmounted } from 'vue'
-import { Checkbox } from 'ant-design-vue'
+import { Checkbox, message } from 'ant-design-vue'
 import type { LogLevel, ProjectConfig, ProjectType, VcsInfo } from '@/types'
 import {
   detectProjectType as detectProjectTypeCommand,
   detectVcs as detectVcsCommand,
 } from '@/api/project'
+import { testDingtalkWebhook } from '@/api/dingtalk'
 import { checkDir } from '@/api/system'
 import { pickDirectory } from '@/utils/dialog'
 import { basename, joinPath } from '@/utils/path'
@@ -327,6 +328,48 @@ const revealLabel = computed(() => {
   return '打包后在文件管理器中显示'
 })
 
+// ============================ 钉钉通知 ============================
+
+/** 打包完成后要发通知的群机器人地址；空 = 该项目不发通知 */
+const dingtalkWebhook = computed({
+  get: () => localProject.value?.dingtalk_webhook ?? '',
+  set: (value: string) => {
+    if (!localProject.value) return
+    localProject.value.dingtalk_webhook = value === '' ? null : value
+    debouncedSave()
+  },
+})
+
+/** 机器人「加签」密钥；空 = 机器人没开加签 */
+const dingtalkSecret = computed({
+  get: () => localProject.value?.dingtalk_secret ?? '',
+  set: (value: string) => {
+    if (!localProject.value) return
+    localProject.value.dingtalk_secret = value === '' ? null : value
+    debouncedSave()
+  },
+})
+
+const testingNotify = ref(false)
+
+/** 发一条测试消息：不用为了验证配置真打一次包 */
+async function sendTestNotification() {
+  const webhook = dingtalkWebhook.value.trim()
+  if (!webhook) {
+    message.warning('请先填写群机器人 Webhook 地址')
+    return
+  }
+  testingNotify.value = true
+  try {
+    await testDingtalkWebhook(webhook, dingtalkSecret.value)
+    message.success('测试消息已发送，请到群里确认')
+  } catch (err) {
+    message.error(`钉钉通知发送失败：${err}`)
+  } finally {
+    testingNotify.value = false
+  }
+}
+
 /** 恢复默认 = 取消项目自己的规则，重新继承全局默认 */
 function resetPackRules() {
   if (!localProject.value) return
@@ -344,6 +387,9 @@ function saveProjectNow() {
     pack_skip_spaced_dirs: localProject.value.pack_skip_spaced_dirs ?? true,
     pack_skip_spaced_files: localProject.value.pack_skip_spaced_files ?? true,
     pack_reveal_output: localProject.value.pack_reveal_output ?? true,
+    dingtalk_webhook: localProject.value.dingtalk_webhook ?? null,
+    dingtalk_secret: localProject.value.dingtalk_secret ?? null,
+    dingtalk_keyword: localProject.value.dingtalk_keyword ?? null,
   })
 }
 
@@ -506,6 +552,35 @@ defineExpose({
         </div>
       </div>
 
+      <!-- 钉钉通知：打包结束（成功或失败）往这个群发一条消息；留空就不发 -->
+      <div v-if="showPackRules" class="form-row dingtalk-notify">
+        <div class="form-row-head">
+          <div class="pack-rules-title">
+            <label>钉钉通知</label>
+          </div>
+          <button
+            class="btn btn-secondary btn-xs"
+            :disabled="testingNotify"
+            @click="sendTestNotification"
+          >
+            {{ testingNotify ? '发送中…' : '发送测试' }}
+          </button>
+        </div>
+        <div class="dingtalk-fields">
+          <input
+            v-model="dingtalkWebhook"
+            class="form-input mono"
+            placeholder="群机器人 Webhook，https://oapi.dingtalk.com/robot/send?access_token=..."
+          />
+          <input
+            v-model="dingtalkSecret"
+            class="form-input mono"
+            placeholder="加签密钥（可选），SEC 开头"
+            title="机器人「安全设置」选「加签」时填这里；选「自定义关键词」或「IP 地址白名单」的机器人本通知不支持"
+          />
+        </div>
+      </div>
+
       <div v-if="projectType === 'unknown'" class="type-tip type-tip-unknown">
         未识别到 Layui 项目特征，打包功能不可用。请确认源目录选择正确。
       </div>
@@ -575,6 +650,12 @@ defineExpose({
   align-items: flex-start;
   gap: 8px;
   margin-top: 8px;
+}
+/* 钉钉通知：地址和加签密钥上下排，和打包选项同一档间距 */
+.dingtalk-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 .form-input {
   width: 100%;

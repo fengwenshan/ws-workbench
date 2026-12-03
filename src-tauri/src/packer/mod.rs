@@ -241,6 +241,7 @@ fn pack_project_inner(
             elapsed_ms: start.elapsed().as_millis() as u64,
             errors: vec!["未找到可复制的文件".to_string()],
             output_path: output_path.to_string_lossy().to_string(),
+            notify: None,
         });
     }
 
@@ -271,6 +272,7 @@ fn pack_project_inner(
         elapsed_ms: start.elapsed().as_millis() as u64,
         errors,
         output_path: output_path.to_string_lossy().to_string(),
+        notify: None,
     };
 
     emit_progress(app, PackProgress {
@@ -349,6 +351,7 @@ fn pack_to_zip_inner(
             elapsed_ms: start.elapsed().as_millis() as u64,
             errors: vec!["未找到可打包的文件".to_string()],
             output_path: zip_path.to_string_lossy().to_string(),
+            notify: None,
         });
     }
 
@@ -446,6 +449,7 @@ fn pack_to_zip_inner(
         elapsed_ms: start.elapsed().as_millis() as u64,
         errors,
         output_path: zip_path.to_string_lossy().to_string(),
+        notify: None,
     })
 }
 
@@ -1069,6 +1073,9 @@ mod tests {
             pack_skip_spaced_dirs: true,
             pack_skip_spaced_files: true,
             pack_reveal_output: true,
+            dingtalk_webhook: None,
+            dingtalk_secret: None,
+            dingtalk_keyword: None,
         }
     }
 

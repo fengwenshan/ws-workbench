@@ -21,6 +21,8 @@ mod hosts;
 mod lanshare;
 mod netwatch;
 mod packer;
+/// 钉钉群通知（打包完成后推送）
+mod dingtalk;
 /// 在系统文件管理器中显示并选中（打包产物）
 mod reveal;
 pub mod apps;
@@ -1427,6 +1429,7 @@ pub fn run() {
             commands::get_default_exclude_rules,
             commands::pack_project,
             commands::pack_to_zip,
+            commands::dingtalk_test_webhook,
             commands::validate_project,
             commands::detect_project_type,
             commands::detect_vcs,

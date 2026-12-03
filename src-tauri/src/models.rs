@@ -261,6 +261,16 @@ pub struct ProjectConfig {
     /// 打包成功后打开产物所在目录并选中产物（macOS Finder / Windows 资源管理器）
     #[serde(default = "default_true")]
     pub pack_reveal_output: bool,
+    /// 钉钉群机器人 webhook 完整地址（含 access_token）。`None` = 该项目打包完不发通知。
+    /// 这是凭证，只在加密的 `payload` 列里落盘，不进日志、不进错误文案。
+    #[serde(default)]
+    pub dingtalk_webhook: Option<String>,
+    /// 机器人「加签」密钥（SEC 开头）。`None` = 机器人安全设置不是加签模式。
+    #[serde(default)]
+    pub dingtalk_secret: Option<String>,
+    /// 机器人安全设置为「自定义关键词」时的关键词。当前版本不使用，先占位（见设计文档 §9）。
+    #[serde(default)]
+    pub dingtalk_keyword: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +283,17 @@ pub struct PackResult {
     pub errors: Vec<String>,
     /// 产物的绝对路径：普通打包是输出目录，ZIP 打包是 zip 文件
     pub output_path: String,
+    /// 本次打包的钉钉通知结果；没配 webhook 时为 `None`
+    #[serde(default)]
+    pub notify: Option<NotifyOutcome>,
+}
+
+/// 一次群通知的结果，随 [`PackResult`] 回到前端
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotifyOutcome {
+    pub ok: bool,
+    /// 失败原因（已脱敏，不含 webhook / access_token）；成功时是「已发送到钉钉群」
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
