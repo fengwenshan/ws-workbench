@@ -44,7 +44,6 @@ let loaded = false;
 const guideOpen = ref(false);
 const guidePath = ref("");
 const guideWaiting = ref(false);
-const moreOpen = ref(false);
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollToken = 0;
 
@@ -348,9 +347,12 @@ async function refreshExtensionStatus() {
   }
 }
 
-async function openMore() {
-  moreOpen.value = true;
-  await refreshExtensionStatus();
+function openMore() {
+  // 和「安装到浏览器」共用同一个安装/管理弹窗：路径、打开目录、按浏览器打开扩展页。
+  // 已经装过，不自动开轮询，避免弹窗一直显示「等待检测到插件加载」。
+  guidePath.value = extensionResource.value?.install_path ?? "";
+  guideOpen.value = true;
+  void refreshExtensionStatus();
 }
 
 /**
@@ -475,25 +477,6 @@ defineExpose({ recheck, refresh, rechecking: loading });
       @close="closeGuide"
     />
 
-    <Modal
-      :open="moreOpen"
-      title="Risen OA 浏览器插件"
-      :footer="null"
-      :width="420"
-      @cancel="moreOpen = false"
-    >
-      <div class="more-list">
-        <div v-for="browser in guideBrowsers" :key="browser.id" class="more-row">
-          <img v-if="browser.icon" :src="browser.icon" alt="" class="more-icon" />
-          <span v-else class="more-icon more-icon-text">{{ browser.name.slice(0, 1) }}</span>
-          <span class="more-name">{{ browser.name }}</span>
-          <span class="res-badge" :class="guideLoadedIds.includes(browser.id) ? 'is-ok' : 'is-muted'">
-            <span class="res-dot"></span>
-            {{ guideLoadedIds.includes(browser.id) ? "已安装" : "未安装" }}
-          </span>
-        </div>
-      </div>
-    </Modal>
   </section>
 </template>
 
@@ -660,57 +643,6 @@ defineExpose({ recheck, refresh, rechecking: loading });
   cursor: pointer;
 }
 
-.more-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.more-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 32px;
-}
-
-.more-icon {
-  width: 16px;
-  height: 16px;
-  flex: none;
-  object-fit: contain;
-}
-
-.more-icon-text {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--radius-sm);
-  background: var(--bg-hover);
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.more-name {
-  flex: 1;
-  font-size: 13px;
-  color: var(--text-primary);
-}
-
-.res-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.res-error,
-.res-note {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-}
 .res-error {
   color: var(--danger-text);
 }
