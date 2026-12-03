@@ -107,10 +107,14 @@ fn attr_value(tag: &str, name: &str) -> Option<String> {
 
 /// 把 302 的 `Location` 变成可以交给浏览器的 ticket URL，只允许 OA 域名。
 pub fn ticket_from_location(location: &str) -> Result<String, String> {
-    let base = reqwest::Url::parse(CAS_BASE).map_err(|err| format!("CAS 地址非法: {err}"))?;
-    let url = base
-        .join(location.trim())
-        .map_err(|err| format!("CAS 跳转地址非法: {err}"))?;
+    let base = reqwest::Url::parse(CAS_BASE).map_err(|err| {
+        eprintln!("[oa] CAS 地址非法: {err}");
+        "OA 登录地址异常，请稍后重试".to_string()
+    })?;
+    let url = base.join(location.trim()).map_err(|err| {
+        eprintln!("[oa] CAS 跳转地址非法: {err}");
+        "OA 登录跳转异常，请稍后重试".to_string()
+    })?;
     if url.host_str() != Some(OA_HOST) {
         return Err("CAS 返回的跳转地址不是 OA 域名".to_string());
     }
@@ -140,6 +144,14 @@ fn build_fields(
     Ok(fields)
 }
 
+/// 网络错误统一成一句人话；具体原因只进日志，界面不出现 URL / uuid / reqwest 细节。
+const OA_UNREACHABLE: &str = "无法连接 OA";
+
+fn unreachable(context: &str, err: &reqwest::Error) -> String {
+    eprintln!("[oa] {context}: {err}");
+    OA_UNREACHABLE.to_string()
+}
+
 fn client() -> Result<Client, String> {
     crate::updates::ensure_crypto_provider();
     Client::builder()
@@ -148,7 +160,10 @@ fn client() -> Result<Client, String> {
         .timeout(Duration::from_secs(30))
         .user_agent(USER_AGENT)
         .build()
-        .map_err(|err| format!("创建 CAS 请求失败: {err}"))
+        .map_err(|err| {
+            eprintln!("[oa] 创建 CAS 请求失败: {err}");
+            "初始化 OA 登录失败，请重启应用后重试".to_string()
+        })
 }
 
 fn client_with_jar() -> Result<(Client, CapturingJar), String> {
@@ -160,7 +175,10 @@ fn client_with_jar() -> Result<(Client, CapturingJar), String> {
         .timeout(Duration::from_secs(30))
         .user_agent(USER_AGENT)
         .build()
-        .map_err(|err| format!("创建 CAS 请求失败: {err}"))?;
+        .map_err(|err| {
+            eprintln!("[oa] 创建 CAS 请求失败: {err}");
+            "初始化 OA 登录失败，请重启应用后重试".to_string()
+        })?;
     Ok((client, jar))
 }
 
@@ -178,18 +196,19 @@ async fn check_login(
         .form(&form)
         .send()
         .await
-        .map_err(|err| format!("连接 CAS 失败，请检查网络（公司内网可直接登录，否则先连接 VPN）: {err}"))?;
+        .map_err(|err| unreachable("CAS 校验请求失败", &err))?;
     let status = response.status();
     if status.is_redirection() {
         return Ok(None);
     }
     if !status.is_success() {
-        return Err(format!("CAS 校验账号失败（HTTP {status}）"));
+        eprintln!("[oa] CAS 校验账号失败: HTTP {status}");
+        return Err("CAS 校验账号失败，请稍后重试".to_string());
     }
     let body = response
         .text()
         .await
-        .map_err(|err| format!("读取 CAS 校验结果失败: {err}"))?;
+        .map_err(|err| unreachable("读取 CAS 校验结果失败", &err))?;
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
         return Ok(None);
     };
@@ -240,7 +259,7 @@ async fn login_location_at(
         .query(&[("service", service)])
         .send()
         .await
-        .map_err(|err| format!("连接 CAS 失败，请检查网络（公司内网可直接登录，否则先连接 VPN）: {err}"))?;
+        .map_err(|err| unreachable("打开 CAS 登录页失败", &err))?;
     let status = page.status();
     if status.is_redirection() {
         return page
@@ -251,12 +270,13 @@ async fn login_location_at(
             .ok_or_else(|| "CAS 已经登录但没返回跳转地址".to_string());
     }
     if !status.is_success() {
-        return Err(format!("打开 CAS 登录页失败（HTTP {status}）"));
+        eprintln!("[oa] 打开 CAS 登录页失败: HTTP {status}");
+        return Err("打开 CAS 登录页失败，请稍后重试".to_string());
     }
     let html = page
         .text()
         .await
-        .map_err(|err| format!("读取 CAS 登录页失败: {err}"))?;
+        .map_err(|err| unreachable("读取 CAS 登录页失败", &err))?;
     let hidden = parse_hidden_fields(&html);
     if !hidden.contains_key("execution") {
         return Err("CAS 登录页结构变化，暂时无法登录".to_string());
@@ -274,7 +294,7 @@ async fn login_location_at(
         .form(&fields)
         .send()
         .await
-        .map_err(|err| format!("提交 CAS 登录失败，请检查网络（公司内网可直接登录，否则先连接 VPN）: {err}"))?;
+        .map_err(|err| unreachable("提交 CAS 登录失败", &err))?;
     let status = response.status();
     if status.is_redirection() {
         return response
@@ -297,7 +317,8 @@ async fn login_location_at(
         };
         return Err(format!("CAS 没有返回 ticket{hint}"));
     }
-    Err(format!("CAS 登录失败（HTTP {status}）"))
+    eprintln!("[oa] CAS 登录失败: HTTP {status}");
+    Err("CAS 登录失败，请稍后重试".to_string())
 }
 
 /// 可注入 CAS 地址/service 的实现，供本地 mock 测完整 ticket 流程。
@@ -314,34 +335,43 @@ async fn login_ticket_at(
 
 /// 跟随 302 直到拿到最终 200 响应体；所有 Set-Cookie 由 jar 捕获。
 async fn follow_to_body(client: &Client, start: &str, max_hops: usize) -> Result<String, String> {
-    let mut current = Url::parse(start).map_err(|err| format!("跳转地址非法: {err}"))?;
+    let mut current = Url::parse(start).map_err(|err| {
+        eprintln!("[oa] 登录跳转地址非法: {err}");
+        "OA 登录跳转异常，请稍后重试".to_string()
+    })?;
     for _ in 0..max_hops {
         let response = client
             .get(current.clone())
             .send()
             .await
-            .map_err(|err| format!("登录跳转请求失败: {err}"))?;
+            .map_err(|err| unreachable("OA 登录跳转请求失败", &err))?;
         let status = response.status();
         if status.is_redirection() {
-            let location = response
+            let Some(location) = response
                 .headers()
                 .get("location")
                 .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| "登录跳转没有 Location".to_string())?;
-            current = current
-                .join(location)
-                .map_err(|err| format!("登录跳转地址非法: {err}"))?;
+            else {
+                eprintln!("[oa] 登录跳转没有 Location");
+                return Err("OA 登录跳转异常，请稍后重试".to_string());
+            };
+            current = current.join(location).map_err(|err| {
+                eprintln!("[oa] 登录跳转地址非法: {err}");
+                "OA 登录跳转异常，请稍后重试".to_string()
+            })?;
             continue;
         }
         if !status.is_success() {
-            return Err(format!("登录跳转失败（HTTP {status}）"));
+            eprintln!("[oa] OA 登录跳转失败: HTTP {status}");
+            return Err("OA 登录跳转失败，请稍后重试".to_string());
         }
         return response
             .text()
             .await
-            .map_err(|err| format!("读取登录响应失败: {err}"));
+            .map_err(|err| unreachable("读取 OA 登录响应失败", &err));
     }
-    Err("登录跳转次数过多".to_string())
+    eprintln!("[oa] 登录跳转次数过多");
+    Err("OA 登录跳转异常，请稍后重试".to_string())
 }
 
 fn extract_uuid(body: &str) -> String {
@@ -373,7 +403,8 @@ pub async fn login_cookies(username: &str, password: &str) -> Result<Vec<CookieP
     let body = follow_to_body(&client, &ticket_url, 10).await?;
     let uuid = extract_uuid(&body);
     if uuid.is_empty() {
-        return Err("CAS 登录后没有拿到用户 uuid，无法同步全部 cookie".to_string());
+        eprintln!("[oa] CAS 登录响应里没有 uuid");
+        return Err("OA 登录响应异常，请稍后重试".to_string());
     }
     eprintln!("[oa] uuid 已解析，开始 loginV3");
     follow_to_body(
@@ -382,12 +413,18 @@ pub async fn login_cookies(username: &str, password: &str) -> Result<Vec<CookieP
         10,
     )
     .await
-    .map_err(|err| format!("同步 OA 登录态失败: {err}"))?;
+    .map_err(|err| {
+        eprintln!("[oa] 同步 OA 登录态失败: {err}");
+        err
+    })?;
 
     eprintln!("[oa] loginV3 完成，开始 loginV4");
     follow_to_body(&client, RSPRJ_API, 10)
         .await
-        .map_err(|err| format!("同步项目管理系统登录态失败: {err}"))?;
+        .map_err(|err| {
+            eprintln!("[oa] 同步项目管理系统登录态失败: {err}");
+            err
+        })?;
 
     let cookies = jar.snapshot();
     eprintln!("[oa] cookie 收集完成: {} 条", cookies.len());
@@ -429,6 +466,21 @@ mod tests {
         assert!(!fields.contains_key("username"));
         assert!(!fields.contains_key("password"));
         assert!(!fields.contains_key("placeholder"));
+    }
+
+    /// 网络不可达时只返回统一文案，不能把请求 URL / uuid / reqwest 细节带到界面。
+    #[test]
+    fn network_failure_hides_request_details() {
+        let client = client().unwrap();
+        let err = tauri::async_runtime::block_on(follow_to_body(
+            &client,
+            "http://127.0.0.1:1/nope?uuid=ACT_SECRET",
+            1,
+        ))
+        .unwrap_err();
+        assert_eq!(err, OA_UNREACHABLE);
+        assert!(!err.contains("http"));
+        assert!(!err.contains("uuid"));
     }
 
     #[test]

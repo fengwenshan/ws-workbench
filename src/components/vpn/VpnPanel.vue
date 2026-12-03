@@ -623,6 +623,7 @@ watch(
             <OaAccounts
               v-if="isOaProfile(profile)"
               :ref="(el) => setOaAccountsRef(profile.id, el)"
+              :vpn-connected="vpn.isConnected"
             />
           </div>
           </template>
