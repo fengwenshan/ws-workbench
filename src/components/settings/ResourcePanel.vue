@@ -601,6 +601,13 @@ defineExpose({ recheck, refresh, rechecking: loading });
   justify-content: space-between;
   gap: 8px;
 }
+
+.res-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 .res-badge {
   display: inline-flex;
   align-items: center;
