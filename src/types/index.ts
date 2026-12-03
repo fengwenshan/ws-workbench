@@ -72,6 +72,8 @@ export interface ProjectConfig {
   pack_skip_spaced_dirs?: boolean
   /** 打包时跳过文件名含空格的路径；缺省 / true = 跳过，false = 照常打包 */
   pack_skip_spaced_files?: boolean
+  /** 点「打包」时是否生成 ZIP 压缩包；缺省 / true = 生成，false = 复制到输出目录 */
+  pack_as_zip?: boolean
   /** 打包成功后打开产物目录并选中产物；缺省 / true = 打开，false = 不打开 */
   pack_reveal_output?: boolean
   /** 钉钉群 openConversationId；空 = 该项目打包完不发消息 */

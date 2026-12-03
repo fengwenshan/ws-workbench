@@ -312,6 +312,15 @@ const skipSpacedFiles = computed({
     debouncedSave()
   },
 })
+/** 点「打包」时生成 ZIP 压缩包；老项目没有字段时默认生成 */
+const packAsZip = computed({
+  get: () => localProject.value?.pack_as_zip ?? true,
+  set: (value: boolean) => {
+    if (!localProject.value) return
+    localProject.value.pack_as_zip = value
+    debouncedSave()
+  },
+})
 /** 打包成功后打开产物所在目录并选中产物；老项目没有字段时默认打开 */
 const revealOutput = computed({
   get: () => localProject.value?.pack_reveal_output ?? true,
@@ -407,6 +416,7 @@ function saveProjectNow() {
     pack_exclude: localProject.value.pack_exclude ?? null,
     pack_skip_spaced_dirs: localProject.value.pack_skip_spaced_dirs ?? true,
     pack_skip_spaced_files: localProject.value.pack_skip_spaced_files ?? true,
+    pack_as_zip: localProject.value.pack_as_zip ?? true,
     pack_reveal_output: localProject.value.pack_reveal_output ?? true,
     dingtalk_chat_id: localProject.value.dingtalk_chat_id ?? null,
     dingtalk_chat_name: localProject.value.dingtalk_chat_name ?? null,
@@ -455,11 +465,7 @@ async function selectOutputDir() {
 }
 
 function packFiles() {
-  if (selectedProject.value) emit('pack', selectedProject.value!, false)
-}
-
-function packZip() {
-  if (selectedProject.value) emit('pack', selectedProject.value!, true)
+  if (selectedProject.value) emit('pack', selectedProject.value!, packAsZip.value)
 }
 
 // 暴露头部操作区所需的状态与方法，供父组件在 Tabs 右侧渲染
@@ -477,7 +483,6 @@ const headerState = reactive({
 defineExpose({
   headerState,
   refreshProjectType,
-  packZip,
   packFiles,
 })
 </script>
@@ -568,6 +573,7 @@ defineExpose({
         <div class="pack-options">
           <Checkbox v-model:checked="skipSpacedDirs">文件夹含空格始终跳过</Checkbox>
           <Checkbox v-model:checked="skipSpacedFiles">文件含空格始终跳过</Checkbox>
+          <Checkbox v-model:checked="packAsZip">打包 ZIP 压缩包</Checkbox>
           <Checkbox v-model:checked="revealOutput">{{ revealLabel }}</Checkbox>
         </div>
       </div>

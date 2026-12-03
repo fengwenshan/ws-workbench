@@ -50,7 +50,6 @@ const emit = defineEmits<{
             @click="configRef.refreshProjectType()"
           >{{ configRef.headerState.detecting ? '识别中…' : configRef.headerState.typeLabel }}</button>
           <template v-if="configRef.headerState.canPack">
-            <button class="btn btn-primary" @click="configRef.packZip()">打包 ZIP</button>
             <button class="btn btn-primary" @click="configRef.packFiles()">打包</button>
           </template>
           <!-- 源目录的「打开方式」放在标题栏：打包前先开项目目录，配置页那两行不再各放一个 -->

@@ -258,6 +258,9 @@ pub struct ProjectConfig {
     /// 打包时跳过文件名含空格的文件（默认跳过；关掉后这类文件也会打包）
     #[serde(default = "default_true")]
     pub pack_skip_spaced_files: bool,
+    /// 点「打包」时是否生成 ZIP 压缩包（默认 true）；关闭后改为复制到输出目录。
+    #[serde(default = "default_true")]
+    pub pack_as_zip: bool,
     /// 打包成功后打开产物所在目录并选中产物（macOS Finder / Windows 资源管理器）
     #[serde(default = "default_true")]
     pub pack_reveal_output: bool,
@@ -362,7 +365,7 @@ mod default_exclude_tests {
         assert!(!has("_*"), "下划线开头不再默认排除");
     }
 
-    /// 老项目缺空间过滤 / 打包后显示字段时默认都为 true
+    /// 老项目缺空间过滤 / ZIP / 打包后显示字段时默认都为 true
     #[test]
     fn project_space_flags_default_to_true() {
         let project: ProjectConfig = serde_json::from_str(
@@ -371,6 +374,7 @@ mod default_exclude_tests {
         .unwrap();
         assert!(project.pack_skip_spaced_dirs);
         assert!(project.pack_skip_spaced_files);
+        assert!(project.pack_as_zip);
         assert!(project.pack_reveal_output);
     }
 
