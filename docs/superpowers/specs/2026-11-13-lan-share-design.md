@@ -47,7 +47,7 @@
 ### 3.1 发现
 
 - UDP 组播：`224.0.0.167:53417`（IPv4，TTL=1，开启 loop 便于同机调试）
-- 发现端口开 `SO_REUSEADDR` + `SO_REUSEPORT`（socket2，本来就在 tauri 依赖树里），同机开发版 + 安装版可同时监听发现端口（HTTP 端口各自从 53417 起顺延）
+- 发现端口开 `SO_REUSEADDR` + `SO_REUSEPORT`（socket2，本来就在 tauri 依赖树里），UDP 层同机可多实例监听；但 HTTP 端口固定 53417 且占用即失败，故同机实际只能跑一个实例
 - 每 3 秒广播一次 announce；收到别人的 announce 时，若是新设备或距上次广播超过 1 秒，立即回一次（加速发现）
 - 15 秒没有收到 announce 视为离线，从列表移除
 - 报文（UTF-8 JSON）：
@@ -74,7 +74,7 @@
 
 ### 3.2 传输（HTTP over TCP，明文）
 
-- 服务端监听 `0.0.0.0:<port>`，默认 `53417`，被占用时依次尝试 `53418..53426`，实际端口写进 announce
+- 服务端固定监听 `0.0.0.0:53417`（不做端口回退，占用即启动失败），端口写进 announce；同机只能跑一个实例
 - 所有响应 `Content-Type: application/json; charset=utf-8`；鉴权只靠一次性随机 token
 
 | 方法/路径 | 说明 |
@@ -234,7 +234,7 @@ struct LanShareSnapshot {
 - 单测：announce / prepare / info 报文 JSON 解析、文件名清洗与去重、query 解析
 - 单测：`prepare-upload` 拒绝 / 超时 / 接受三条路径（用测试内启动的服务端 + 手动响应）
 - 端到端（单进程双运行时）：运行时 A 启动 HTTP 服务，运行时 B 通过 client 发送两个文件，断言文件落盘、内容一致、进度事件完整
-- 端口占用回退、目录不存在自动创建各有单测
+- 固定端口占用即失败、目录不存在自动创建各有单测
 
 前端：
 

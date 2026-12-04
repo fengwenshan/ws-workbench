@@ -30,7 +30,7 @@
 - 托盘快捷面板的原生弹出（真实点菜单栏图标）受 macOS 辅助功能/屏幕录制权限限制，自动化测试只覆盖了页面渲染、位置计算与 `cargo check`，首次使用请手动点一下确认弹窗位置与失焦收起
 - 快捷面板的透明圆角窗口在 macOS 上依赖 `macos-private-api`，因此不支持 Mac App Store 渠道
 - 剪贴板历史在 macOS / Windows 启用（Linux 不启用）；历史加密落 SQLite、图片附件单独密文存放，**不联网**；默认快捷键在应用运行期间全局生效，会占用其它 app 的同款组合，可在「系统 → 剪贴板」齿轮里改。富文本回贴是尽力而为：依赖 source app 是否写入 HTML、目标 app 是否接受 HTML，图片过多或过大时可能降级成纯文本
-- 局域网分享只做 IPv4、只在本应用之间互通（自定义协议，不与官方 LocalSend 兼容），传输明文、无配对密码；发现端口固定 UDP 53417（刻意避开 LocalSend 的 53317）并开了端口复用（`SO_REUSEADDR` + `SO_REUSEPORT`），同机同时跑开发版和安装版可以互相发现（HTTP 端口各自从 53417 起顺延）；端口不同的新旧版本之间互不可见，升级需同步
+- 局域网分享只做 IPv4、只在本应用之间互通（自定义协议，不与官方 LocalSend 兼容），传输明文、无配对密码；发现端口固定 UDP 53417（刻意避开 LocalSend 的 53317）并开了端口复用（`SO_REUSEADDR` + `SO_REUSEPORT`），传输端口也固定 TCP 53417、占用即启动失败不回退，因此同机只能跑一个实例（先退出旧版再开新版）；端口不同的新旧版本之间互不可见，升级需同步
 - Hosts 在线编辑需要管理员授权；Windows 的提权写入 / UAC 取消 / DNS flush 只做了代码审查，需实机验收；非 UTF-8 的 hosts 文件会被拒绝编辑；没有语法校验，写错条目需自己负责（可随时从备份还原）
 - 更新包的断点续传只在「同版本 + 同下载 URL」内有效；服务端不支持 Range 时会退化为整包重下，系统清掉应用缓存目录后重试也会从 0 开始。Windows 上的「下载 → 退出 → 安装 → 重启」全链路只做了代码审查，需实机验收
 - 浏览器插件的 360 安全浏览器 / Edge 分支：可执行文件与 profile 路径已在 Windows 实机核对（`C:\app\360\360se6\Application\360se.exe`、安装目录下的 `User Data`），但「打开各自的扩展页（`se://extensions/` / `edge://extensions/`）」和「加载已解压后 2 秒内卡片变已安装」还要人工走一遍，见 `src-tauri/src/browser_ext/windows.rs` 的 `TODO(platform-verify:windows)`

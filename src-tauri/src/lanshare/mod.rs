@@ -48,9 +48,11 @@ pub const DEVICE_TYPE: &str = "desktop";
 /// 端口刻意避开 LocalSend 的 53317：同机跑 LocalSend 时两边抢同一 UDP 端口会互相干扰。
 pub const MULTICAST_GROUP: [u8; 4] = [224, 0, 0, 167];
 pub const DISCOVERY_PORT: u16 = 53417;
-/// HTTP 服务端口：默认 53417，被占用时依次试到 53426
-pub const PORT_BASE: u16 = 53417;
-pub const PORT_COUNT: u16 = 10;
+/// HTTP 服务端口：固定 53417，与发现端口一致。
+/// 刻意不做端口回退：换端口会让局域网里其它机器按 announce 里的旧地址回连失败，
+/// 同一版本在不同机器上占用情况不同还会导致端口各异、互相发现不了。
+/// 端口被占用时宁可启动失败并给出明确提示，也不悄悄换端口。
+pub const HTTP_PORT: u16 = 53417;
 
 /// announce 间隔与 peer 过期时间
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
@@ -940,12 +942,7 @@ impl LanShareState {
             let _ = std::fs::create_dir_all(&inner.download_dir);
         }
 
-        let http = server::HttpServer::start(
-            self.inner.clone(),
-            Some(app.clone()),
-            PORT_BASE,
-            PORT_COUNT,
-        )?;
+        let http = server::HttpServer::start(self.inner.clone(), Some(app.clone()), HTTP_PORT)?;
         let port = http.port;
         let discovery =
             match discovery::DiscoveryHandle::start(self.inner.clone(), port, Some(app.clone())) {
@@ -2075,7 +2072,7 @@ mod tests {
         let (dir_a, state_a) = state_with_temp_dir();
         lock_inner(&state_a.inner).settings.require_accept = true;
         let store_a = attach_chat(&state_a, &dir_a.path().join("chat-a.db"));
-        let server = server::HttpServer::start(state_a.inner.clone(), None, 0, 1).unwrap();
+        let server = server::HttpServer::start(state_a.inner.clone(), None, 0).unwrap();
         {
             let mut guard = lock_inner(&state_a.inner);
             guard.running = true;
@@ -2202,7 +2199,7 @@ mod tests {
     fn end_to_end_chat_between_two_instances() {
         let (dir_a, state_a) = state_with_temp_dir();
         let store_a = attach_chat(&state_a, &dir_a.path().join("chat-a.db"));
-        let server = server::HttpServer::start(state_a.inner.clone(), None, 0, 1).unwrap();
+        let server = server::HttpServer::start(state_a.inner.clone(), None, 0).unwrap();
         {
             let mut guard = lock_inner(&state_a.inner);
             guard.running = true;
