@@ -1,7 +1,9 @@
 //! 在系统文件管理器中定位并选中文件 / 目录。
 //!
-//! 打包产物用：macOS 在 Finder 里显示，Windows 在资源管理器里显示。
-//! 平台调用各自放在 `macos.rs` / `windows.rs`，这里只做选择与再导出。
+//! 打包产物定位、LANLink 文件卡的「打开文件夹」共用：macOS 在 Finder 里显示，
+//! Windows 在资源管理器里显示。平台调用各自放在 `macos.rs` / `windows.rs`，
+//! 这里只做选择与再导出；「路径不存在时退到上级目录」的兜底在
+//! `commands::system::reveal_in_file_manager`，那是两个入口共用的门面。
 
 #[cfg(target_os = "macos")]
 mod macos;

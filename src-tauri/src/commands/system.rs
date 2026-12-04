@@ -60,6 +60,46 @@ pub(crate) fn open_path(path: &str) -> Result<(), String> {
     }
 }
 
+/// 决定这次该在文件管理器里定位谁。
+///
+/// 返回 `(目标路径, 是否定位文件 / 目录本身)`：
+/// - 路径还在 → 定位它本身（选中）；
+/// - 路径已经不在（接收方清理过下载目录、用户手动删了）→ 退到最近存在的上级目录，
+///   第二个值为 `false`，调用方改为「打开该目录」，而不是在它的父目录里选中它。
+fn reveal_target(path: &str) -> Result<(PathBuf, bool), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("缺少文件路径".to_string());
+    }
+
+    let raw = Path::new(trimmed);
+    if raw.exists() {
+        return Ok((raw.to_path_buf(), true));
+    }
+
+    let dir = nearest_existing_dir(trimmed);
+    if !dir.is_dir() {
+        return Err(format!("路径不存在: {trimmed}"));
+    }
+    Ok((dir, false))
+}
+
+/// 在系统文件管理器中定位并选中路径（公共入口）。
+///
+/// 打包产物定位、LANLink 文件卡的「打开文件夹」共用这一份：
+/// 目标存在时 macOS 是 Finder 的「在 Finder 中显示」（`open -R`）、
+/// Windows 是资源管理器的选中效果（`explorer /select,`）；
+/// 目标已被删除时退到最近存在的上级目录打开，至少让用户落在原来的位置。
+pub(crate) fn reveal_in_file_manager(path: &str) -> Result<(), String> {
+    let (target, select) = reveal_target(path)?;
+    let target_str = target.to_string_lossy().to_string();
+    if select {
+        crate::reveal::reveal_path(&target_str)
+    } else {
+        open_path(&target_str)
+    }
+}
+
 /// 当前是不是开发构建（`pnpm exec tauri dev` / debug 二进制）。
 ///
 /// 前端据此显示 dev 标记；判断放 Rust 侧，和 `app_name`、单实例、窗口标题
@@ -121,9 +161,10 @@ pub fn open_file(path: String) -> Result<(), String> {
 /// 在系统文件管理器中显示并选中路径（打包产物用）。
 ///
 /// macOS 是 Finder 的「在 Finder 中显示」，Windows 是资源管理器的「显示更多选项」效果。
+/// 具体实现见 [`reveal_in_file_manager`]，与 LANLink 的「打开文件夹」共用。
 #[tauri::command]
 pub fn reveal_path(path: String) -> Result<(), String> {
-    crate::reveal::reveal_path(&path)
+    reveal_in_file_manager(&path)
 }
 
 // ============================== 平台与网络信息 ==============================
@@ -287,4 +328,43 @@ pub fn check_dir(path: String) -> DirCheck {
 #[tauri::command]
 pub fn app_ready(app: AppHandle) {
     crate::on_frontend_ready(&app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reveal_target_rejects_empty_path() {
+        assert!(reveal_target("").is_err());
+        assert!(reveal_target("   ").is_err());
+    }
+
+    #[test]
+    fn reveal_target_selects_existing_file() {
+        let dir = std::env::temp_dir().join("ws-workbench-reveal-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        let (target, select) = reveal_target(&file.to_string_lossy()).unwrap();
+        assert_eq!(target, file);
+        assert!(select, "文件还在时要定位文件本身，不是在父目录里选中父目录");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reveal_target_falls_back_to_existing_ancestor() {
+        // 文件已经不在：退到最近存在的上级目录，并且不要求「选中目录本身」
+        let dir = std::env::temp_dir().join("ws-workbench-reveal-gone");
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone = dir.join("deleted.zip");
+
+        let (target, select) = reveal_target(&gone.to_string_lossy()).unwrap();
+        assert_eq!(target, dir);
+        assert!(!select);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

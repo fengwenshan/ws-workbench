@@ -1,12 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { message as antMessage } from 'ant-design-vue'
-import {
-  openLanShareFileDir,
-  type ChatMessage,
-  type SendProgress,
-} from '@/api/lanshare'
-import { openFile } from '@/api/system'
+import { type ChatMessage, type SendProgress } from '@/api/lanshare'
+import { openFile, revealPath } from '@/api/system'
 import { formatBytes } from '@/components/cleaner/format'
 
 /**
@@ -82,11 +78,16 @@ async function openFileAction() {
   }
 }
 
+/**
+ * 「打开文件夹」= 在文件管理器里定位并选中这个文件（不是只打开目录），
+ * 和打包产物的「在 Finder / 资源管理器中显示」共用后端 `reveal_path` 一份实现。
+ * 文件已被删除时后端退到最近存在的上级目录打开。
+ */
 async function openFolderAction() {
   const path = props.message.file_path
   if (!path) return
   try {
-    await openLanShareFileDir(path)
+    await revealPath(path)
   } catch (err) {
     antMessage.error(`打开文件夹失败：${errText(err)}`)
   }

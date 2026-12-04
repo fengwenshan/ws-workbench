@@ -257,11 +257,6 @@ export function setLanSharePeerRemark(
   return invoke<LanShareSnapshot>('lan_share_set_peer_remark', { peerId, remark })
 }
 
-/** 打开文件所在目录（目录不存在时后端退到最近存在的上级） */
-export function openLanShareFileDir(path: string): Promise<void> {
-  return invoke<void>('lan_share_open_file_dir', { path })
-}
-
 /** 订阅整份快照事件，返回取消订阅函数 */
 export function onLanShareSnapshot(
   handler: (snapshot: LanShareSnapshot) => void,

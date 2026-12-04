@@ -12,7 +12,12 @@ export function openFile(path: string): Promise<void> {
   return invoke('open_file', { path })
 }
 
-/** 在系统文件管理器中显示并选中：macOS 是 Finder，Windows 是资源管理器 */
+/**
+ * 在系统文件管理器中定位并选中路径：macOS 是 Finder，Windows 是资源管理器。
+ *
+ * 打包产物的「在 Finder 中显示」和 LANLink 文件卡的「打开文件夹」都走这里；
+ * 目标已不存在时后端退到最近存在的上级目录打开。
+ */
 export function revealPath(path: string): Promise<void> {
   return invoke('reveal_path', { path })
 }
