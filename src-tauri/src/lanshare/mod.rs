@@ -44,11 +44,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// 设备类型（本应用只有桌面端）
 pub const DEVICE_TYPE: &str = "desktop";
 
-/// 组播组与发现端口（LocalSend 同款地址，仅借思路不做官方互通）
+/// 组播组沿用 LocalSend 同款地址（仅借思路，不做官方互通）；
+/// 端口刻意避开 LocalSend 的 53317：同机跑 LocalSend 时两边抢同一 UDP 端口会互相干扰。
 pub const MULTICAST_GROUP: [u8; 4] = [224, 0, 0, 167];
-pub const DISCOVERY_PORT: u16 = 53317;
-/// HTTP 服务端口：默认 53317，被占用时依次试到 53326
-pub const PORT_BASE: u16 = 53317;
+pub const DISCOVERY_PORT: u16 = 53417;
+/// HTTP 服务端口：默认 53417，被占用时依次试到 53426
+pub const PORT_BASE: u16 = 53417;
 pub const PORT_COUNT: u16 = 10;
 
 /// announce 间隔与 peer 过期时间
@@ -1593,7 +1594,7 @@ mod tests {
     }
 
     fn addr() -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 8)), 53317)
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 8)), 53417)
     }
 
     fn state_with_temp_dir() -> (tempfile::TempDir, LanShareState) {
@@ -1781,12 +1782,12 @@ mod tests {
         {
             let mut inner = lock_inner(&state.inner);
             inner.running = true;
-            inner.port = Some(53317);
+            inner.port = Some(53417);
             inner.warning = Some("保存设置失败：拒绝访问。(os error 5)".to_string());
         }
         let snapshot = state.snapshot();
         assert!(snapshot.running, "服务还在跑");
-        assert_eq!(snapshot.port, Some(53317));
+        assert_eq!(snapshot.port, Some(53417));
         assert!(snapshot.last_error.is_none(), "保存失败不能算启动失败");
         assert!(snapshot.warning.is_some(), "要让用户看到「设置没存住」");
     }
@@ -1838,18 +1839,18 @@ mod tests {
         let (_dir, state) = state_with_temp_dir();
         let now = Instant::now();
         let mut inner = lock_inner(&state.inner);
-        let update = inner.upsert_peer(&announce("A", "fp-a", 53317), addr(), now, 1000);
+        let update = inner.upsert_peer(&announce("A", "fp-a", 53417), addr(), now, 1000);
         assert!(update.changed && update.seen);
         // 心跳续期：展示信息没变（changed=false），但 seen 必须为真，
         // 否则快照不刷新、前端 10 秒后把在线设备画成灰点。
-        let update = inner.upsert_peer(&announce("A", "fp-a", 53317), addr(), now, 1000);
+        let update = inner.upsert_peer(&announce("A", "fp-a", 53417), addr(), now, 1000);
         assert!(!update.changed);
         assert!(update.seen);
         assert_eq!(inner.peers.len(), 1);
         assert_eq!(inner.peer_by_fingerprint("fp-a").unwrap().alias, "A");
 
         // 改名算变化
-        let update = inner.upsert_peer(&announce("B", "fp-a", 53317), addr(), now, 2000);
+        let update = inner.upsert_peer(&announce("B", "fp-a", 53417), addr(), now, 2000);
         assert!(update.changed && update.seen);
         assert_eq!(inner.peer_by_fingerprint("fp-a").unwrap().alias, "B");
 
@@ -1868,10 +1869,10 @@ mod tests {
         let (_dir, state) = state_with_temp_dir();
         let now = Instant::now();
         let mut inner = lock_inner(&state.inner);
-        inner.upsert_peer(&announce("Mac", "fp-mac", 53317), addr(), now, 1_000);
+        inner.upsert_peer(&announce("Mac", "fp-mac", 53417), addr(), now, 1_000);
         assert_eq!(snapshot_of(&inner).peers[0].last_seen_ms, 1_000);
 
-        let update = inner.upsert_peer(&announce("Mac", "fp-mac", 53317), addr(), now, 4_000);
+        let update = inner.upsert_peer(&announce("Mac", "fp-mac", 53417), addr(), now, 4_000);
         assert!(!update.changed);
         assert!(update.seen);
         assert_eq!(
@@ -1893,8 +1894,8 @@ mod tests {
     fn peer_addresses_keep_probed_one() {
         let (_dir, state) = state_with_temp_dir();
         let now = Instant::now();
-        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 3, 11)), 53317);
-        let mut announce = announce("Mac", "fp-mac", 53317);
+        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 3, 11)), 53417);
+        let mut announce = announce("Mac", "fp-mac", 53417);
         announce.addresses = vec!["192.168.3.11".to_string(), "192.168.136.98".to_string()];
 
         let mut inner = lock_inner(&state.inner);
@@ -2258,7 +2259,7 @@ mod tests {
             fingerprint: "peer-1".to_string(),
             alias: "对端".to_string(),
             ip: "127.0.0.1".to_string(),
-            port: 53317,
+            port: 53417,
             addresses: vec!["127.0.0.1".to_string()],
         };
         let message_id = "file-msg-x".to_string();

@@ -19,7 +19,7 @@ export interface MergedPeer {
   online: boolean
   /** 有持久化会话：决定是否显示「删除会话」、空态文案等 */
   hasConversation: boolean
-  /** 组内排序用的最近活动时间：有会话用 last_activity_ms，仅在线 peer 用 last_seen_ms */
+  /** 分组排序与右侧时间展示：有会话用 last_activity_ms，仅发现的设备用首次发现时间（心跳不刷新） */
   sortTimeMs: number
   /** 最后一条消息摘要；在线但无会话时是「在线 · 发消息或文件」 */
   preview: string

@@ -1,7 +1,7 @@
 //! UDP 组播发现：周期性 announce、peer 表维护、异常掉线的过期清理。
 //!
 //! 两个方向都用同一个 socket：
-//! - 每 3 秒向 `224.0.0.167:53317` 发一次 announce（TTL=1，只在本网段）；
+//! - 每 3 秒向 `224.0.0.167:53417` 发一次 announce（TTL=1，只在本网段）；
 //! - 收到别人的 announce 时更新 peer 表；新设备 / 信息变化时立即回一次，
 //!   让双方都能在一两秒内看到对方（回包按 fingerprint 限速 1 秒）。
 //!
@@ -143,7 +143,7 @@ impl Drop for DiscoveryHandle {
 /// 绑定组播 socket 并加入本机所有 IPv4 网卡的组播组。
 ///
 /// 用 socket2 显式开 `SO_REUSEADDR`：同机同时跑开发版 + 安装版（或测试脚本）时，
-/// 两个 socket 都能绑 53317 并各自收到组播；std 的 `UdpSocket::bind` 没有这个选项。
+/// 两个 socket 都能绑 53417 并各自收到组播；std 的 `UdpSocket::bind` 没有这个选项。
 fn bind_socket() -> Result<UdpSocket, String> {
     use socket2::{Domain, Protocol, Socket, Type};
 
@@ -258,12 +258,12 @@ fn run(
     let mut stats_at = Instant::now();
     // 发送 announce 用的 socket 按网卡各建一个：默认路由可能被 VPN（utun）占着，
     // 只靠一个 socket 发可能根本出不了物理网卡。按本机 IPv4 各绑一个发送源，
-    // 保证每个物理 / 隧道网卡上都能发出组播（接收仍走上面绑定 53317 的 socket）。
+    // 保证每个物理 / 隧道网卡上都能发出组播（接收仍走上面绑定 53417 的 socket）。
     let (mut senders, mut sender_problems) = announce_senders();
     let mut addresses = local_ipv4_addresses();
     stats.note_sender_problems(&sender_problems);
     super::logs::info(format!(
-        "发现服务启动：监听 UDP 53317 / 组播 224.0.0.167（TTL=1）；HTTP 端口 {http_port}；\
+        "发现服务启动：监听 UDP 53417 / 组播 224.0.0.167（TTL=1）；HTTP 端口 {http_port}；\
          本机地址 {}；发送 socket {} 个",
         if addresses.is_empty() {
             "（无）".to_string()
@@ -662,7 +662,7 @@ mod tests {
     fn multicast_group_is_lan_only() {
         // 224.0.0.0/4 第一个字节的高 4 位是 1110；TTL=1 由 socket 选项保证
         assert_eq!(MULTICAST_GROUP[0] & 0xF0, 0xE0);
-        assert_eq!(DISCOVERY_PORT, 53317);
+        assert_eq!(DISCOVERY_PORT, 53417);
         assert_eq!(super::super::PROTOCOL_VERSION, 1);
     }
 
@@ -675,11 +675,11 @@ mod tests {
             Announce::new(
                 guard.effective_alias(),
                 guard.settings.fingerprint.clone(),
-                53317,
+                53417,
             )
         };
         assert!(announce.is_valid());
-        assert_eq!(announce.port, 53317);
+        assert_eq!(announce.port, 53417);
         assert!(!announce.alias.trim().is_empty());
         assert!(!announce.fingerprint.trim().is_empty());
     }
