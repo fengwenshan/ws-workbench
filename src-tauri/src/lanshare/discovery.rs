@@ -21,7 +21,7 @@ use tauri::{AppHandle, Manager};
 
 use super::protocol::Announce;
 use super::{
-    emit_snapshot, local_ipv4_addresses, lock_inner, unix_millis, InnerRef, ANNOUNCE_INTERVAL,
+    discovery_ipv4_addresses, emit_snapshot, lock_inner, unix_millis, InnerRef, ANNOUNCE_INTERVAL,
     DISCOVERY_PORT, MULTICAST_GROUP,
 };
 
@@ -168,7 +168,7 @@ fn bind_socket() -> Result<UdpSocket, String> {
     let _ = socket.set_multicast_loop_v4(true);
     let _ = socket.set_multicast_ttl_v4(1);
 
-    let addresses = local_ipv4_addresses();
+    let addresses = discovery_ipv4_addresses();
     let (joined, problems) = join_multicast_on(&socket, &addresses);
     log_join_report(&addresses, joined, &problems);
     Ok(socket)
@@ -190,6 +190,9 @@ fn join_multicast_on(socket: &UdpSocket, addresses: &[String]) -> (usize, Vec<St
         };
         match socket.join_multicast_v4(&group, &ip) {
             Ok(()) => joined += 1,
+            // 成员关系已在这块网卡上（换网抖动 / 完整重 join 时会重复）就是成功，
+            // 不能当失败刷日志；EADDRINUSE 在 BSD 系就是「已加入」的意思。
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => joined += 1,
             Err(err) => problems.push(format!("{address}：{err}")),
         }
     }
@@ -200,6 +203,9 @@ fn join_multicast_on(socket: &UdpSocket, addresses: &[String]) -> (usize, Vec<St
             Ok(()) => {
                 joined += 1;
                 problems.push("已回退到默认接口加入组播".to_string());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                joined += 1;
             }
             Err(err) => problems.push(format!("默认接口加入组播也失败：{err}")),
         }
@@ -260,11 +266,11 @@ fn run(
     // 只靠一个 socket 发可能根本出不了物理网卡。按本机 IPv4 各绑一个发送源，
     // 保证每个物理 / 隧道网卡上都能发出组播（接收仍走上面绑定 53417 的 socket）。
     let (mut senders, mut sender_problems) = announce_senders();
-    let mut addresses = local_ipv4_addresses();
+    let mut addresses = discovery_ipv4_addresses();
     stats.note_sender_problems(&sender_problems);
     super::logs::info(format!(
-        "发现服务启动：监听 UDP 53417 / 组播 224.0.0.167（TTL=1）；HTTP 端口 {http_port}；\
-         本机地址 {}；发送 socket {} 个",
+        "发现服务启动：监听 UDP {DISCOVERY_PORT} / 组播 224.0.0.167（TTL=1）；HTTP 端口 {http_port}；\
+         本机地址 {}；发送 socket {} 个（含默认出口兜底）",
         if addresses.is_empty() {
             "（无）".to_string()
         } else {
@@ -279,14 +285,27 @@ fn run(
     // 单播回包 / 心跳用的 socket：不绑网卡，让系统按目的地址选出口
     // （组播在 VPN、防火墙场景下经常只有一个方向通，单播能补上另一个方向）
     let unicast = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
+    // 子网扫描兜底：组播在虚拟网卡 / 隧道环境下会整段失效（现场连续几小时
+    // 收到 0 个 announce），这时靠扫本机网段直连 /info 仍能互相发现。
+    // 扫描器写 peer 表；这里用一个标志消费它的结果去推快照。
+    let scan_changed = Arc::new(AtomicBool::new(false));
+    let _scanner = super::subnet::SubnetScanner::start(
+        inner.clone(),
+        http_port,
+        stop.clone(),
+        scan_changed.clone(),
+    );
 
     while !stop.load(Ordering::Relaxed) {
+        if scan_changed.swap(false, Ordering::SeqCst) {
+            dirty = true;
+        }
         // 换网检测：本机 IPv4 集合变了就重建发送网卡并**重新 join 组播**。
         // 只重建发送端是不够的——接收 socket 的成员关系还绑在旧地址上，
         // 现场表现就是「别人看得见我、我看不见别人」。
         if addresses_at.elapsed() >= NET_CHECK_INTERVAL {
             addresses_at = Instant::now();
-            let current = local_ipv4_addresses();
+            let current = discovery_ipv4_addresses();
             if address_set_changed(&addresses, &current) {
                 super::logs::info(format!(
                     "本机地址变化：{} → {}",
@@ -341,7 +360,7 @@ fn run(
             senders = new_senders;
             sender_problems = new_problems;
             stats.note_sender_problems(&sender_problems);
-            addresses = local_ipv4_addresses();
+            addresses = discovery_ipv4_addresses();
             senders_at = Instant::now();
         }
         let due = last_announce
@@ -493,7 +512,7 @@ fn announce_senders() -> (Vec<UdpSocket>, Vec<String>) {
 
     let mut sockets = Vec::new();
     let mut problems: Vec<String> = Vec::new();
-    let addresses = local_ipv4_addresses();
+    let addresses = discovery_ipv4_addresses();
     for address in &addresses {
         let Ok(ip) = address.parse::<Ipv4Addr>() else {
             continue;
@@ -518,21 +537,21 @@ fn announce_senders() -> (Vec<UdpSocket>, Vec<String>) {
         let _ = socket.set_multicast_ttl_v4(1);
         sockets.push(socket.into());
     }
-    if sockets.is_empty() {
-        // 枚举不到网卡时退回默认出口，至少保证单机 / 特殊网卡环境下还能发
-        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-            Ok(socket) => {
-                let _ = socket.set_multicast_loop_v4(true);
-                let _ = socket.set_multicast_ttl_v4(1);
-                sockets.push(socket);
-                problems.push(if addresses.is_empty() {
-                    "枚举不到本机 IPv4，已回退默认出口".to_string()
-                } else {
-                    "所有本机地址都没建成发送 socket，已回退默认出口".to_string()
-                });
-            }
-            Err(err) => problems.push(format!("回退默认出口也失败：{err}")),
+    // 始终保留一个走系统默认路由的出口兜底。定址 socket 把 IP_MULTICAST_IF
+    // 钉在虚拟网卡 / 隧道上时，send_to 会报 `No route to host (os error 65)`；
+    // 现场（Parallels 虚拟机）几块定址 socket 全部失败的分钟里，只有这个
+    // 不绑网卡的 socket 还有机会把 announce 发出物理网卡。
+    // 具体网卡 socket 在前面，send_announce 仍会逐个尝试，互不遮挡。
+    match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        Ok(socket) => {
+            let _ = socket.set_multicast_loop_v4(true);
+            let _ = socket.set_multicast_ttl_v4(1);
+            sockets.push(socket);
         }
+        Err(err) => problems.push(format!("默认出口 socket 创建失败：{err}")),
+    }
+    if sockets.is_empty() && addresses.is_empty() {
+        problems.push("枚举不到本机 IPv4，且默认出口也建不起来".to_string());
     }
     (sockets, problems)
 }

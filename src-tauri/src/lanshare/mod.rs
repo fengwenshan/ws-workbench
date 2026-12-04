@@ -21,6 +21,7 @@ pub(crate) mod outbox;
 pub(crate) mod protocol;
 pub(crate) mod server;
 pub(crate) mod settings;
+pub(crate) mod subnet;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1531,7 +1532,7 @@ fn hostname() -> Option<String> {
     }
 }
 
-/// 本机可用 IPv4 地址（去重、过滤回环）；给面板展示与组播加入用。
+/// 本机可用 IPv4 地址（去重、过滤回环）；给面板展示用。
 pub fn local_ipv4_addresses() -> Vec<String> {
     let Ok(info) = crate::netinfo::NetworkInfo::current() else {
         return Vec::new();
@@ -1549,6 +1550,31 @@ pub fn local_ipv4_addresses() -> Vec<String> {
         }
     }
     addresses
+}
+
+/// 组播发现专用的本机 IPv4：在 [`local_ipv4_addresses`] 上剔除链路本地地址。
+///
+/// `169.254.0.0/16` 常挂在 utun / VPN 隧道虚拟网卡上（现场：Parallels 虚拟机的
+/// `utun19 169.254.1.199`）。把它用作 `IP_ADD_MEMBERSHIP` 的接口或
+/// `IP_MULTICAST_IF` 的出口会把 macOS 的组播收发整体带偏：announce 报
+/// `No route to host (os error 65)`，接收 socket 连自己发的回环包都收不到
+/// （现场日志连续几小时「收到 0 个 / 自己 0」）。
+/// 面板展示仍走 `local_ipv4_addresses`，这里只影响发现的收发与地址抖动判断。
+pub fn discovery_ipv4_addresses() -> Vec<String> {
+    local_ipv4_addresses()
+        .into_iter()
+        .filter(|ip| {
+            ip.parse::<std::net::Ipv4Addr>()
+                .map(|v4| !is_ipv4_link_local(v4))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// `169.254.0.0/16`：IPv4 链路本地地址，不适合做局域网发现的组播出口。
+pub(crate) fn is_ipv4_link_local(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 169 && octets[1] == 254
 }
 
 /// 对端地址候选：announce 的来源地址排第一，其余用对方自报的 IPv4（去重、只留合法 v4）。
