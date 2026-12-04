@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { fileExists } from '@/api/system'
 import type { ChatMessage } from '@/api/lanshare'
 
 /**
@@ -7,7 +8,11 @@ import type { ChatMessage } from '@/api/lanshare'
  *
  * 和左栏 LanPeerContextMenu 同一套交互：fixed 跟随鼠标、Teleport 到 body 避免被
  * 消息流 overflow 裁掉，打开先按可视区域收边，再监听「点外部 / Esc / 滚动 /
- * 改变窗口大小 / 失焦」关闭。只有「删除消息」一项，危险色。
+ * 改变窗口大小 / 失焦」关闭。
+ *
+ * 菜单项：文件消息 + 自己发出的 + 已发送 + 本机源文件还在 → 多一项「重发」
+ * （图片消息展示成纯图气泡后没有卡片按钮，重发入口就落在这里）；末尾永远是
+ * 「删除消息」，危险色。
  */
 const props = defineProps<{
   /** 右键命中的消息 */
@@ -18,9 +23,13 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  resend: [message: ChatMessage]
   delete: []
   close: []
 }>()
+
+/** 本机源文件还在才给「重发」：文件删了点了必然失败，不如不给入口 */
+const canResend = ref(false)
 
 const menuRef = ref<HTMLElement | null>(null)
 const left = ref(props.x)
@@ -50,6 +59,11 @@ function onDelete() {
   close()
 }
 
+function onResend() {
+  emit('resend', props.message)
+  close()
+}
+
 function onPointerDown(event: PointerEvent) {
   if (menuRef.value?.contains(event.target as Node)) return
   close()
@@ -76,6 +90,23 @@ onMounted(() => {
   window.addEventListener('scroll', close, true)
   window.addEventListener('resize', close)
   window.addEventListener('blur', close)
+
+  // 只有「自己发出的已发送文件」可能重发，其余消息不用查盘
+  const msg = props.message
+  if (
+    msg.kind === 'file' &&
+    msg.direction === 'out' &&
+    msg.status === 'sent' &&
+    msg.file_path
+  ) {
+    void fileExists(msg.file_path)
+      .then((exists) => {
+        canResend.value = exists
+      })
+      .catch(() => {
+        canResend.value = false
+      })
+  }
 })
 
 onUnmounted(() => {
@@ -90,6 +121,21 @@ onUnmounted(() => {
 <template>
   <Teleport to="body">
     <div ref="menuRef" class="ctx-menu" :style="menuStyle" role="menu" @contextmenu.prevent>
+      <button v-if="canResend" class="ctx-item" type="button" role="menuitem" @click="onResend">
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 12a9 9 0 1 1-3-6.7" />
+          <path d="M21 4v6h-6" />
+        </svg>
+        <span class="ctx-label">重发</span>
+      </button>
       <button class="ctx-item is-danger" type="button" role="menuitem" @click="onDelete">
         <svg
           viewBox="0 0 24 24"
@@ -141,12 +187,15 @@ onUnmounted(() => {
 }
 
 .ctx-item:hover {
-  background: rgba(239, 68, 68, 0.08);
+  background: var(--bg-hover);
 }
 
-/* 删除是破坏性操作：图标和文字都用危险色 */
+/* 删除是破坏性操作：图标和文字都用危险色，hover 才是红底 */
 .ctx-item.is-danger {
   color: var(--danger);
+}
+.ctx-item.is-danger:hover {
+  background: rgba(239, 68, 68, 0.08);
 }
 
 .ctx-item svg {

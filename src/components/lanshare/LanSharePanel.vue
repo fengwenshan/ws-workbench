@@ -180,12 +180,13 @@ function toggleSettings() {
       @close="closePeerMenu"
     />
 
-    <!-- 消息右键菜单：只有「删除消息」（危险色） -->
+    <!-- 消息右键菜单：文件消息多一项「重发」，末尾是「删除消息」（危险色） -->
     <LanMessageContextMenu
       v-if="messageMenu"
       :message="messageMenu.message"
       :x="messageMenu.x"
       :y="messageMenu.y"
+      @resend="handleResendFile"
       @delete="requestDeleteMessage"
       @close="closeMessageMenu"
     />

@@ -7,12 +7,15 @@ import { formatBytes } from '@/components/cleaner/format'
 import { loadLanShareImagePreview } from './imagePreviewCache'
 
 /**
- * 聊天里的文件消息卡片（设计 §2.2，钉钉观感）。
+ * 聊天里的文件消息（设计 §2.2）。
  *
- * 头部是大图标 + 文件名 + 大小；底部分隔线左边是状态（发送中 / 已发送 / 已保存 /
- * 发送失败 / 已删除），右边是胶囊按钮（打开 / 打开文件夹 / 重试）。
- * 局域网直传没有服务器，所以这里没有「查收 / 下载」这类云端语义：
- * 文件要么还在传（发送中），要么已经落盘（已发送 / 已保存）。
+ * 两种展示，按「本机还有没有这个文件」分流：
+ * - 图片且本机还有原图 → 微信式纯图气泡（不套卡片、不显示文件名大小），点开全窗口大图；
+ * - 其余情况 → 文件卡：图标 + 文件名 + 大小，分隔线下方左侧状态、右侧胶囊按钮。
+ *
+ * 文件不在本机时（删除附件 / 手动删了）状态写「已删除」，只留「打开文件夹」——
+ * 后端 `reveal_path` 定位不到文件会退到最近存在的上级目录，所以这条仍有意义。
+ * 局域网直传没有服务器，所以没有「查收 / 下载」这类云端语义。
  *
  * 进度用 `transfer_id + file_index` 从父组件的 map 里取，
  * 消息状态（sending / sent / failed / received）仍以落库消息为准。
@@ -39,70 +42,89 @@ const isSending = computed(
   () => props.message.direction === 'out' && props.message.status === 'sending',
 )
 const isFailed = computed(() => props.message.status === 'failed')
-/** 本机收到的文件被「删除附件」清掉：文件卡只显示「已删除」，不给任何打开动作 */
+/** 本机收到的文件被「删除附件」清掉：文件卡只显示「已删除」 */
 const isDeleted = computed(() => props.message.status === 'deleted')
-/** 已落盘的文件才给打开动作：发出成功的是本机源文件，接收成功的是保存结果 */
 const hasPath = computed(() => !!props.message.file_path)
-const canOpen = computed(
-  () => hasPath.value && (props.message.status === 'sent' || props.message.status === 'received'),
+/** 已落盘（发出成功 / 接收成功）：文件本来该在本机，要查一次真实存在性 */
+const shouldBeOnDisk = computed(
+  () => props.message.status === 'sent' || props.message.status === 'received',
 )
+
+/** 本机文件状态：checking 还没查出来 / present 在 / missing 已经没了 */
+type LocalPresence = 'checking' | 'present' | 'missing'
+const localPresence = ref<LocalPresence>('checking')
+const previewSrc = ref<string | null>(null)
+const viewerOpen = ref(false)
+
+/** 图片扩展名白名单：后端预览命令也只认这几类，认不出就当普通文件 */
+const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i
+const isImage = computed(() => IMAGE_FILE_RE.test(props.message.file_name || ''))
+
 /**
- * 已发送的文件可以「重发」，但前提是本机源文件还在：
- * 很早以前的消息、用户清理过下载目录之后，路径只是历史记录，点了必然失败。
+ * 查一次本机文件还在不在（消息落盘 / 路径变了才重查）。
+ * 图片顺手把预览读出来：读到了就说明文件在，省一次 stat；
+ * 读不到再补一次存在性判断——超过 20MB 的图只是不预览，文件本身还在。
  */
-const localFileExists = ref(false)
+let presenceSeq = 0
+watch(
+  () => (hasPath.value && shouldBeOnDisk.value ? props.message.file_path : ''),
+  async (path) => {
+    const seq = ++presenceSeq
+    previewSrc.value = null
+    viewerOpen.value = false
+    if (!path) {
+      localPresence.value = 'missing'
+      return
+    }
+    localPresence.value = 'checking'
+    if (isImage.value) {
+      const url = await loadLanShareImagePreview(path)
+      if (seq !== presenceSeq) return
+      previewSrc.value = url
+      if (url) {
+        localPresence.value = 'present'
+        return
+      }
+    }
+    const exists = await fileExists(path).catch(() => false)
+    if (seq !== presenceSeq) return
+    localPresence.value = exists ? 'present' : 'missing'
+  },
+  { immediate: true },
+)
+
+/**
+ * 本机已经没有这个文件了：
+ * 删除附件写的是 status=deleted；手动删掉文件时 status 仍是 sent / received，
+ * 靠上面的存在性检查兜住，两种情况都按「已删除」展示。
+ */
+const fileGone = computed(
+  () =>
+    hasPath.value &&
+    (isDeleted.value || (shouldBeOnDisk.value && localPresence.value === 'missing')),
+)
+/** 打开文件：只有文件真的还在才给，避免点了弹「文件不存在」 */
+const canOpen = computed(() => hasPath.value && shouldBeOnDisk.value && !fileGone.value)
+/** 打开文件夹：文件没了也保留（退到上级目录），所以和 canOpen 分开判断 */
+const canReveal = computed(() => hasPath.value && (canOpen.value || fileGone.value))
+/** 已发送且本机源文件还在：直接再发一份，不用重新选文件 */
 const canResend = computed(
   () =>
     props.message.direction === 'out' &&
     props.message.status === 'sent' &&
-    localFileExists.value,
+    localPresence.value === 'present',
 )
-
-/** 存在性检查的序号：await 期间消息被删 / 状态变了，旧结果直接丢掉 */
-let resendCheckSeq = 0
-
-watch(
+/** 图片纯气泡：本机有原图且预览读出来了 */
+const showImageBubble = computed(
+  () => isImage.value && !fileGone.value && !!previewSrc.value,
+)
+/** 还没查完：先占个位，避免先闪一下文件卡再变成图片 */
+const showImageSkeleton = computed(
   () =>
-    props.message.direction === 'out' && props.message.status === 'sent'
-      ? props.message.file_path
-      : '',
-  async (path) => {
-    const seq = ++resendCheckSeq
-    localFileExists.value = false
-    if (!path) return
-    const exists = await fileExists(path).catch(() => false)
-    if (seq !== resendCheckSeq) return
-    localFileExists.value = exists
-  },
-  { immediate: true },
-)
-
-/** 图片扩展名白名单：后端预览命令也只认这几类，认不出就当普通文件 */
-const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i
-/**
- * 本机还留着这张图才预览：
- * 删除附件后 status 变 deleted（路径还在、文件没了），文件卡回到原来的样式；
- * 没有落盘路径（比如只建了消息还没开始传）也不预览。
- */
-const wantImagePreview = computed(
-  () => IMAGE_FILE_RE.test(props.message.file_name || '') && hasPath.value && !isDeleted.value,
-)
-
-const previewSrc = ref<string | null>(null)
-const viewerOpen = ref(false)
-
-watch(
-  () => (wantImagePreview.value ? props.message.file_path : ''),
-  async (path) => {
-    viewerOpen.value = false
-    previewSrc.value = null
-    if (!path) return
-    const url = await loadLanShareImagePreview(path)
-    // 读盘期间可能已经换了消息 / 文件被删，旧路径的结果直接丢掉
-    if (props.message.file_path !== path) return
-    previewSrc.value = url
-  },
-  { immediate: true },
+    isImage.value &&
+    hasPath.value &&
+    shouldBeOnDisk.value &&
+    localPresence.value === 'checking',
 )
 
 function closeViewer() {
@@ -128,6 +150,7 @@ const percent = computed(() => {
 })
 
 const stateText = computed(() => {
+  if (fileGone.value) return '已删除'
   switch (props.message.status) {
     case 'deleted':
       return '已删除'
@@ -171,24 +194,25 @@ async function openFolderAction() {
 </script>
 
 <template>
-  <div class="file-card" :class="{ 'is-failed': isFailed, 'is-deleted': isDeleted }">
-    <!-- 本机还留着这张图：卡片顶部直接铺缩略图，点开是大图；删掉后这块自动消失 -->
-    <button
-      v-if="previewSrc"
-      class="file-thumb"
-      type="button"
-      :title="`查看大图：${message.file_name || '图片'}`"
-      @click="viewerOpen = true"
-    >
-      <img
-        :src="previewSrc"
-        :alt="message.file_name || '图片预览'"
-        @error="previewSrc = null"
-      />
-    </button>
+  <!-- 图片且本机还有原图：微信式纯图气泡，点开大图 -->
+  <button
+    v-if="showImageBubble"
+    class="image-bubble"
+    type="button"
+    :title="`查看大图：${message.file_name || '图片'}`"
+    @click="viewerOpen = true"
+  >
+    <img
+      :src="previewSrc || ''"
+      :alt="message.file_name || '图片预览'"
+      @error="previewSrc = null"
+    />
+  </button>
+  <div v-else-if="showImageSkeleton" class="image-bubble is-loading" aria-hidden="true"></div>
 
+  <div v-else class="file-card" :class="{ 'is-failed': isFailed, 'is-deleted': fileGone }">
     <div class="file-card-main">
-      <span v-if="!previewSrc" class="file-icon">
+      <span class="file-icon">
         <!-- 蓝色文档图标（大号） -->
         <svg
           viewBox="0 0 24 24"
@@ -221,7 +245,7 @@ async function openFolderAction() {
       <div class="file-state">
         <span
           class="state-text"
-          :class="{ 'is-primary': isSending, 'is-danger': isFailed, 'is-muted': isDeleted }"
+          :class="{ 'is-primary': isSending, 'is-danger': isFailed, 'is-muted': fileGone }"
         >
           {{ stateText }}
         </span>
@@ -234,10 +258,11 @@ async function openFolderAction() {
         </span>
       </div>
       <div class="file-actions">
-        <template v-if="canOpen">
-          <button class="pill-btn" type="button" @click="openFileAction">打开</button>
-          <button class="pill-btn" type="button" @click="openFolderAction">打开文件夹</button>
-        </template>
+        <button v-if="canOpen" class="pill-btn" type="button" @click="openFileAction">打开</button>
+        <!-- 文件已不在本机时只剩这一项：定位不到就退到上级目录 -->
+        <button v-if="canReveal" class="pill-btn" type="button" @click="openFolderAction">
+          打开文件夹
+        </button>
         <!-- 已发送 + 本机源文件还在：直接再发一份，不用重新选文件 -->
         <button
           v-if="canResend"
@@ -295,29 +320,38 @@ async function openFolderAction() {
   color: var(--text-muted);
 }
 
+/* 图片消息：微信式纯图气泡，不套卡片外壳；长截图压高度，宽图压宽度 */
+.image-bubble {
+  display: block;
+  max-width: min(280px, 100%);
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  overflow: hidden;
+  line-height: 0;
+  cursor: zoom-in;
+}
+.image-bubble img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 360px;
+  border-radius: var(--radius-md);
+}
+/* 存在性还没查完：占位块，避免先闪一下文件卡再变成图片 */
+.image-bubble.is-loading {
+  width: 160px;
+  height: 110px;
+  cursor: default;
+}
+
 .file-card-main {
   display: flex;
   align-items: center;
   gap: 12px;
   padding: 12px 12px 12px;
-}
-/* 本机还留着原图才出现：顶部缩略图，点开大图 */
-.file-thumb {
-  display: block;
-  width: 100%;
-  padding: 0;
-  border: none;
-  border-bottom: 1px solid var(--border-color);
-  background: var(--bg-secondary);
-  cursor: zoom-in;
-}
-.file-thumb img {
-  display: block;
-  width: 100%;
-  height: auto;
-  /* 长图（手机截图）压到 220px，宽图按比例缩小；contain 保证不裁掉内容 */
-  max-height: 220px;
-  object-fit: contain;
 }
 .file-icon {
   display: inline-flex;
