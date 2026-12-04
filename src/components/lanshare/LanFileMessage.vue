@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { message as antMessage } from 'ant-design-vue'
 import { type ChatMessage, type SendProgress } from '@/api/lanshare'
-import { openFile, revealPath } from '@/api/system'
+import { openFile, revealPath, fileExists } from '@/api/system'
 import { formatBytes } from '@/components/cleaner/format'
 import { loadLanShareImagePreview } from './imagePreviewCache'
 
@@ -25,6 +25,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   retry: [message: ChatMessage]
+  /** 已经发过的文件再发一次：父组件直接用本机路径走 send_files */
+  resend: [message: ChatMessage]
 }>()
 
 function errText(err: unknown): string {
@@ -43,6 +45,36 @@ const isDeleted = computed(() => props.message.status === 'deleted')
 const hasPath = computed(() => !!props.message.file_path)
 const canOpen = computed(
   () => hasPath.value && (props.message.status === 'sent' || props.message.status === 'received'),
+)
+/**
+ * 已发送的文件可以「重发」，但前提是本机源文件还在：
+ * 很早以前的消息、用户清理过下载目录之后，路径只是历史记录，点了必然失败。
+ */
+const localFileExists = ref(false)
+const canResend = computed(
+  () =>
+    props.message.direction === 'out' &&
+    props.message.status === 'sent' &&
+    localFileExists.value,
+)
+
+/** 存在性检查的序号：await 期间消息被删 / 状态变了，旧结果直接丢掉 */
+let resendCheckSeq = 0
+
+watch(
+  () =>
+    props.message.direction === 'out' && props.message.status === 'sent'
+      ? props.message.file_path
+      : '',
+  async (path) => {
+    const seq = ++resendCheckSeq
+    localFileExists.value = false
+    if (!path) return
+    const exists = await fileExists(path).catch(() => false)
+    if (seq !== resendCheckSeq) return
+    localFileExists.value = exists
+  },
+  { immediate: true },
 )
 
 /** 图片扩展名白名单：后端预览命令也只认这几类，认不出就当普通文件 */
@@ -206,6 +238,16 @@ async function openFolderAction() {
           <button class="pill-btn" type="button" @click="openFileAction">打开</button>
           <button class="pill-btn" type="button" @click="openFolderAction">打开文件夹</button>
         </template>
+        <!-- 已发送 + 本机源文件还在：直接再发一份，不用重新选文件 -->
+        <button
+          v-if="canResend"
+          class="pill-btn"
+          type="button"
+          title="用本机文件再发一次"
+          @click="emit('resend', message)"
+        >
+          重发
+        </button>
         <!-- 接收失败没有可重试的本地源文件；只有 out 失败才给重试 -->
         <button
           v-if="isFailed && message.direction === 'out'"

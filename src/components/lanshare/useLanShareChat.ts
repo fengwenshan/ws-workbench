@@ -329,6 +329,7 @@ export function useLanShareChat(isActive: () => boolean) {
     handleSendPaths,
     handleSendDroppedFiles,
     handleRetry,
+    handleResendFile,
     respondOffer,
     handleSavePeerRemark,
   } = createLanShareActions({
@@ -487,6 +488,7 @@ export function useLanShareChat(isActive: () => boolean) {
     handleSendPaths,
     handleSendDroppedFiles,
     handleRetry,
+    handleResendFile,
     respondOffer,
     handleSavePeerRemark,
     // 左栏右键菜单 + 删除聊天记录 / 删除附件

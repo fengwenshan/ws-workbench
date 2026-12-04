@@ -1439,6 +1439,7 @@ pub fn run() {
             commands::open_dir,
             commands::open_file,
             commands::reveal_path,
+            commands::file_exists,
             commands::list_open_with_apps,
             commands::refresh_open_with_apps,
             commands::open_with,

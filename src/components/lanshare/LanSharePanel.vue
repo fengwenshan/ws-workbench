@@ -86,6 +86,7 @@ const {
   handleSendPaths,
   handleSendDroppedFiles,
   handleRetry,
+  handleResendFile,
   respondOffer,
   handleSavePeerRemark,
   peerMenu,
@@ -156,6 +157,7 @@ function toggleSettings() {
         @send-paths="handleSendPaths"
         @send-dropped-files="handleSendDroppedFiles"
         @retry="handleRetry"
+        @resend="handleResendFile"
         @accept-offer="respondOffer($event, true)"
         @reject-offer="respondOffer($event, false)"
         @message-menu="openMessageMenu"

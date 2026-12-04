@@ -167,6 +167,15 @@ pub fn reveal_path(path: String) -> Result<(), String> {
     reveal_in_file_manager(&path)
 }
 
+/// 本机是否还有这个文件。
+///
+/// 聊天的「重发」按它决定按钮显不显示：只记录过路径、文件已被删掉的消息不该给出
+/// 一个点了必然失败的入口。只做一次 metadata 查询，不读内容。
+#[tauri::command]
+pub fn file_exists(path: String) -> bool {
+    Path::new(&path).is_file()
+}
+
 // ============================== 平台与网络信息 ==============================
 
 /// 平台信息：前端据此决定是否展示 Windows 专有的设置项
@@ -364,6 +373,21 @@ mod tests {
         let (target, select) = reveal_target(&gone.to_string_lossy()).unwrap();
         assert_eq!(target, dir);
         assert!(!select);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_exists_only_accepts_regular_files() {
+        let dir = std::env::temp_dir().join("ws-workbench-file-exists");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("kept.png");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert!(file_exists(file.to_string_lossy().to_string()), "存在的文件应返回 true");
+        // 目录 / 不存在的路径都不算「本地还有这个文件」
+        assert!(!file_exists(dir.to_string_lossy().to_string()));
+        assert!(!file_exists(dir.join("gone.png").to_string_lossy().to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

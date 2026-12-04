@@ -22,6 +22,11 @@ export function revealPath(path: string): Promise<void> {
   return invoke('reveal_path', { path })
 }
 
+/** 本机是否还有这个文件：聊天的「重发」按钮只在源文件还在时显示 */
+export function fileExists(path: string): Promise<boolean> {
+  return invoke<boolean>('file_exists', { path })
+}
+
 /** 打开方式菜单里的一项：后端按平台探测到的、真正装了的外部应用 */
 export interface OpenWithApp {
   id: string
