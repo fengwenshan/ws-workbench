@@ -251,6 +251,7 @@ const {
   resumedFrom,
   lastCheckedAt,
   devBuild,
+  restarting,
   checkUpdate,
   installUpdate,
   restartApp,
@@ -263,12 +264,13 @@ async function loadCurrentVersion() {
   currentVersion.value = await getAppVersion()
 }
 
-/** 检查中 / 下载中 / 安装准备中：此时不允许再触发检查或安装 */
+/** 检查中 / 下载中 / 安装准备中 / 正在重启：此时不允许再触发检查或安装 */
 const updaterBusy = computed(
   () =>
     updateStatus.value === 'checking' ||
     updateStatus.value === 'downloading' ||
-    updateStatus.value === 'preparing',
+    updateStatus.value === 'preparing' ||
+    restarting.value,
 )
 
 /**
@@ -335,7 +337,13 @@ const progressDetail = computed(() => {
       ? `更新包已下载（${formatBytes(totalBytes.value)}），等待安装`
       : '更新包已下载，等待安装'
   }
-  if (updateStatus.value === 'installed') return '已安装，重启应用生效'
+  if (updateStatus.value === 'installed') {
+    if (restarting.value) return '安装完成，正在重启应用'
+    // 正常情况下安装成功就会自动重启，走到这里说明自动重启失败，需要手动点一次
+    return updateErrorMessage.value
+      ? `已安装，但自动重启失败：${updateErrorMessage.value}`
+      : '已安装，重启应用生效'
+  }
   if (updateStatus.value !== 'downloading' && updateStatus.value !== 'preparing') return ''
   const parts: string[] = []
   if (updateStatus.value === 'downloading') {
@@ -364,7 +372,7 @@ const primaryAction = computed<'install' | 'retry' | 'restart' | null>(() => {
 const primaryActionLabel = computed(() => {
   switch (primaryAction.value) {
     case 'restart':
-      return '重启生效'
+      return restarting.value ? '正在重启…' : '重启生效'
     case 'retry':
       return '重试'
     case 'install':

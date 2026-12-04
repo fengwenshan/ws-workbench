@@ -103,6 +103,7 @@ const {
   errorMessage: updateError,
   percentage: updatePercentage,
   developerMode,
+  restarting: updateRestarting,
   checkUpdate,
   installUpdate,
   restartApp,
@@ -607,7 +608,8 @@ const updateBusy = computed(
   () =>
     updateStatus.value === "checking" ||
     updateStatus.value === "downloading" ||
-    updateStatus.value === "preparing",
+    updateStatus.value === "preparing" ||
+    updateRestarting.value,
 );
 
 // 只有出现新版本时才在标题栏显示更新入口；平时这块留空；开发构建永不显示
@@ -630,7 +632,7 @@ const updateButtonLabel = computed(() => {
   }
   if (updateStatus.value === "ready") return "重启更新";
   if (updateStatus.value === "preparing") return "安装中…";
-  if (updateStatus.value === "installed") return "重启生效";
+  if (updateStatus.value === "installed") return updateRestarting.value ? "正在重启…" : "重启生效";
   if (updateStatus.value === "error") return "重试";
   return "更新";
 });
@@ -643,7 +645,9 @@ const updateButtonTitle = computed(() => {
     return "正在后台下载更新，下载完成后点「重启更新」即可安装";
   }
   if (updateStatus.value === "ready") return "更新包已下载，点击安装并重启";
-  if (updateStatus.value === "installed") return "重启应用以完成更新";
+  if (updateStatus.value === "installed") {
+    return updateRestarting.value ? "正在重启应用以完成更新" : "重启应用以完成更新";
+  }
   if (updateStatus.value === "preparing") return "正在断开 VPN 并准备安装";
   if (updateStatus.value === "error") return updateError.value;
   return "更新";

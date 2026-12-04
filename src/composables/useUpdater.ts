@@ -111,6 +111,8 @@ const resumedFrom = ref(0)
 const lastCheckedAt = ref(0)
 /** 最近一次检查的结论：true = 已是最新。silent 检查也记录，供设置页展示 */
 const upToDate = ref(false)
+/** 正在重启（安装完成后自动重启 / 用户点「重启生效」）：挡住重复点击 */
+const restarting = ref(false)
 /** 开发构建：允许检查版本，但安装更新会被 Rust 侧拒绝，UI 不提供安装入口 */
 const devBuild = ref(false)
 const dismissedVersion = ref<string>('')
@@ -390,6 +392,15 @@ async function installUpdate(): Promise<boolean> {
     })
     await invoke('update_install_resumed', { rid: target.rid, version: target.version })
     status.value = 'installed'
+    // 「安装并重启」是一个动作：装完直接重启，不能再让用户点第二次「重启生效」。
+    // 平台差异（tauri updater 的行为）：Windows 的安装器会在拉起后自己退出进程，走不到这里；
+    // macOS / Linux 只替换 .app，必须由应用自己 relaunch。
+    // 重启失败时状态留在 installed，按钮退化成「重启生效」，仍可手动重试。
+    try {
+      await restartApp()
+    } catch (err: any) {
+      errorMessage.value = `已安装 ${target.version}，但自动重启失败：${err}`
+    }
     return true
   } catch (err: any) {
     status.value = 'error'
@@ -399,14 +410,24 @@ async function installUpdate(): Promise<boolean> {
 }
 
 async function restartApp() {
-  // 安装后用户可能又连上了 VPN：重启前尽量先断开。断不掉也要继续重启——
-  // 旧 worker 会在主进程消失后靠 pid / 心跳兜底自行收尾，不会一直挂在后台。
+  if (restarting.value) return
+  restarting.value = true
   try {
-    await invoke('vpn_prepare_update')
-  } catch {
-    // 忽略：这里只是尽量把状态收干净，不阻断「重启生效」
+    // 安装后用户可能又连上了 VPN：重启前尽量先断开。断不掉也要继续重启——
+    // 旧 worker 会在主进程消失后靠 pid / 心跳兜底自行收尾，不会一直挂在后台。
+    try {
+      await invoke('vpn_prepare_update')
+    } catch {
+      // 忽略：这里只是尽量把状态收干净，不阻断重启
+    }
+    await relaunch()
+    // relaunch 正常会直接退出进程；万一没退成，把按钮恢复成可点，别卡在「正在重启…」
+    restarting.value = false
+  } catch (err) {
+    // 重启失败要放开锁，否则「重启生效」按钮会一直卡在禁用态
+    restarting.value = false
+    throw err
   }
-  await relaunch()
 }
 
 /** 启动每日定时校验：到点自动检查，检查完自动排下一次 */
@@ -440,6 +461,7 @@ function reset() {
   upToDate.value = false
   lastCheckedAt.value = 0
   downloadedVersion = ''
+  restarting.value = false
 }
 
 // 每次 useUpdater() 都返回同一份引用：App.vue 的标题栏按钮与设置页共享状态
@@ -454,6 +476,7 @@ const updaterApi = {
   lastCheckedAt,
   upToDate,
   devBuild,
+  restarting,
   developerMode,
   setDeveloperMode,
   initDeveloperMode,
