@@ -132,6 +132,7 @@ const {
   shortcutTitle,
   selectTool,
   openHome,
+  openLanShare,
   paneWidth,
   treeCollapsed,
   vpnMenuCollapsed,
@@ -421,19 +422,29 @@ onUnmounted(() => window.removeEventListener("ws-open-settings", onOpenSettings)
 // 托盘「消息」列表点了某条会话：后端发 lan-share://open-chat，主窗口切到 LANLink 页。
 // 具体选中哪个会话由 useLanShareChat 监听同一事件处理（面板 v-show 常驻挂载）。
 let lanShareOpenChatUnlisten: UnlistenFn | null = null;
+// 任务栏红点被「点开」：主窗口回到前台时后端发 lan-share://attention，
+// 只切到 LANLink 页，不定位具体某条消息。
+let lanShareAttentionUnlisten: UnlistenFn | null = null;
 onMounted(async () => {
   try {
     lanShareOpenChatUnlisten = await listen<{ peer_id: string }>(
       "lan-share://open-chat",
-      () => selectTool("lanshare"),
+      () => openLanShare(),
     );
   } catch {
     // 非 Tauri 环境或事件注册失败时不阻塞界面
+  }
+  try {
+    lanShareAttentionUnlisten = await listen("lan-share://attention", () => openLanShare());
+  } catch {
+    // 同上：拿不到事件时保持当前页面
   }
 });
 onUnmounted(() => {
   lanShareOpenChatUnlisten?.();
   lanShareOpenChatUnlisten = null;
+  lanShareAttentionUnlisten?.();
+  lanShareAttentionUnlisten = null;
 });
 
 // 新建分组 / 添加项目弹窗都是「先选目录、后弹窗」，打开后把焦点落到名称输入框（已带出目录名，全选便于直接改写）

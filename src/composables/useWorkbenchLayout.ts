@@ -110,6 +110,15 @@ export function useWorkbenchLayout() {
     if (treeCollapsed.value) setTreeCollapsed(false)
   }
 
+  /**
+   * 程序化切到 LANLink：只切视图、展开左侧列表，不带走 `selectTool` 的
+   * 「再点一次就收起」副作用（已停在 LANLink 时被提醒唤醒，不该把菜单收起来）。
+   */
+  function openLanShare() {
+    view.value = 'lanshare'
+    if (lanMenuCollapsed.value) lanMenuCollapsed.value = false
+  }
+
   function shortcutTitle(label: string, key: string) {
     return `${label} (${isMac.value ? '⌘' : 'Ctrl+'}${key})`
   }
@@ -224,6 +233,7 @@ export function useWorkbenchLayout() {
     shortcutTitle,
     selectTool,
     openHome,
+    openLanShare,
     paneWidth,
     treeCollapsed,
     vpnMenuCollapsed,

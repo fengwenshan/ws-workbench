@@ -19,6 +19,8 @@ mod clipboard;
 mod hosts;
 /// 局域网分享：UDP 组播发现 + 明文 HTTP 文件收发
 mod lanshare;
+/// 「有消息没看」的任务栏红点提醒（Windows）
+mod attention;
 mod netwatch;
 mod packer;
 /// 钉钉群通知（打包完成后推送）
@@ -1788,6 +1790,18 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // 主窗口回到前台（点任务栏按钮 / Alt+Tab / 托盘打开主界面）：
+            // 清掉 Windows 任务栏红点；之前在提醒状态的话，让前端切到 LANLink 页。
+            // 只切页面，不定位到某条消息——用户要的是「进去看看」。
+            if let WindowEvent::Focused(true) = event {
+                if window.label() == "main"
+                    && crate::attention::clear_on_foreground(window.app_handle())
+                {
+                    let _ = window
+                        .app_handle()
+                        .emit(crate::attention::EVENT_ATTENTION, ());
+                }
+            }
             // 快捷面板失焦就收起：点桌面/别的应用/主窗口都算「点外面」
             if let WindowEvent::Focused(false) = event {
                 if window.label() == QUICK_PANEL_LABEL {

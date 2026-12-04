@@ -1396,6 +1396,10 @@ fn emit_chat_with_direction_opt(
     // 任何会话变化（新消息 / 已读 / 删除）后刷新 Dock 角标、托盘红点与前端未读订阅
     refresh_dock_badge(inner, app);
     emit_unread(inner, app);
+    // 对方发来消息且主窗口不在前台：点亮任务栏红点；窗口回到前台时清掉
+    if kind == "message" && direction == Some("in") {
+        crate::attention::notify_message(app);
+    }
 }
 
 /// 未读总数唯一出口：DB 是事实源，前端与托盘都订阅这一次推送。
