@@ -1851,6 +1851,10 @@ pub fn run() {
             // 先摘掉网络变更回调：退出过程中系统事件不该再往主循环里塞判定
             netwatch::stop();
             vpn::commands::shutdown(app_handle);
+            // 退出时主动收掉「保持唤醒」：应用都退了，还压着电源断言不放
+            // 会让用户以为屏幕休眠坏了（正常退出时系统也会在进程结束时回收，
+            // 这里显式停一次，语义清楚，也不依赖系统回收时机）
+            let _ = cleaner::sleep::stop();
         }
 
         // macOS 的关机 / 注销不会走 ExitRequested —— AppKit 的 terminate 会直接到
@@ -1860,6 +1864,8 @@ pub fn run() {
         // WM_QUERYENDSESSION 里（vpn/shutdown.rs），不在这里重复。
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Exit = event {
+            // 关机 / 注销不走 ExitRequested，这条路径也要释放电源断言
+            let _ = cleaner::sleep::stop();
             vpn::shutdown::before_exit(app_handle);
         }
 

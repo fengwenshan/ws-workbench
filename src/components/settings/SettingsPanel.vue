@@ -245,16 +245,10 @@ const {
   status: updateStatus,
   info: updateInfo,
   errorMessage: updateErrorMessage,
-  downloadedBytes,
-  totalBytes,
-  percentage,
-  resumedFrom,
   lastCheckedAt,
   devBuild,
   restarting,
   checkUpdate,
-  installUpdate,
-  restartApp,
 } = useUpdater()
 
 /** 当前运行版本号（tauri 的 getVersion，失败时为空串） */
@@ -309,90 +303,25 @@ const updateFailed = computed(
       updateStatus.value === 'up-to-date'),
 )
 
-/** 断点续传起点占总大小的百分比（后端没给 resumedFrom 或总大小时不显示） */
-const resumePercent = computed(() => {
-  if (resumedFrom.value <= 0 || totalBytes.value <= 0) return 0
-  return Math.min(100, Math.floor((resumedFrom.value / totalBytes.value) * 100))
-})
-
-/** 有总大小时用百分比进度条；没有总大小时退化成「已下载 xx」文本 */
-const showProgressBar = computed(
-  () =>
-    updateStatus.value === 'downloading' ||
-    updateStatus.value === 'preparing' ||
-    updateStatus.value === 'ready' ||
-    updateStatus.value === 'installed',
-)
-
-const progressPercent = computed(() => {
-  if (updateStatus.value === 'installed' || updateStatus.value === 'ready') return 100
-  if (totalBytes.value <= 0) return 0
-  return Math.min(100, Math.max(0, Math.floor(percentage.value)))
-})
-
-/** 进度条下面的一行小字：下载中显示百分比与体积，重试时附上续传起点 */
-const progressDetail = computed(() => {
-  if (updateStatus.value === 'ready') {
-    return totalBytes.value > 0
-      ? `更新包已下载（${formatBytes(totalBytes.value)}），等待安装`
-      : '更新包已下载，等待安装'
-  }
-  if (updateStatus.value === 'installed') {
-    if (restarting.value) return '安装完成，正在重启应用'
-    // 正常情况下安装成功就会自动重启，走到这里说明自动重启失败，需要手动点一次
-    return updateErrorMessage.value
-      ? `已安装，但自动重启失败：${updateErrorMessage.value}`
-      : '已安装，重启应用生效'
-  }
-  if (updateStatus.value !== 'downloading' && updateStatus.value !== 'preparing') return ''
-  const parts: string[] = []
-  if (updateStatus.value === 'downloading') {
-    parts.push(totalBytes.value > 0 ? `下载中 ${progressPercent.value}%` : '正在后台下载')
-  } else {
-    parts.push('正在准备安装')
-  }
-  if (totalBytes.value > 0) {
-    parts.push(`${formatBytes(downloadedBytes.value)} / ${formatBytes(totalBytes.value)}`)
-  } else if (downloadedBytes.value > 0) {
-    parts.push(`已下载 ${formatBytes(downloadedBytes.value)}`)
-  }
-  if (resumePercent.value > 0) parts.push(`已从 ${resumePercent.value}% 继续`)
-  return parts.join(' · ')
-})
-
-/** 卡片上的主按钮：没得装就不显示（开发构建一律不显示安装入口） */
-const primaryAction = computed<'install' | 'retry' | 'restart' | null>(() => {
-  if (updateStatus.value === 'installed') return 'restart'
-  if (devBuild.value) return null
-  if (updateStatus.value === 'ready' || updateStatus.value === 'available') return 'install'
-  if (updateStatus.value === 'error' && updateInfo.value) return 'retry'
-  return null
-})
-
-const primaryActionLabel = computed(() => {
-  switch (primaryAction.value) {
-    case 'restart':
-      return restarting.value ? '正在重启…' : '重启生效'
-    case 'retry':
-      return '重试'
-    case 'install':
-      return updateStatus.value === 'ready' ? '安装并重启' : '立即更新'
+/**
+ * 卡片里只留一行状态说明，不显示进度条 / 百分比 / 体积：
+ * 下载完全在后台进行，进度只体现在标题栏按钮（「正在下载 N%」→「重启更新」）。
+ */
+const updateStatusText = computed(() => {
+  switch (updateStatus.value) {
+    case 'downloading':
+      return '正在后台下载更新…'
+    case 'preparing':
+      return '正在准备安装…'
+    case 'ready':
+      return '更新包已下载，点顶部「重启更新」'
+    case 'installed':
+      if (restarting.value) return '安装完成，正在重启应用…'
+      // 正常情况装完就自动重启了，停在这里说明自动重启失败，给出可读原因
+      return updateErrorMessage.value || '已安装，点顶部「重启生效」'
     default:
       return ''
   }
-})
-
-/** 安装说明：已预下载和仍需下载的文案不同，避免让用户以为还要等一次下载 */
-const updateHint = computed(() => {
-  if (primaryAction.value === 'install') {
-    return updateStatus.value === 'ready'
-      ? '更新包已在后台下载完成；安装时会先断开 VPN，然后重启应用生效。'
-      : '安装时会先断开 VPN，下载完成后重启应用生效。'
-  }
-  if (primaryAction.value === 'retry') {
-    return '重试会先核对版本，再继续下载或安装；安装时会先断开 VPN，然后重启应用生效。'
-  }
-  return ''
 })
 
 /** 发行说明：清单里的 notes 原文展示，保留换行；没有 notes 时不出现入口 */
@@ -409,20 +338,6 @@ function showReleaseNotes() {
     okText: '知道了',
     width: 560,
   })
-}
-
-async function handlePrimaryAction() {
-  if (primaryAction.value === 'restart') {
-    try {
-      await restartApp()
-    } catch (err: any) {
-      message.value = `重启应用失败：${err}`
-    }
-    return
-  }
-  if (updaterBusy.value) return
-  // 失败原因由 updateStatus/errorMessage 在卡片里展示，这里不再弹窗
-  await installUpdate()
 }
 
 /**
@@ -454,18 +369,6 @@ watch(
   },
 )
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let value = bytes
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit += 1
-  }
-  const text = unit === 0 || value >= 100 ? String(Math.round(value)) : value.toFixed(1)
-  return `${text} ${units[unit]}`
-}
 </script>
 
 <template>
@@ -553,39 +456,14 @@ function formatBytes(bytes: number): string {
             </div>
           </div>
 
-          <div
-            v-if="showProgressBar"
-            class="update-progress"
-            role="progressbar"
-            :aria-valuenow="progressPercent"
-            aria-valuemin="0"
-            aria-valuemax="100"
-          >
-            <div class="update-progress-bar" :style="{ width: progressPercent + '%' }"></div>
-          </div>
-          <p v-if="progressDetail" class="update-progress-detail">{{ progressDetail }}</p>
+          <p v-if="updateStatusText" class="update-progress-detail">{{ updateStatusText }}</p>
           <p v-if="updateFailed" class="update-error">
-            检查、下载或安装失败：{{ updateErrorMessage || '未知错误' }}
+            检查、下载或安装失败：{{ updateErrorMessage || '未知错误' }}（可在顶部点「重试」）
           </p>
 
-          <div v-if="primaryAction || updateInfo?.notes" class="update-actions">
-            <button
-              v-if="primaryAction"
-              class="btn btn-primary btn-xs"
-              :disabled="updaterBusy"
-              @click="handlePrimaryAction"
-            >
-              {{ primaryActionLabel }}
-            </button>
-            <button
-              v-if="updateInfo?.notes"
-              class="btn btn-secondary btn-xs"
-              @click="showReleaseNotes"
-            >
-              发行说明
-            </button>
+          <div v-if="updateInfo?.notes" class="update-actions">
+            <button class="btn btn-secondary btn-xs" @click="showReleaseNotes">发行说明</button>
           </div>
-          <p v-if="updateHint" class="update-hint">{{ updateHint }}</p>
     </div>
 
     <div data-section="env" class="settings-section">
@@ -982,20 +860,7 @@ function formatBytes(bytes: number): string {
   color: var(--text-secondary);
   word-break: break-all;
 }
-/* 检查更新 */
-.update-progress {
-  margin-top: 8px;
-  height: 6px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-tag);
-  overflow: hidden;
-}
-.update-progress-bar {
-  height: 100%;
-  border-radius: var(--radius-sm);
-  background: var(--primary);
-  transition: width 0.2s ease;
-}
+/* 检查更新：卡片里只留一行状态说明，进度条与体积只在标题栏体现 */
 .update-progress-detail {
   margin-top: 8px;
   font-size: 12px;
@@ -1024,12 +889,6 @@ function formatBytes(bytes: number): string {
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 12px;
-}
-.update-hint {
-  margin-top: 8px;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--text-muted);
 }
 /* 开发者模式：开关 + 文字 + beta 小标签 */
 .channel-value {
