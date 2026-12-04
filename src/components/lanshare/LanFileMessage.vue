@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { message as antMessage } from 'ant-design-vue'
 import { type ChatMessage, type SendProgress } from '@/api/lanshare'
 import { openFile, revealPath } from '@/api/system'
 import { formatBytes } from '@/components/cleaner/format'
+import { loadLanShareImagePreview } from './imagePreviewCache'
 
 /**
  * 聊天里的文件消息卡片（设计 §2.2，钉钉观感）。
@@ -43,6 +44,49 @@ const hasPath = computed(() => !!props.message.file_path)
 const canOpen = computed(
   () => hasPath.value && (props.message.status === 'sent' || props.message.status === 'received'),
 )
+
+/** 图片扩展名白名单：后端预览命令也只认这几类，认不出就当普通文件 */
+const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i
+/**
+ * 本机还留着这张图才预览：
+ * 删除附件后 status 变 deleted（路径还在、文件没了），文件卡回到原来的样式；
+ * 没有落盘路径（比如只建了消息还没开始传）也不预览。
+ */
+const wantImagePreview = computed(
+  () => IMAGE_FILE_RE.test(props.message.file_name || '') && hasPath.value && !isDeleted.value,
+)
+
+const previewSrc = ref<string | null>(null)
+const viewerOpen = ref(false)
+
+watch(
+  () => (wantImagePreview.value ? props.message.file_path : ''),
+  async (path) => {
+    viewerOpen.value = false
+    previewSrc.value = null
+    if (!path) return
+    const url = await loadLanShareImagePreview(path)
+    // 读盘期间可能已经换了消息 / 文件被删，旧路径的结果直接丢掉
+    if (props.message.file_path !== path) return
+    previewSrc.value = url
+  },
+  { immediate: true },
+)
+
+function closeViewer() {
+  viewerOpen.value = false
+}
+
+function onViewerKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') closeViewer()
+}
+
+watch(viewerOpen, (open) => {
+  if (open) window.addEventListener('keydown', onViewerKeydown)
+  else window.removeEventListener('keydown', onViewerKeydown)
+})
+
+onBeforeUnmount(() => window.removeEventListener('keydown', onViewerKeydown))
 
 const percent = computed(() => {
   const p = props.progress
@@ -96,8 +140,23 @@ async function openFolderAction() {
 
 <template>
   <div class="file-card" :class="{ 'is-failed': isFailed, 'is-deleted': isDeleted }">
+    <!-- 本机还留着这张图：卡片顶部直接铺缩略图，点开是大图；删掉后这块自动消失 -->
+    <button
+      v-if="previewSrc"
+      class="file-thumb"
+      type="button"
+      :title="`查看大图：${message.file_name || '图片'}`"
+      @click="viewerOpen = true"
+    >
+      <img
+        :src="previewSrc"
+        :alt="message.file_name || '图片预览'"
+        @error="previewSrc = null"
+      />
+    </button>
+
     <div class="file-card-main">
-      <span class="file-icon">
+      <span v-if="!previewSrc" class="file-icon">
         <!-- 蓝色文档图标（大号） -->
         <svg
           viewBox="0 0 24 24"
@@ -160,6 +219,16 @@ async function openFolderAction() {
       </div>
     </div>
   </div>
+
+  <!-- 大图预览：点遮罩 / Esc 关闭，不额外引入图片查看器依赖 -->
+  <Teleport to="body">
+    <div v-if="viewerOpen && previewSrc" class="image-viewer" @click="closeViewer">
+      <img :src="previewSrc" :alt="message.file_name || '图片预览'" @click.stop />
+      <button class="image-viewer-close" type="button" aria-label="关闭预览" @click="closeViewer">
+        ×
+      </button>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -189,6 +258,24 @@ async function openFolderAction() {
   align-items: center;
   gap: 12px;
   padding: 12px 12px 12px;
+}
+/* 本机还留着原图才出现：顶部缩略图，点开大图 */
+.file-thumb {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: none;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+  cursor: zoom-in;
+}
+.file-thumb img {
+  display: block;
+  width: 100%;
+  height: auto;
+  /* 长图（手机截图）压到 220px，宽图按比例缩小；contain 保证不裁掉内容 */
+  max-height: 220px;
+  object-fit: contain;
 }
 .file-icon {
   display: inline-flex;
@@ -302,5 +389,43 @@ async function openFolderAction() {
 .pill-btn.is-primary {
   border-color: var(--primary);
   color: var(--primary);
+}
+
+/* 大图预览：铺满窗口的遮罩，图片按比例缩到视口内 */
+.image-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  background: rgba(15, 23, 42, 0.82);
+  cursor: zoom-out;
+}
+.image-viewer img {
+  max-width: 92vw;
+  max-height: 88vh;
+  border-radius: var(--radius-md);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  object-fit: contain;
+  cursor: default;
+}
+.image-viewer-close {
+  position: absolute;
+  top: 16px;
+  right: 20px;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.image-viewer-close:hover {
+  background: rgba(255, 255, 255, 0.28);
 }
 </style>

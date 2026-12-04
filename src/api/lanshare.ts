@@ -231,6 +231,14 @@ export function getLanShareAttachmentCount(peerId: string): Promise<number> {
 }
 
 /**
+ * 聊天里图片文件的本机预览：读本机文件返回 `data:image/...;base64,...`。
+ * 文件已删除 / 不是图片 / 超过 20MB 时返回 null，调用方退回普通文件卡。
+ */
+export function getLanShareImagePreview(path: string): Promise<string | null> {
+  return invoke<string | null>('lan_share_image_preview', { path })
+}
+
+/**
  * 把系统剪贴板里的文件 / 图片导入到本机暂存目录，返回落盘路径。
  * 剪贴板里没有可发送内容时后端返回错误，前端提示即可。
  */

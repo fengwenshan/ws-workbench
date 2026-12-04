@@ -1563,6 +1563,8 @@ pub fn run() {
             commands::lan_share_delete_attachments,
             commands::lan_share_import_clipboard_files,
             commands::lan_share_send_dropped_files,
+            // 局域网分享：聊天图片的本机预览（data URL）
+            commands::lan_share_image_preview,
             // 局域网分享（2026-11-16 视觉升级）：本机备注
             commands::lan_share_set_peer_remark,
             commands::lan_share_logs,
