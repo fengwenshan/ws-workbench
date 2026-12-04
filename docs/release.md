@@ -10,10 +10,9 @@ pnpm exec tauri build                       # 打当前平台安装包
 node scripts/release.mjs                    # 构建 + 发布
 node scripts/release.mjs --notes            # 正式版合并前：按上个正式版 tag 汇总并提交到 beta
 node scripts/release.mjs --no-publish       # 只构建，产物落在 release/
-node scripts/release.mjs --dmg              # macOS 额外生成 dmg（Intel / Apple Silicon 各一份）
-node scripts/release.mjs --target aarch64-apple-darwin --dmg   # Apple Silicon 版
-node scripts/release.mjs --target x86_64-apple-darwin --dmg    # 在 Apple Silicon 上交叉编 Intel 版
+node scripts/release.mjs --target aarch64-apple-darwin --dmg   # macOS Apple Silicon 版（Intel 版已停建）
 node scripts/release.mjs                    # Windows 版直接在 Windows 主机上跑，产出 exe + msi
+# 本机只出本平台的包；--target 交叉编译只是应急能力，不是 beta / 正式版的常规流程（见 AGENTS.md 第 14 节）
 ```
 
 Windows 安装包（NSIS 的 `exe` 与 WiX 的 `msi`）必须在 Windows 主机上构建：Tauri 打 MSI 依赖 WiX Toolset，而 WiX 只有 Windows 可执行文件，交叉编译拿不到。
@@ -59,7 +58,7 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=
 更新签名密钥和操作系统无关（minisign 密钥对，只跟 `tauri.conf.json` 里的 `updater.pubkey`
 配对），所有平台共用同一把，不要给不同平台生成不同密钥对：
 
-- 另一台机器（Windows / Intel Mac）上把 `~/.tauri/ws-workbench.key` 和同目录的 `.pub`
+- 另一台机器（Windows 主机）上把 `~/.tauri/ws-workbench.key` 和同目录的 `.pub`
   复制到对应位置（Windows 是 `%USERPROFILE%\.tauri\ws-workbench.key`），或者在 `env.local`
   里写 `TAURI_SIGNING_PRIVATE_KEY=<密钥内容>`；
 - 私钥有密码时再在 `env.local` 里写 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD=...`；
@@ -76,7 +75,7 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=
   也可以临时用 `GITEE_TOKEN=... pnpm release:beta`）。脚本会先按上一个 tag 到 HEAD 生成 `CHANGELOG.md`
   条目，提交为 `docs(release): 更新 v... 内测更新日志` 并推送到 `origin beta`，然后构建当前平台、签名、把产物和
   `updates/beta/latest.json` 只发到 Gitee（安装包和清单不发 GitHub、不触发 GitHub 构建）。
-  Windows 的 exe/msi、Mac 的 Intel 版在各自机器上 checkout 同一个提交，用同一个
+  Windows 的 exe/msi 在 Windows 主机上 checkout 同一个提交，用同一个
   `--version` 再跑一次，清单会按平台补齐；此时日志条目已经存在，不会重复提交。
   `--no-publish` 只做本机构建，不写日志、不提交、不推送。
 - **beta 分支发布规则（先推远程，再本地打包）**：顺序固定——先把代码（含自动生成的更新日志）推到 `beta` 远程，
@@ -88,19 +87,19 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=
      如果推送被拒，先 `git pull --rebase origin beta` 再重跑。Gitee 仓库只有 `master`，发行版和 tag 建在
      `master` 上，tag 不会指向 beta 提交；产物对应的是构建时的 beta HEAD，清单写在 Gitee `master` 的
      `updates/beta/latest.json`。
-  3. **本地构建并上传**：第一条命令会分配 beta 号，记下日志里的 `<base>-beta.<N>`；后续平台必须用同一个 `--version`。
-     - macOS 必须出 **两个 dmg**：Apple Silicon（`aarch64`）与 Intel（`x86_64`）。在 Apple Silicon 上两条都跑；Intel 主机先 `rustup target add aarch64-apple-darwin`。`--dmg` 额外生成 dmg，更新载荷仍是 `.app.tar.gz`；受限环境无法挂载临时卷时加 `TAURI_BUNDLES=app`。
-       ```bash
-       pnpm release:beta -- --target aarch64-apple-darwin --dmg
-       pnpm release:beta -- --target x86_64-apple-darwin --dmg --version <base>-beta.<N>
-       ```
-     - Windows 必须出 **两个安装包**：NSIS 的 `.exe`（更新载荷）与 WiX 的 `.msi`（手工安装）。MSI 依赖 WiX，必须在 Windows 主机上构建，不能交叉编译。WiX 不接受 `1.0.25-beta.4` 这种预发布版本号，发布脚本会给 MSI 单独注入纯数字 ProductVersion（如 `1.0.25.4`），应用版本仍是 beta：
-       ```bash
-       pnpm release:beta -- --version <base>-beta.<N>
-       ```
-     `GITEE_TOKEN` 放 `env.local`（beta 必填）。脚本会创建 `v<base>-beta.<N>` 发行版、上传 exe / msi / dmg，并把 `updates/beta/latest.json` 合并写回 Gitee（三个平台条目按平台合并，不覆盖另一个平台）。`--no-publish` 只用于不想上传的本机试装，正式发版不要带。
-  4. 完成检查：Gitee 发行版列表里能看到 `v<base>-beta.<N>`，附件包含 macOS 两个 dmg（Intel + Apple Silicon）和 Windows exe + msi；`updates/beta/latest.json` 平台条目不缺；产物对应的提交就是这次推送的 beta HEAD。
-  5. **发完自动清本地产物**：beta 发布成功后，脚本删掉 `release/` 下的 dmg 与 `.app.tar.gz`（含 `.sig`），并删掉 `src-tauri/target` 下的所有顶层目录（`debug`、`release`、`aarch64-apple-darwin` / `x86_64-apple-darwin` 这类三元组目录、`test-tmp`），`target` 目录本身和 `CACHEDIR.TAG`、`.rustc_info.json` 留着。清理时机是「本机能出的平台都发完了」：macOS 上先 `aarch64` 再 `x86_64`，第二个架构传完才统一删，否则清掉 `target` 会让下一个架构从头重编；Windows 只有自己，发布成功就清。只在本机出一个架构、或这一批不再由本机构建时，加 `--clean` 本次就清；想留着产物（连续试装、手工核对附件）加 `--no-clean`。`release/` 里的清单（`latest.json` / `beta-latest.json`）、Windows 的 exe / msi 不在清理范围；上传失败时脚本非 0 退出，也什么都不删。
+   3. **本地构建并上传**：第一条命令会分配 beta 号，记下日志里的 `<base>-beta.<N>`；后续平台必须用同一个 `--version`。
+      **本机只出本平台的包**：macOS 的包在 macOS 上构建，Windows 的包在 Windows 主机构建；代理不可用导致 GitHub 推不上时，等代理恢复再推，不在本机交叉编译顶包。`--target` 交叉编译只是脚本保留的应急能力，不是 beta / 正式版的常规流程——交叉编出的 Windows 包没有 MSI、没有安装包签名（beta.16 在 Mac 上 cargo-xwin 交叉编，走了三次弯路）。
+      - macOS 出 **一个 dmg**（Apple Silicon `aarch64`）：Intel 版已停建，beta 与正式通道都只构建 `aarch64`。`--dmg` 额外生成 dmg，更新载荷仍是 `.app.tar.gz`；受限环境无法挂载临时卷时加 `TAURI_BUNDLES=app`。
+        ```bash
+        pnpm release:beta -- --target aarch64-apple-darwin --dmg
+        ```
+      - Windows 必须出 **两个安装包**：NSIS 的 `.exe`（更新载荷）与 WiX 的 `.msi`（手工安装），都在 Windows 主机上跑 `pnpm release:beta` 产出。MSI 依赖 WiX，不能交叉编译。WiX 不接受 `1.0.25-beta.4` 这种预发布版本号，发布脚本会给 MSI 单独注入纯数字 ProductVersion（如 `1.0.25.4`），应用版本仍是 beta：
+        ```bash
+        pnpm release:beta -- --version <base>-beta.<N>
+        ```
+      `GITEE_TOKEN` 放 `env.local`（beta 必填）。脚本会创建 `v<base>-beta.<N>` 发行版、上传 exe / msi / dmg，并把 `updates/beta/latest.json` 合并写回 Gitee（平台条目按平台合并，不覆盖另一个平台）。`--no-publish` 只用于不想上传的本机试装，正式发版不要带。
+   4. 完成检查：Gitee 发行版列表里能看到 `v<base>-beta.<N>`，附件包含 macOS dmg（aarch64）和 Windows exe + msi；`updates/beta/latest.json` 平台条目不缺；产物对应的提交就是这次推送的 beta HEAD。
+  5. **发完自动清本地产物**：beta 发布成功后，脚本删掉 `release/` 下的 dmg 与 `.app.tar.gz`（含 `.sig`），并删掉 `src-tauri/target` 下的所有顶层目录（`debug`、`release`、`aarch64-apple-darwin` / `x86_64-apple-darwin` 这类三元组目录、`test-tmp`），`target` 目录本身和 `CACHEDIR.TAG`、`.rustc_info.json` 留着。清理时机是「本机能出的平台都发完了」：macOS 只出 `aarch64` 一个架构，发布成功即可清；Windows 只有自己，发布成功就清。只出一个平台、或这一批不再由本机构建时，加 `--clean` 本次就清；想留着产物（连续试装、手工核对附件）加 `--no-clean`。`release/` 里的清单（`latest.json` / `beta-latest.json`）、Windows 的 exe / msi 不在清理范围；上传失败时脚本非 0 退出，也什么都不删。
 
 - **发布正式版前的更新日志**：在 `beta` 上、合并 `main` 之前执行 `pnpm release:notes`（先 `git fetch --tags`，
   让脚本能找到上一个正式版 tag）。脚本按 **上一个正式版 tag 到 HEAD**（不是只到最后一个 beta）生成
@@ -155,16 +154,15 @@ git push origin main   # preflight 判断该版本没发过 → 构建 → 发�
 | 平台 | 自动更新载荷（带签名） | 手工安装包 |
 | --- | --- | --- |
 | macOS Apple Silicon | `ws-workbench_aarch64.app.tar.gz` | `ws-workbench_<ver>_aarch64.dmg` |
-| macOS Intel | `ws-workbench_x86_64.app.tar.gz` | `ws-workbench_<ver>_x64.dmg` |
 | Windows x64 | `ws-workbench-setup.exe`（NSIS） | `ws-workbench_<ver>_x64_en-US.msi` |
 
-macOS 两个架构都在 `macos-latest`（arm64）上跑，Intel 版用 `--target x86_64-apple-darwin` 交叉编译；Windows 在 `windows-latest` 上原生构建（MSI 需要 WiX）。版本号由 `preflight` 从 `tauri.conf.json` 读出（必须是 `X.Y.Z` 形式，否则预检直接失败），tag 由脚本按 `v<version>` 创建。preflight 还检查 `CHANGELOG.md` 是否已有 `## v<version> — ` 段落；缺失时直接失败，不会先跑三个平台的构建。
+macOS 在 `macos-latest`（arm64）上构建，只出 `aarch64` 一个架构（Intel 版已停建）；Windows 在 `windows-latest` 上原生构建（MSI 需要 WiX）。版本号由 `preflight` 从 `tauri.conf.json` 读出（必须是 `X.Y.Z` 形式，否则预检直接失败），tag 由脚本按 `v<version>` 创建。preflight 还检查 `CHANGELOG.md` 是否已有 `## v<version> — ` 段落；缺失时直接失败，不会先跑三个平台的构建。
 
 跑之前必须配一个仓库密钥：`TAURI_SIGNING_PRIVATE_KEY`（本机 `~/.tauri/ws-workbench.key` 的全文），没配会在预检步骤直接退出。私钥有密码时再配一个 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（workflow 里已把它注入构建 job；没配这个 secret 时变量是空串，脚本会当作「私钥无密码」处理）。
 
 两个构建 job 会同时改 `updates/latest.json`，脚本用「快进到远端最新 → 以远端为基线合并本平台条目 → 推送被拒就撤销重试」来避免互相覆盖。CI 自己推回 `main` 的清单提交带 `[skip ci]`，且 preflight 判断该版本已发布就跳过构建，不会自触发。
 
-三个构建 job 之后还有一个串行的 `gitee-sync` job（`needs: [preflight, macos, windows]`）：`scripts/gitee-sync.mjs` 把**三个平台的更新载荷（`setup.exe` 与两个 `.app.tar.gz`）和手工安装包（两个 dmg + msi）**传到 Gitee 同名 tag 的发行版，再把 Gitee 仓库里和 GitHub `main` 上的两份 `updates/latest.json` 里这些平台的下载地址改成 Gitee。macOS 的 `.app.tar.gz` 同样上传：GitHub 的 `releases/download` 在国内经常连不上，清单里留一条 GitHub 地址，macOS 客户端就会卡在「下载更新」不动——省 Gitee 附件容量换不来这种可用性（`PLATFORMS` 的 `mirrorStable` 仍保留，留给以后真的需要单独摘掉某条载荷时用）。dmg / msi 不在更新清单里，只是给国内用户手动下载安装用，缺了只告警、不影响发版。它需要：
+三个构建 job 之后还有一个串行的 `gitee-sync` job（`needs: [preflight, macos, windows]`）：`scripts/gitee-sync.mjs` 把**三个平台的更新载荷（`setup.exe` 与 `.app.tar.gz`）和手工安装包（dmg + msi）**传到 Gitee 同名 tag 的发行版，再把 Gitee 仓库里和 GitHub `main` 上的两份 `updates/latest.json` 里这些平台的下载地址改成 Gitee。macOS 的 `.app.tar.gz` 同样上传：GitHub 的 `releases/download` 在国内经常连不上，清单里留一条 GitHub 地址，macOS 客户端就会卡在「下载更新」不动——省 Gitee 附件容量换不来这种可用性（`PLATFORMS` 的 `mirrorStable` 仍保留，留给以后真的需要单独摘掉某条载荷时用）。dmg / msi 不在更新清单里，只是给国内用户手动下载安装用，缺了只告警、不影响发版。它需要：
 
 - 仓库密钥 `GITEE_TOKEN`：Gitee → 设置 → 私人令牌，勾选 `projects`（仓库读写）权限
 - 一个**公开**的 Gitee 仓库：默认 `feng_wenshan/ws-workbench`，可用仓库变量 `GITEE_REPO` 覆盖；清单分支默认取仓库的默认分支（Gitee 新建仓库默认是 `master`），可用 `GITEE_BRANCH` 覆盖。**客户端端点里的分支名必须和它一致**

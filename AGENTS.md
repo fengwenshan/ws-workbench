@@ -242,11 +242,17 @@
   正式版合并 `main` 前必须在 `beta` 上跑 `pnpm release:notes`，按上一个正式版 tag 到 HEAD 汇总，提交并推送 `beta`。
   缺正式版日志时 `release.mjs` 直接失败；不要手改已生成段落，也不要把日志提交留到 `main` 上补。
 - beta 包只发 Gitee 同名发行版与 `updates/beta/latest.json`，不发 GitHub、不触发 GitHub 构建。
-- **产物必须齐**：macOS 出两个 dmg（`aarch64` + `x86_64`，更新载荷是 `.app.tar.gz`）；Windows 出 NSIS `.exe`（更新载荷）+ `.msi`（手工安装）。
+- **构建环境必须匹配目标平台，本机只出本平台的包**：macOS 的包在 macOS 上构建，Windows 的包在 Windows 主机构建。
+  代理不可用导致 GitHub 推不上时，等代理恢复再推，不在本机交叉编译顶包。
+  脚本的 `--target` 交叉编译只是应急能力，不是 beta / 正式版的常规流程：交叉编出的 Windows 包
+  没有 MSI、没有安装包签名（beta.16 在 Mac 上 cargo-xwin 交叉编，走了三次弯路）。
+  补平台 / 补发时在对应环境 checkout 同一个提交，用同一个 `--version` 重跑（CI 的 release.yml 就是这个分工）。
+  macOS 不再出 Intel 版：正式通道与 beta 通道都只构建 `aarch64`。
+- **产物必须齐**：macOS 出 `aarch64` 一个 dmg（更新载荷是 `.app.tar.gz`，Intel 版已停建）；Windows 出 NSIS `.exe`（更新载荷）+ `.msi`（手工安装）。
 - MSI 依赖 WiX，**必须在 Windows 主机构建**，不能交叉编译；WiX 不接受预发布版本号，脚本会单独注入纯数字 ProductVersion。
 - 更新签名密钥所有平台共用一把；`TAURI_SIGNING_PRIVATE_KEY` / `_PASSWORD` 走 CI secrets 或 `env.local`，见第 6 节。
 - Gitee 镜像：公开仓库（默认 `feng_wenshan/ws-workbench`），清单分支名必须和客户端端点一致（`GITEE_REPO` / `GITEE_BRANCH` 只能成对改）。
-  正式版镜像三个平台的更新载荷（Windows `setup.exe` + macOS 两个 `.app.tar.gz`）和手工安装包（dmg / msi）：
+  正式版镜像三个平台的更新载荷（Windows `setup.exe` + macOS `.app.tar.gz`）和手工安装包（dmg / msi）：
   GitHub 的 `releases/download` 在国内经常连不上，清单里只要留一条 GitHub 地址，该平台的客户端就会卡在下载更新，
   所以 darwin 两条不许改回 GitHub 地址。beta 通道同样三个平台全传。Gitee 失败不影响 GitHub 发版，清单里该平台保留 GitHub 地址。
 - 清单提交带 `[skip ci]`；两个构建 job 并行写清单靠「快进合并 + 推送被拒撤销重试」，不要改成直接覆盖。
