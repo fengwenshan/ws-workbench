@@ -76,7 +76,7 @@ export function useLanShareListMenu(ctx: ListMenuContext) {
 
   /**
    * 打开删除聊天记录确认弹窗。
-   * 入口有两个：右键菜单（带着已查到的数量）和聊天头部「删除会话」按钮（现查一次）。
+   * 入口是左栏右键菜单（带着已查到的数量）；聊天头部不再放删除按钮。
    */
   async function requestDeleteChat(peerId?: string) {
     if (deleteChatBusy.value) return

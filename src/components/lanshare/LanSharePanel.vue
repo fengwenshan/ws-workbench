@@ -149,7 +149,6 @@ function toggleSettings() {
         :sending="sendingText"
         :sending-files="sendingFiles"
         :offer-busy="offerBusy"
-        :deleting="deleteChatBusy"
         :draft="draft"
         @update:draft="draft = $event"
         @send-text="handleSendText"
@@ -159,7 +158,6 @@ function toggleSettings() {
         @retry="handleRetry"
         @accept-offer="respondOffer($event, true)"
         @reject-offer="respondOffer($event, false)"
-        @delete-conversation="requestDeleteChat()"
         @message-menu="openMessageMenu"
         @save-remark="handleSavePeerRemark"
       />
