@@ -122,6 +122,11 @@ const emit = defineEmits<{
 .detail-panel-config .detail-tabs :deep(.ant-tabs-extra-content) {
   margin-right: 20px;
 }
+/* 页签下面那条 1px 基线跟着 nav 铺满后也会贴到卡片边框，
+   配置页把它收回到原来的 20px，只让滚动条贴边。 */
+.detail-panel-config .detail-tabs :deep(.ant-tabs-nav::before) {
+  right: 20px;
+}
 .detail-tabs {
   flex: 1;
   min-height: 0;
