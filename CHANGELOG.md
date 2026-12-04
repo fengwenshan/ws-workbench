@@ -6,6 +6,10 @@
 
 自 v1.0.27 以来的变更：
 
+* fix(clipboard): 300 条是触发阈值，超过后只保留最新 100 条 (2658bab)
+* feat(clipboard): 历史攒到 300 条时清理，只保留最近 100 条 (e0f5d0d)
+* feat(lanshare): 图片消息改成纯图气泡，文件不在本机时显示「已删除」 (7801bcd)
+* feat(lanshare): 已发送文件在本机还有源文件时支持一键重发 (2e04a83)
 * feat(lanshare): 图片消息在本机有文件时显示缩略图与大图预览 (30c02ae)
 * refactor(lanshare): 聊天头部去掉「发送文件 / 删除会话」按钮 (2cbf540)
 * fix(lanshare): 「打开文件夹」改为在文件管理器里定位并选中文件 (5a6a5fd)
