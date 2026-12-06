@@ -76,7 +76,10 @@ const menu = ref<{ kind: MenuKind; left: number; top: number; headerRow: boolean
  * 悬停态由小点的定位 wrapper 托管（dot / 蓝圆 + / tooltip 都在 wrapper 内），
  * wrapper 的 mouseenter / mouseleave 不会因内部元素挂载卸载而抖动。
  */
-const dotHover = ref<{ kind: 'col' | 'row'; index: number } | null>(null)
+/** 小点悬停：kind + 边界序号 + 来源。colIndex 取 0..cols（0 = 最左插列，cols = 最右插列）；rowIndex 同理。
+ *  source 'dot' = 鼠标直接悬停在小点上（wrapper 内蓝圆显示）；
+ *  source 'edge' = 悬停单元格边缘联动（蓝圆显示在左条外的 is-edge 按钮，wrapper 蓝圆不显示） */
+const dotHover = ref<{ kind: 'col' | 'row'; index: number; source: 'dot' | 'edge' } | null>(null)
 /** 拖拽列宽时记录悬停边界，显示蓝竖线 */
 const dragLine = ref<number | null>(null)
 
@@ -460,7 +463,7 @@ function insertAtDot(kind: 'col' | 'row', index: number) {
 
 /** 小点悬停回调：wrapper 进出时记录 / 清除，蓝圆与 tooltip 由 wrapper hover 控制显隐 */
 function hoverDot(kind: 'col' | 'row', index: number) {
-  dotHover.value = { kind, index }
+  dotHover.value = { kind, index, source: 'dot' }
 }
 
 function leaveDot() {
@@ -645,7 +648,7 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
   const relX = event.clientX - cellRect.left
   const relY = event.clientY - cellRect.top
   // 只在换行/换列时才写状态，避免 mousemove 高频写 ref
-  let next: { kind: 'col' | 'row'; index: number } | null = null
+  let next: { kind: 'col' | 'row'; index: number; source: 'dot' | 'edge' } | null = null
   if (relY <= cellRect.height / 3) {
     // 顶缘：找鼠标所在的列（左缘距哪条列边界最近）
     const geom = current.geom
@@ -657,7 +660,7 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
       }
     }
     // 顶缘提示显示在该列左边界处（贴近鼠标所在格的左缘）
-    next = { kind: 'col', index: colIdx }
+    next = { kind: 'col', index: colIdx, source: 'edge' }
   } else if (relX <= cellRect.width / 3) {
     // 左缘：行插入提示显示在该行下边界处
     const geom = current.geom
@@ -669,10 +672,10 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
         break
       }
     }
-    next = { kind: 'row', index: rowIdx }
+    next = { kind: 'row', index: rowIdx, source: 'edge' }
   }
   const cur = dotHover.value
-  if (next?.kind !== cur?.kind || next?.index !== cur?.index) {
+  if (next?.kind !== cur?.kind || next?.index !== cur?.index || next?.source !== cur?.source) {
     dotHover.value = next
   }
 }
@@ -796,13 +799,13 @@ onBeforeUnmount(() => {
 
       <!-- 边界小点：列边界（含最左与最右）。悬停态托管在定位 wrapper 上，
            灰点 / 蓝圆 + / tooltip 都在 wrapper 内，进出不会因元素挂载卸载而抖动；
-           悬停单元格顶缘 / 左缘时由 updateEdgeHint 联动同一状态，+ 直接变蓝显示 -->
+           仅鼠标直接悬停小点（source='dot'）时蓝圆显示，边缘联动走独立的 is-edge 按钮 -->
       <template v-for="(bound, i) in hover.geom.colBounds" :key="`cd-${i}`">
         <div
           class="dot dot--col"
-          :class="{ 'is-hover': dotHover?.kind === 'col' && dotHover.index === i }"
+          :class="{ 'is-hover': dotHover?.kind === 'col' && dotHover.index === i && dotHover.source === 'dot' }"
           :style="{ left: `${clampLeft(bound)}px`, top: `${hover.geom.top - 16}px` }"
-          :title="dotHover?.kind === 'col' && dotHover.index === i ? undefined : '在此边界左侧插入列'"
+          :title="dotHover?.kind === 'col' && dotHover.index === i && dotHover.source === 'edge' ? undefined : '在此边界左侧插入列'"
           @mouseenter="hoverDot('col', i)"
           @mouseleave="leaveDot"
         >
@@ -814,9 +817,9 @@ onBeforeUnmount(() => {
       <template v-for="(bound, i) in hover.geom.rowBounds" :key="`rd-${i}`">
         <div
           class="dot dot--row"
-          :class="{ 'is-hover': dotHover?.kind === 'row' && dotHover.index === i }"
+          :class="{ 'is-hover': dotHover?.kind === 'row' && dotHover.index === i && dotHover.source === 'dot' }"
           :style="{ left: `${clampLeft(hover.geom.left - 16)}px`, top: `${bound}px` }"
-          :title="dotHover?.kind === 'row' && dotHover.index === i ? undefined : '在此边界上方插入行'"
+          :title="dotHover?.kind === 'row' && dotHover.index === i && dotHover.source === 'edge' ? undefined : '在此边界上方插入行'"
           @mouseenter="hoverDot('row', i)"
           @mouseleave="leaveDot"
         >
@@ -825,13 +828,14 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <!-- 悬停单元格左缘时的行插入 + 联动：蓝圆显示在该行下边界的左条上（左条上层，
-           解决飞书式「+被条带挡住」），预览线横贯整行 -->
+      <!-- 悬停单元格左缘时的行插入 + 联动：蓝圆显示在左条左缘外侧（飞书同款位置，
+           圆心 ≈ 表左 − 15px），完全不与左条重叠，杜绝「被条带压住」的视觉；
+           预览线横贯整行 -->
       <button
         v-if="dotHover && dotHover.kind === 'row'"
         type="button"
         class="dot-plus is-edge"
-        :style="{ left: `${clampLeft(hover.geom.left - 10)}px`, top: `${hover.geom.rowBounds[dotHover.index]}px` }"
+        :style="{ left: `${clampLeft(hover.geom.left - 25)}px`, top: `${hover.geom.rowBounds[dotHover.index]}px` }"
         title="在此边界上方插入行"
         @click="insertAtDot('row', dotHover.index)"
       >+</button>
@@ -974,6 +978,8 @@ onBeforeUnmount(() => {
   width: 12px;
   height: 12px;
   cursor: pointer;
+  /* 小点与其蓝圆 + / tooltip 是主要交互目标，压在条带与拖拽热区之上 */
+  z-index: 10;
 }
 .dot::after {
   content: '';
@@ -1051,12 +1057,17 @@ onBeforeUnmount(() => {
   display: block;
 }
 
-/* 悬停单元格左缘时的行插入 + 联动按钮：显示在左条上层，与 wrapper 内的蓝圆同款 */
+/* 悬停单元格左缘时的行插入 + 联动按钮：显示在左条左缘外侧、全部浮层元素之上 */
 .dot-plus.is-edge {
-  z-index: 5;
+  z-index: 25;
   margin: -10px 0 0 -10px;
   display: flex;
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.18);
+}
+
+/* 条带是衬底，永远在浮层其他元素之下（用户反馈：+ 被条带压住） */
+.band {
+  z-index: 0;
 }
 
 /* 选中列 / 行的蓝底（盖在单元格上方，不挡文字点击） */
