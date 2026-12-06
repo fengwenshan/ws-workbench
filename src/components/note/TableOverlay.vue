@@ -8,6 +8,7 @@ import {
 } from '@ant-design/icons-vue'
 import type { Editor } from '@tiptap/vue-3'
 import { CellSelection, TableMap, updateColumnsOnResize } from '@tiptap/pm/tables'
+import { TextSelection } from '@tiptap/pm/state'
 // prosemirror-tables 自带一份 prosemirror-model 类型，与 @tiptap/pm/model 的 Node 声明路径不同、
 // 类型不兼容（运行时是同一个对象）。列宽拖拽只读 attrs / firstChild，这里用宽松类型避免声明冲突。
 type TablePMNode = any
@@ -441,6 +442,32 @@ function insertAtDot(kind: 'col' | 'row', index: number) {
   const found = findTableNode(current.geom.cellPos)
   if (!found) return
   const map = TableMap.get(found.node)
+  // 插入完成后把光标落到【新插入的列 / 行】的首格文本上：
+  // 不留 CellSelection（蓝底选中 + 格式气泡会跟着弹出，用户感知是「选错了」）
+  const placeCursorInNewBand = (isColInsert: boolean, at: number) => {
+    try {
+      // found.start 指向 table 内容开头（第一个 tableRow），
+      // nodeAt(start-1) 才是 table 节点本身
+      const tableNow = editor.state.doc.nodeAt(found.start - 1)
+      if (!tableNow || tableNow.type.name !== 'table') return
+      const nextMap = TableMap.get(tableNow)
+      const bandCount = isColInsert ? nextMap.width : nextMap.height
+      // 新列 / 行的位置 = at 处插入后落在 at + (边界 index 之后则 +1)
+      const bandIdx = Math.min(at + (index === 0 ? 0 : 1), bandCount - 1)
+      const cellMapIdx = isColInsert ? bandIdx : bandIdx * nextMap.width
+      const cellPos = found.start + nextMap.map[cellMapIdx]
+      // cellPos+1 是 cell 内段落边界，直接定位会被解析成「cell 元素选区」
+      // （anchorNode 落在 td 上，蓝底清不掉）；near() 才会落进段落文本里
+      const tr = editor.state.tr.setSelection(
+        TextSelection.near(editor.state.doc.resolve(cellPos + 1), 1),
+      )
+      editor.view.dispatch(tr)
+      editor.commands.focus()
+    } catch (err) {
+      // 文档结构在插入后短暂未同步时静默跳过光标定位（选区仍为空，无副作用）
+      console.error('[table-overlay] placeCursorInNewBand failed:', err)
+    }
+  }
   if (kind === 'col') {
     // 边界 index：0 = 表左 → 在第 0 列前插；1..cols-1 = 第 index-1 列右边界 → 在第 index-1 列后插；cols = 表右 → 末列后插
     const targetCol = index === 0 ? 0 : Math.min(index - 1, map.width - 1)
@@ -449,6 +476,7 @@ function insertAtDot(kind: 'col' | 'row', index: number) {
     editor.view.dispatch(editor.state.tr.setSelection(CellSelection.create(editor.state.doc, pos, pos)))
     if (index === 0) editor.chain().focus().addColumnBefore().run()
     else editor.chain().focus().addColumnAfter().run()
+    placeCursorInNewBand(true, targetCol)
   } else {
     // 行边界 index：0 = 表顶 → 在第 0 行前插；1..rows-1 = 第 index-1 行下边界 → 在其后插；rows = 表底 → 末行后插
     const targetRow = index === 0 ? 0 : Math.min(index - 1, map.height - 1)
@@ -457,6 +485,7 @@ function insertAtDot(kind: 'col' | 'row', index: number) {
     editor.view.dispatch(editor.state.tr.setSelection(CellSelection.create(editor.state.doc, pos, pos)))
     if (index === 0) editor.chain().focus().addRowBefore().run()
     else editor.chain().focus().addRowAfter().run()
+    placeCursorInNewBand(false, targetRow)
   }
   requestAnimationFrame(() => refresh())
 }
@@ -1095,6 +1124,11 @@ onBeforeUnmount(() => {
   cursor: pointer;
   /* 小点与其蓝圆 + / tooltip 是主要交互目标，压在条带与拖拽热区之上 */
   z-index: 10;
+}
+/* 灰点只是视觉装饰，不能挡住蓝圆 + 的点击（::after 绘制在子元素上层，
+   不加 pointer-events:none 时点击蓝圆中心会命中 wrapper 而不是按钮） */
+.dot::after {
+  pointer-events: none;
 }
 .dot::after {
   content: '';

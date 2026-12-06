@@ -74,27 +74,9 @@ export function createNoteExtensions() {
     Color,
     TextAlign.configure({ types: ['heading', 'paragraph'] }),
     Image.configure({ inline: false, allowBase64: true }),
+    // 占位提示全部移除（用户要求：空白行只要获取焦点即可，不放提示语）
     Placeholder.configure({
-      placeholder: ({ node, pos, editor }) => {
-        if (node.type.name === 'heading') return '标题'
-        // 代码块自带顶栏标签，不需要「输入正文」这类占位提示
-        if (node.type.name === 'codeBlock') return ''
-        // 表格单元格里不显示占位文案，否则整张空表都是提示语；
-        // pos 在文末可能比文档大 1，resolve 前先夹一下，否则会抛 Position out of range
-        try {
-          const size = editor.state.doc.content.size
-          const $pos = editor.state.doc.resolve(Math.max(0, Math.min(pos, size)))
-          // 从当前节点的父级一路往上找：只要在表格里就不显示
-          // （只查 depth - 1 会漏掉 tableCell 本身，空表格子里仍会飘出提示）
-          for (let depth = $pos.depth; depth > 0; depth -= 1) {
-            const name = $pos.node(depth).type.name
-            if (name === 'tableCell' || name === 'tableHeader') return ''
-          }
-        } catch {
-          // 文档正在重建时拿不到父节点，退回默认文案
-        }
-        return '输入正文，或按 / 插入标题、列表、表格…'
-      },
+      placeholder: () => '',
       includeChildren: true,
     }),
     Markdown.configure({ indentation: { style: 'space', size: 2 } }),
