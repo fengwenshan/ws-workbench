@@ -236,7 +236,8 @@ interface ActiveBlock {
 
 const activeBlock = ref<ActiveBlock | null>(null)
 /** 空块（或还没量到块）时显示 `+`，其余显示 `T` + `⠿` */
-const showPlus = computed(() => activeBlock.value?.empty !== false)
+// activeBlock 为 null 表示当前块不可操作（如单元格内），手柄整个隐藏
+const showPlus = computed(() => activeBlock.value?.empty === true)
 
 /**
  * 手柄的悬停桥高度：等于当前块的高度。
@@ -288,6 +289,20 @@ function onNodeChange(payload: { node: unknown; pos: number }) {
     }
     const $pos = instance.state.doc.resolve(payload.pos)
     const parent = $pos.depth > 0 ? $pos.node($pos.depth - 1) : null
+    // 表格块（含单元格内段落被 nested rules 排除后回退的 table 候选）不显示
+    // DragHandle 块手柄（飞书同款）：表格的块级操作由表格浮层自己的左上角手柄
+    // （拖拽 grip / 标题行列 / 均分列宽菜单）承担，两套手柄叠在一起会互相遮挡
+    const typeName = pmNode.type.name
+    if (
+      typeName === 'table' ||
+      typeName === 'tableRow' ||
+      typeName === 'tableCell' ||
+      typeName === 'tableHeader' ||
+      (parent && (parent.type.name === 'tableCell' || parent.type.name === 'tableHeader'))
+    ) {
+      activeBlock.value = null
+      return
+    }
     activeBlock.value = {
       pos: payload.pos,
       size,
@@ -772,11 +787,25 @@ function updateActiveHeading() {
         <DragHandle
           v-if="editor"
           :editor="editor"
-          :nested="true"
+          :nested="{
+            defaultRules: true,
+            rules: [
+              {
+                id: 'noHandleInsideTableCell',
+                evaluate: ({ parent }) => {
+                  // 表格单元格里不显示块手柄（飞书同款）：单元格内的段落手柄
+                  // 会叠在表格浮层的行列条带 / 插入 + 上，视觉冲突且无法点击
+                  const name = parent?.type?.name
+                  return name === 'tableCell' || name === 'tableHeader' ? 1000 : 0
+                },
+              },
+            ],
+          }"
           :compute-position-config="{ strategy: 'absolute' }"
           :on-node-change="onNodeChange"
         >
           <div
+            v-if="activeBlock"
             class="block-handle"
             :class="{ 'is-empty': showPlus }"
             :style="{ '--block-h': `${handleBridgeHeight}px` }"
