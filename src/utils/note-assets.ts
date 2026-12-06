@@ -11,6 +11,7 @@
  */
 
 import { isWindows } from '@/platform'
+import { isNoteHtml, parseNoteHtml } from './note-format'
 
 /** 一条笔记内联资源（同一条 url 在正文里出现多次时只返回一条） */
 export interface NoteAsset {
@@ -277,9 +278,10 @@ function findAssetMatches(markdown: string): AssetMatch[] {
  * 解析正文里引用的加密资源。
  * 同一地址出现多次只返回一条（occurrences 记录次数），并保留第一次出现的位置。
  */
-export function parseNoteAssets(markdown: string): NoteAsset[] {
+export function parseNoteAssets(content: string): NoteAsset[] {
+  if (isNoteHtml(content)) return parseHtmlAssets(content)
   const assets = new Map<string, NoteAsset>()
-  for (const match of findAssetMatches(markdown)) {
+  for (const match of findAssetMatches(content)) {
     const parsed = parseNoteImageUrl(match.url)
     if (!parsed) continue
     const current = assets.get(match.url)
@@ -302,8 +304,57 @@ export function parseNoteAssets(markdown: string): NoteAsset[] {
   return Array.from(assets.values())
 }
 
-/** 展示用名称：优先 alt，其次按 id 生成 `资源-<id8>.<ext>` */
-export function noteAssetDisplayName(asset: NoteAsset): string {
+/**
+ * HTML 正文的图片清单：直接读 `img[src]`，属性里的 `&amp;` 由浏览器解码，
+ * 所以不需要再处理实体。代码块里的示例文本是转义过的字符串，不会命中。
+ */
+function parseHtmlAssets(content: string): NoteAsset[] {
+  const body = parseNoteHtml(content)
+  if (!body) return []
+  const assets = new Map<string, NoteAsset>()
+  body.querySelectorAll('img[src]').forEach((element) => {
+    const src = element.getAttribute('src') ?? ''
+    const parsed = parseNoteImageUrl(src)
+    if (!parsed) return
+    const existing = assets.get(src)
+    if (existing) {
+      existing.occurrences += 1
+      return
+    }
+    assets.set(src, {
+      raw: element.outerHTML,
+      url: src,
+      alt: element.getAttribute('alt') ?? '',
+      id: parsed.id,
+      ext: parsed.ext,
+      dir: parsed.dir,
+      // HTML 正文不走字符串偏移量替换，位置字段只为接口一致
+      start: -1,
+      end: -1,
+      occurrences: 1,
+    })
+  })
+  return Array.from(assets.values())
+}
+
+/** 在 HTML 正文里改写指定的图片节点，返回新正文；没有命中时原样返回 */
+function mutateHtmlAssets(
+  content: string,
+  url: string,
+  mutate: (image: Element) => void,
+): string {
+  const body = parseNoteHtml(content)
+  if (!body) return content
+  let changed = false
+  body.querySelectorAll('img[src]').forEach((element) => {
+    if (element.getAttribute('src') !== url) return
+    mutate(element)
+    changed = true
+  })
+  return changed ? body.innerHTML : content
+}
+
+/** 展示用名称：优先 alt，其次按 id 生成 `资源-<id8>.<ext>` */export function noteAssetDisplayName(asset: NoteAsset): string {
   const alt = asset.alt.trim()
   if (alt) return alt
   return `资源-${asset.id.slice(0, 8)}${asset.ext ? `.${asset.ext}` : ''}`
@@ -347,11 +398,26 @@ function replaceAssetOccurrences(
 
 /** 从正文里删掉该资源的全部引用，顺带收敛多余空行 */
 export function removeNoteAssetFromMarkdown(
-  markdown: string,
+  content: string,
   url: string,
 ): string {
-  const next = replaceAssetOccurrences(markdown, url, () => '')
-  if (next === markdown) return markdown
+  if (isNoteHtml(content)) {
+    return mutateHtmlAssets(content, url, (image) => {
+      const parent = image.parentElement
+      image.remove()
+      // 图片独占的段落一起删掉，避免留下空行堆积
+      if (
+        parent &&
+        parent.tagName === 'P' &&
+        parent.children.length === 0 &&
+        !(parent.textContent ?? '').trim()
+      ) {
+        parent.remove()
+      }
+    }).replace(/\n{3,}/g, '\n\n')
+  }
+  const next = replaceAssetOccurrences(content, url, () => '')
+  if (next === content) return content
   // 资源独占一行时移除后可能留下连续空行，收敛成最多一个空行
   return next.replace(/\n{3,}/g, '\n\n').replace(/[ \t]+\n/g, '\n')
 }
@@ -366,12 +432,17 @@ function escapeHtmlAttr(value: string): string {
 
 /** 重命名资源（改 alt 文本）；正文里同一地址的多个引用一起改 */
 export function renameNoteAssetInMarkdown(
-  markdown: string,
+  content: string,
   url: string,
   name: string,
 ): string {
   const alt = name.replace(/[\]\n\r]/g, ' ').trim()
-  return replaceAssetOccurrences(markdown, url, (match) => {
+  if (isNoteHtml(content)) {
+    return mutateHtmlAssets(content, url, (image) => {
+      image.setAttribute('alt', alt)
+    })
+  }
+  return replaceAssetOccurrences(content, url, (match) => {
     if (match.raw.startsWith('![')) {
       return `![${alt}](${match.url})`
     }
