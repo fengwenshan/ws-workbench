@@ -7,7 +7,7 @@ import {
   TableOutlined,
 } from '@ant-design/icons-vue'
 import type { Editor } from '@tiptap/vue-3'
-import { CellSelection, TableMap, updateColumnsOnResize } from '@tiptap/pm/tables'
+import { CellSelection, TableMap } from '@tiptap/pm/tables'
 import { TextSelection } from '@tiptap/pm/state'
 // prosemirror-tables 自带一份 prosemirror-model 类型，与 @tiptap/pm/model 的 Node 声明路径不同、
 // 类型不兼容（运行时是同一个对象）。列宽拖拽只读 attrs / firstChild，这里用宽松类型避免声明冲突。
@@ -81,8 +81,6 @@ const menu = ref<{ kind: MenuKind; left: number; top: number; headerRow: boolean
  *  source 'dot' = 鼠标直接悬停在小点上（wrapper 内蓝圆显示）；
  *  source 'edge' = 悬停单元格边缘联动（蓝圆显示在左条外的 is-edge 按钮，wrapper 蓝圆不显示） */
 const dotHover = ref<{ kind: 'col' | 'row'; index: number; source: 'dot' | 'edge' } | null>(null)
-/** 拖拽列宽时记录悬停边界，显示蓝竖线 */
-const dragLine = ref<number | null>(null)
 
 const visible = computed(() => hover.value !== null)
 
@@ -189,7 +187,6 @@ function hide() {
   hover.value = null
   menu.value = null
   dotHover.value = null
-  dragLine.value = null
   // 选中的列/行不随 hover 消失：飞书是点外部或 Esc 才清
 }
 
@@ -499,204 +496,13 @@ function leaveDot() {
   dotHover.value = null
 }
 
-// ========== 列宽拖拽 ==========
 
-/** 拖拽中的列宽调整状态 */
-interface ResizeDrag {
-  colIndex: number
-  startX: number
-  startWidth: number
-  cellMinWidth: number
-  tableNode: TablePMNode
-  /** 表格在文档中的起始位置，开拖时快照；mouseup 不能依赖悬停态（Esc 会清掉 hover） */
-  tableStart: number
-  tableEl: HTMLTableElement
-  colgroup: HTMLTableColElement
-}
-
-const resizeDrag = ref<ResizeDrag | null>(null)
-
-/**
- * 从表格节点读出各列宽度（数字数组）。
- * colwidth 存在第一行各单元格的 attrs 上（跨列时是数组），
- * 这里按 colspan 展开成「一列一个值」；没有显式宽度的列用 cellMinWidth 兜底。
- */
-function readColWidths(tableNode: TablePMNode, cellMinWidth: number): number[] {
-  const widths: number[] = []
-  const row = tableNode.firstChild
-  if (!row) return widths
-  for (let i = 0; i < row.childCount; i += 1) {
-    const cell = row.child(i)
-    const { colspan, colwidth } = cell.attrs
-    for (let j = 0; j < colspan; j += 1) {
-      widths.push((colwidth && colwidth[j]) || cellMinWidth)
-    }
-  }
-  return widths
-}
-
-/** 开始拖某条列边界：guideIndex 是 colBounds 序号（1..cols = 第 1..cols 条右边界） */
-/** 列宽拖拽：按下时先记录起点，鼠标移动超过 3px 才真正开始拖（转 prevent 阻止
- *  PM 选区）；未超过就松开 = 一次点击，光标已由 PM 自己定位到边界旁的文本上 */
-function startColResize(guideIndex: number, event: MouseEvent) {
-  const editor = props.editor
-  const current = hover.value
-  if (!editor || !current) return
-  const found = findTableNode(current.geom.cellPos)
-  if (!found) return
-  const tableEl = current.geom.el
-  const colgroup = tableEl.querySelector('colgroup')
-  if (!colgroup) return
-
-  const cellMinWidth = 100
-  const widths = readColWidths(found.node, cellMinWidth)
-  // guideIndex 是 colBounds 序号（1..cols），列序号要减 1
-  const colIndex = Math.max(0, Math.min(guideIndex - 1, widths.length - 1))
-  const startWidth = widths[colIndex] ?? cellMinWidth
-
-  pendingColResize.value = {
-    guideIndex,
-    colIndex,
-    startX: event.clientX,
-    startY: event.clientY,
-    tableNode: found.node,
-    tableStart: found.start,
-    tableEl,
-    colgroup: colgroup as HTMLTableColElement,
-    cellMinWidth,
-    startWidth,
-  }
-}
-
-/** 待拖拽状态：mousedown 已按下但未超过拖动阈值 */
-const pendingColResize = ref<{ guideIndex: number; colIndex: number; startX: number; startY: number; tableNode: TablePMNode; tableStart: number; tableEl: HTMLTableElement; colgroup: HTMLTableColElement; cellMinWidth: number; startWidth: number } | null>(null)
-
-function onMouseMovePending(event: MouseEvent) {
-  const pending = pendingColResize.value
-  if (!pending || resizeDrag.value) return
-  const dx = Math.abs(event.clientX - pending.startX)
-  const dy = Math.abs(event.clientY - pending.startY)
-  if (dx < 3 && dy < 3) return
-  // 超过阈值：转入真正的列宽拖拽
-  pendingColResize.value = null
-  resizeDrag.value = {
-    colIndex: pending.colIndex,
-    startX: pending.startX,
-    startWidth: pending.startWidth,
-    cellMinWidth: pending.cellMinWidth,
-    tableNode: pending.tableNode,
-    tableStart: pending.tableStart,
-    tableEl: pending.tableEl,
-    colgroup: pending.colgroup,
-  }
-  dragLine.value = pending.guideIndex
-  // 拖拽开始后要阻止 PM 的文本选区跟随
-  event.preventDefault()
-}
-
-/**
- * guide 上的一次「点击」（按下未拖动）：把光标定位到【左侧格】内容末尾
- * （飞书同款：点列边界 = 光标进左格）。拖拽转入后 pending 已清空，这里直接跳过；
- * 不用 posAtCoords——边界线上的坐标常解析到表格外段落，直接用 TableMap 定位更稳。
- */
-function locateCursorAfterGuideClick(guideIndex: number, event: MouseEvent) {
-  if (pendingColResize.value) return
-  const editor = props.editor
-  if (!editor) return
-  const current = hover.value
-  if (!current) return
-  const found = findTableNode(current.geom.cellPos)
-  if (!found) return
-  const map = TableMap.get(found.node)
-  // guideIndex 是 colBounds 序号（1..cols），点击第 i 条右边界 = 光标进第 i-1 列
-  const col = Math.min(guideIndex - 1, map.width - 1)
-  const cellPos = found.start + map.map[col]
-  editor.chain().setTextSelection(cellPos + 1).focus().run()
-}
-
-function moveColResize(event: MouseEvent) {
-  const drag = resizeDrag.value
-  if (!drag) return
-  const editor = props.editor
-  if (!editor) return
-  const delta = event.clientX - drag.startX
-  const width = Math.max(drag.cellMinWidth, drag.startWidth + delta)
-  // 实时预览：只改 colgroup / table 宽度，不写文档（等 mouseup 再落盘）
-  updateColumnsOnResize(drag.tableNode, drag.colgroup, drag.tableEl, drag.cellMinWidth, drag.colIndex, width)
-}
-
-/**
- * 结束拖拽：把最终列宽写入该列所有单元格的 colwidth（含 colspan 处理），刷新后宽度仍在。
- */
-function endColResize() {
-  const drag = resizeDrag.value
-  dragLine.value = null
-  // 未转入拖拽的「点击」：清掉 pending，并把光标定位到点击处
-  // （guide 不在 PM DOM 内，PM 收不到这次 mousedown，得手动定位）
-  const pending = pendingColResize.value
-  pendingColResize.value = null
-  if (!drag && pending) {
-    const editor = props.editor
-    if (editor) {
-      // 边界线上 posAtCoords 可能返回 null（该点不落在任何 td 矩形内），
-      // 先试原坐标，再试左右各 2px；guide 的 click 兜底在 locateCursorAfterGuideClick
-      let coords = editor.view.posAtCoords({ left: pending.startX, top: pending.startY })
-      if (!coords) coords = editor.view.posAtCoords({ left: pending.startX - 2, top: pending.startY })
-      if (!coords) coords = editor.view.posAtCoords({ left: pending.startX + 2, top: pending.startY })
-      if (coords) {
-        editor.commands.setTextSelection(coords.pos)
-        editor.commands.focus()
-      }
-    }
-    return
-  }
-  if (!drag) return
-  resizeDrag.value = null
-  const editor = props.editor
-  if (!editor) return
-
-  const { tableNode, colIndex, tableStart } = drag
-  const map = TableMap.get(tableNode)
-  const width = computeFinalWidth(drag)
-
-  const tr = editor.state.tr
-
-  for (let row = 0; row < map.height; row += 1) {
-    const mapIndex = row * map.width + colIndex
-    // 跳过因 rowspan 而与上一行是同一单元格的情况
-    if (row && map.map[mapIndex] === map.map[mapIndex - map.width]) continue
-    const pos = map.map[mapIndex]
-    const cellNode = tableNode.nodeAt(pos)
-    if (!cellNode) continue
-    const attrs = cellNode.attrs
-    const index = attrs.colspan === 1 ? 0 : colIndex - map.colCount(pos)
-    if (attrs.colwidth && attrs.colwidth[index] === width) continue
-    const colwidth = attrs.colwidth ? attrs.colwidth.slice() : new Array(attrs.colspan).fill(0)
-    colwidth[index] = width
-    tr.setNodeMarkup(tableStart + pos, null, { ...attrs, colwidth })
-  }
-
-  if (tr.docChanged) editor.view.dispatch(tr)
-  requestAnimationFrame(() => refresh())
-}
-
-function computeFinalWidth(drag: ResizeDrag): number {
-  // 结束位置从最后一次 mousemove 后的 colgroup 实际宽度读，最稳
-  const col = drag.colgroup.querySelectorAll('col')[drag.colIndex] as HTMLElement | undefined
-  if (col) {
-    const w = parseFloat(col.style.width || '')
-    if (w > 0) return w
-  }
-  return drag.startWidth
-}
 
 // ========== 事件分发 ==========
 
 function onMouseMove(event: MouseEvent) {
   const editor = props.editor
   if (!editor) return
-  // 拖列宽时冻结常规逻辑（鼠标可能拖出表格范围）
-  if (resizeDrag.value) return
   const target = event.target
   if (!(target instanceof Element)) return
   // 鼠标移到浮层自己的元素（手柄 / 菜单 / 小点 / 工具栏）上时保持现状
@@ -872,9 +678,6 @@ watch(
 onMounted(() => {
   document.addEventListener('mousemove', onMouseMove, true)
   document.addEventListener('mousedown', onDocumentMouseDown, true)
-  document.addEventListener('mousemove', onMouseMovePending, true)
-  document.addEventListener('mousemove', moveColResize)
-  document.addEventListener('mouseup', endColResize)
   document.addEventListener('keydown', onKeydown)
   document.addEventListener('scroll', onDocScroll, true)
 })
@@ -882,9 +685,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('mousemove', onMouseMove, true)
   document.removeEventListener('mousedown', onDocumentMouseDown, true)
-  document.removeEventListener('mousemove', onMouseMovePending, true)
-  document.removeEventListener('mousemove', moveColResize)
-  document.removeEventListener('mouseup', endColResize)
   document.removeEventListener('keydown', onKeydown)
   document.removeEventListener('scroll', onDocScroll, true)
 })
@@ -918,20 +718,14 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <!-- 列宽拖拽热区：除最左边界外每条列边界一条（飞书：最左不可拖）。
-           mousedown 不 prevent——点击（未拖动）时让 PM 正常把光标定位到边界旁的
-           文本上，只有真正拖动超过 3px 才转入列宽拖拽 -->
+      <!-- 列宽拖拽走官方 columnResizing 插件（原生 handle + resize-cursor 光标），
+           浮层不再渲染自己的拖拽热区。这里保留一个【视觉提示条】：悬停列边界
+           附近时显示品牌蓝竖线，提示用户此处可拖（实际拖拽由原生 handle 接管） -->
       <div
         v-for="(bound, i) in hover.geom.colBounds.slice(1)"
         :key="`cr-${i}`"
-        class="col-resize-guide"
-        :class="{ 'is-dragging': resizeDrag && resizeDrag.colIndex === i }"
+        class="col-boundary-hint"
         :style="{ left: `${bound}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }"
-        title="拖动调整列宽"
-        @mouseenter="dragLine = i + 1"
-        @mouseleave="dragLine = null"
-        @mousedown="startColResize(i + 1, $event)"
-        @click.stop="locateCursorAfterGuideClick(i + 1, $event)"
       />
 
       <!-- 左上角表格手柄 + 加行按钮（left clamp 防被滚动容器左缘裁剪） -->
@@ -988,8 +782,6 @@ onBeforeUnmount(() => {
       <div v-if="dotHover && dotHover.kind === 'col'" class="preview-line preview-line--col" :style="{ left: `${clampLeft(hover.geom.colBounds[dotHover.index])}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }" />
       <div v-if="dotHover && dotHover.kind === 'row'" class="preview-line preview-line--row" :style="{ top: `${hover.geom.rowBounds[dotHover.index]}px`, left: `${clampLeft(hover.geom.left)}px`, width: `${Math.max(0, hover.geom.width - Math.max(0, 2 - hover.geom.left))}px` }" />
 
-      <!-- 拖列宽时的蓝竖线 -->
-      <div v-if="dragLine !== null && !resizeDrag" class="preview-line preview-line--col" :style="{ left: `${hover.geom.colBounds[dragLine]}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }" />
 
       <!-- 选中列 / 行的蓝底 -->
       <div v-if="selection" class="selection-rect" :style="{ left: `${selection.rect.left}px`, top: `${selection.rect.top}px`, width: `${selection.rect.width}px`, height: `${selection.rect.height}px` }" />
@@ -1266,29 +1058,15 @@ onBeforeUnmount(() => {
   background: var(--border-color);
 }
 
-/* 列宽拖拽热区：14px 透明命中区，悬停显示 2px 蓝竖线 */
-.col-resize-guide {
+/* 列边界视觉提示条：悬停浮层时在列边界处显示 2px 浅蓝竖线（非交互，纯提示）。
+   实际列宽拖拽由官方 columnResizing 插件的把手（5px、单元格右缘）接管 */
+.col-boundary-hint {
   position: absolute;
-  width: 14px;
-  margin-left: -7px;
-  cursor: col-resize;
-  z-index: 2;
-}
-.col-resize-guide::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
   width: 2px;
   margin-left: -1px;
   background: var(--primary);
-  opacity: 0;
-  transition: opacity 0.12s;
-}
-.col-resize-guide:hover::after,
-.col-resize-guide.is-dragging::after {
-  opacity: 0.9;
+  opacity: 0.35;
+  pointer-events: none;
 }
 
 /* 手柄菜单 */
