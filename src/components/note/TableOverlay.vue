@@ -8,7 +8,8 @@ import {
 } from '@ant-design/icons-vue'
 import type { Editor } from '@tiptap/vue-3'
 import { CellSelection, TableMap } from '@tiptap/pm/tables'
-import { TextSelection } from '@tiptap/pm/state'
+import { NodeSelection, TextSelection } from '@tiptap/pm/state'
+import { DOMSerializer } from '@tiptap/pm/model'
 // prosemirror-tables 自带一份 prosemirror-model 类型，与 @tiptap/pm/model 的 Node 声明路径不同、
 // 类型不兼容（运行时是同一个对象）。列宽拖拽只读 attrs / firstChild，这里用宽松类型避免声明冲突。
 type TablePMNode = any
@@ -311,6 +312,120 @@ function openTableMenu(event: MouseEvent) {
 
 function closeMenu() {
   menu.value = null
+}
+
+// ========== 整表拖动 ==========
+/**
+ * 左上角手柄支持按住整表拖动（对齐飞书），复用 ProseMirror 原生 drop 流程：
+ * dragstart 时把表格 slice + NodeSelection 交给 `view.dragging`，落点删除原位、
+ * 插入表格、重新选中的全套逻辑由 PM 的 handleDrop 完成（与块手柄拖拽一致）。
+ *
+ * 手柄 DOM 在 `editor.view.dom` 之外，PM 的原生 dragstart 处理器不会接管这个事件，
+ * 所以必须自己构造 `view.dragging`——这也是 Tiptap 官方 DragHandle 的做法。
+ * `node` 传 NodeSelection：drop 时 `node.replace(tr)` 才会删除原位（只给 slice 会
+ * 走 `tr.deleteSelection()`，删的是拖动前设置的选区而非表格本身）。
+ */
+function onHandleDragStart(event: DragEvent) {
+  const editor = props.editor
+  const current = hover.value
+  if (!editor || !current || !event.dataTransfer) return
+  const found = findTableNode(current.geom.cellPos)
+  if (!found) return
+
+  const from = found.start - 1
+  const to = from + found.node.nodeSize
+  const slice = editor.state.doc.slice(from, to)
+  const selection = NodeSelection.create(editor.state.doc, from)
+  // 拖影 / 淡化都用源表 DOM：drop（移动）会重建 DOM，清理闭包直接持有该元素
+  const tableEl = current.geom.el
+
+  // 全表选中（与点击手柄一致），drop 后表格保持选中状态
+  editor.view.dispatch(editor.state.tr.setSelection(selection))
+  // 源表淡出（placeholder 语义）
+  tableEl.classList.add('is-dragging')
+
+  // 拖影：克隆表格 DOM 放视口外，setDragImage 用它，松手/落点后清理。
+  // 列宽由 colgroup 决定，克隆体需要同样的宽度才不挤变形
+  const ghost = document.createElement('div')
+  ghost.className = 'table-drag-ghost'
+  const ghostTable = tableEl.cloneNode(true) as HTMLTableElement
+  ghostTable.style.width = `${tableEl.getBoundingClientRect().width}px`
+  ghost.appendChild(ghostTable)
+  document.body.appendChild(ghost)
+  try {
+    event.dataTransfer.setDragImage(ghost, 20, 12)
+  } catch {
+    // 部分平台不支持自定义拖影，退回系统默认
+  }
+  // 部分 WebView 在 dataTransfer 全空时会取消拖拽，塞一条无害文本保底；
+  // PM 的 drop 处理优先读 view.dragging.slice，这条内容不会被真正使用
+  event.dataTransfer.setData('text/plain', ' ')
+  // PM 用 Alt（Windows 为 Ctrl）区分复制；不按就是移动（slice + move 一起给）
+  const copyModifier = navigator.platform.includes('Mac') ? event.altKey : event.ctrlKey
+  const dragging = {
+    slice,
+    move: !copyModifier,
+    node: selection,
+  } as typeof editor.view.dragging
+  editor.view.dragging = dragging
+  event.dataTransfer.effectAllowed = copyModifier ? 'copy' : 'move'
+
+  // drop / dragend 的清理兜底：drop 落在编辑器内时由 PM 自己消费（handleDrop
+  // 用 view.dragging 完成移动并在 finally 里清掉 dragging），这里不能提前清——
+  // 否则 PM 拿不到拖拽数据，会退回「解析剪贴板文本」导致拖动无效。
+  // PM 消费完之后的残余（拖影 / 监听器）用 setTimeout(0) 延后一拍再摘：
+  // 那时 dragging 已被 PM 置空，cleanup 的守卫不成立，不会动文档选区。
+  // 拖拽被取消（Esc / dragend 无 drop）或落在编辑器外则立刻清理：PM 的清理
+  // 只挂在 view.dom 上（手柄不在其中），不清会残留全表 NodeSelection，
+  // 接下来按 Delete / Backspace 会把整张表删掉
+  let done = false
+  const cleanup = () => {
+    if (done) return
+    done = true
+    ghost.remove()
+    tableEl.classList.remove('is-dragging')
+    const state = editor.view.state
+    // 情况一：拖拽没被 PM 消费（Esc 取消 / 落在编辑器外）——清掉 dragging 并复位选区
+    if (editor.view.dragging === dragging) {
+      editor.view.dragging = null
+      try {
+        const tr = state.tr.setSelection(TextSelection.near(state.doc.resolve(from), 1))
+        editor.view.dispatch(tr)
+      } catch {
+        // 文档已变化导致原位失效时保持现状，仅清拖拽态
+      }
+    } else {
+      // 情况二：PM 已消费 drop。若全表选区还停在原位（拖回表格自身的 no-op），
+      // 收拢成普通光标——残留 NodeSelection 时按 Delete 会误删整表；
+      // 真正移动过的表格选区在新位置（≠ from），不受影响
+      const sel = state.selection
+      if (sel instanceof NodeSelection && sel.from === from) {
+        try {
+          const tr = state.tr.setSelection(TextSelection.near(state.doc.resolve(from), 1))
+          editor.view.dispatch(tr)
+        } catch {
+          // 同上，原位失效时保持现状
+        }
+      }
+    }
+    document.removeEventListener('dragend', cleanup, true)
+    document.removeEventListener('drop', onDocDrop, true)
+  }
+  const onDocDrop = (e: DragEvent) => {
+    // 落点在编辑器内 → PM 同步消费，延后一拍只清残余
+    if (e.target instanceof Node && editor.view.dom.contains(e.target)) {
+      window.setTimeout(cleanup, 0)
+      return
+    }
+    cleanup()
+  }
+  document.addEventListener('dragend', cleanup, true)
+  document.addEventListener('drop', onDocDrop, true)
+}
+
+/** 拖动经过时把源表格淡出（placeholder 语义），松手恢复（兜底，主清理在 dragstart 闭包） */
+function onHandleDragEnd() {
+  document.querySelectorAll('.note-prose .is-dragging').forEach((el) => el.classList.remove('is-dragging'))
 }
 
 /** 首行每个格子都是 tableHeader 才算「标题行」开着 */
@@ -728,8 +843,18 @@ onBeforeUnmount(() => {
         :style="{ left: `${bound}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }"
       />
 
-      <!-- 左上角表格手柄 + 加行按钮（left clamp 防被滚动容器左缘裁剪） -->
-      <button type="button" class="table-handle" :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 34}px` }" title="表格操作" @click="openTableMenu($event)">
+      <!-- 左上角表格手柄 + 加行按钮（left clamp 防被滚动容器左缘裁剪）：
+           手柄可按住整表拖动（draggable + dragstart 构造 PM 拖拽数据），点击弹菜单 -->
+      <button
+        type="button"
+        class="table-handle"
+        :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 34}px` }"
+        title="表格操作（按住拖动整表）"
+        draggable="true"
+        @dragstart="onHandleDragStart"
+        @dragend="onHandleDragEnd"
+        @click="openTableMenu($event)"
+      >
         <span class="table-handle__icon"><TableOutlined /></span>
         <span class="table-handle__grip" aria-hidden="true">⋮⋮</span>
       </button>
@@ -875,11 +1000,19 @@ onBeforeUnmount(() => {
   background: var(--bg-primary);
   border: 1px solid var(--border-color);
   border-radius: 6px;
-  cursor: pointer;
+  cursor: grab;
   color: var(--primary);
 }
 .table-handle:hover {
   background: var(--bg-hover);
+}
+/* 按住手柄拖动整表时的抓取光标（gragend 后回到 pointer） */
+.table-handle:active {
+  cursor: grabbing;
+}
+/* 拖动中的源表格整体淡出，作为「从这里拿走」的占位提示（drop 移动会重建 DOM） */
+.note-prose table.is-dragging {
+  opacity: 0.35;
 }
 .table-handle__icon {
   display: inline-flex;
@@ -1131,5 +1264,28 @@ onBeforeUnmount(() => {
   height: 1px;
   margin: 4px 6px;
   background: var(--border-color);
+}
+</style>
+
+<style>
+/* 整表拖动跟手卡片：setDragImage 的对象画在视口外，白底 + 圆角 + 阴影，
+   与块手柄拖拽的 .block-drag-ghost 一致；克隆 DOM 不在 scoped 作用域，放全局 */
+.table-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: -3000px;
+  background: var(--bg-elevated);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+  pointer-events: none;
+}
+.table-drag-ghost table {
+  border-collapse: collapse;
+}
+.table-drag-ghost th,
+.table-drag-ghost td {
+  min-width: 64px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color);
 }
 </style>
