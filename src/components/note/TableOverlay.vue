@@ -632,6 +632,49 @@ function onMouseMove(event: MouseEvent) {
       else selection.value = null
     }
   }
+  // 悬停单元格边缘联动插入提示（对齐飞书）：鼠标贴近单元格左缘时该行边界的
+  // 插入行 + 变蓝显示，贴近顶缘时该列边界的插入列 + 变蓝显示，不用精确对准小点
+  updateEdgeHint(event, cell)
+}
+
+/** 单元格内边缘检测：左缘 1/3 区域 → 行插入提示；顶缘 1/3 区域 → 列插入提示 */
+function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
+  const current = hover.value
+  if (!current) return
+  const cellRect = cell.getBoundingClientRect()
+  const relX = event.clientX - cellRect.left
+  const relY = event.clientY - cellRect.top
+  // 只在换行/换列时才写状态，避免 mousemove 高频写 ref
+  let next: { kind: 'col' | 'row'; index: number } | null = null
+  if (relY <= cellRect.height / 3) {
+    // 顶缘：找鼠标所在的列（左缘距哪条列边界最近）
+    const geom = current.geom
+    let colIdx = 0
+    for (let i = 0; i < geom.colBounds.length - 1; i += 1) {
+      if (event.clientX >= geom.colBounds[i] && event.clientX < geom.colBounds[i + 1]) {
+        colIdx = i
+        break
+      }
+    }
+    // 顶缘提示显示在该列左边界处（贴近鼠标所在格的左缘）
+    next = { kind: 'col', index: colIdx }
+  } else if (relX <= cellRect.width / 3) {
+    // 左缘：行插入提示显示在该行下边界处
+    const geom = current.geom
+    const cellRectTop = cellRect.top
+    let rowIdx = 0
+    for (let i = 0; i < geom.rowBounds.length - 1; i += 1) {
+      if (cellRectTop >= geom.rowBounds[i] && cellRectTop < geom.rowBounds[i + 1]) {
+        rowIdx = i
+        break
+      }
+    }
+    next = { kind: 'row', index: rowIdx }
+  }
+  const cur = dotHover.value
+  if (next?.kind !== cur?.kind || next?.index !== cur?.index) {
+    dotHover.value = next
+  }
 }
 
 function onDocumentMouseDown(event: MouseEvent) {
@@ -752,13 +795,14 @@ onBeforeUnmount(() => {
       <button type="button" class="table-plus" :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 6}px` }" title="在下方插入行" @click="run('appendRow')">+</button>
 
       <!-- 边界小点：列边界（含最左与最右）。悬停态托管在定位 wrapper 上，
-           灰点 / 蓝圆 + / tooltip 都在 wrapper 内，进出不会因元素挂载卸载而抖动 -->
+           灰点 / 蓝圆 + / tooltip 都在 wrapper 内，进出不会因元素挂载卸载而抖动；
+           悬停单元格顶缘 / 左缘时由 updateEdgeHint 联动同一状态，+ 直接变蓝显示 -->
       <template v-for="(bound, i) in hover.geom.colBounds" :key="`cd-${i}`">
         <div
           class="dot dot--col"
           :class="{ 'is-hover': dotHover?.kind === 'col' && dotHover.index === i }"
           :style="{ left: `${clampLeft(bound)}px`, top: `${hover.geom.top - 16}px` }"
-          title="在此边界左侧插入列"
+          :title="dotHover?.kind === 'col' && dotHover.index === i ? undefined : '在此边界左侧插入列'"
           @mouseenter="hoverDot('col', i)"
           @mouseleave="leaveDot"
         >
@@ -772,7 +816,7 @@ onBeforeUnmount(() => {
           class="dot dot--row"
           :class="{ 'is-hover': dotHover?.kind === 'row' && dotHover.index === i }"
           :style="{ left: `${clampLeft(hover.geom.left - 16)}px`, top: `${bound}px` }"
-          title="在此边界上方插入行"
+          :title="dotHover?.kind === 'row' && dotHover.index === i ? undefined : '在此边界上方插入行'"
           @mouseenter="hoverDot('row', i)"
           @mouseleave="leaveDot"
         >
@@ -780,6 +824,17 @@ onBeforeUnmount(() => {
           <div class="dot-tooltip" :style="dotTooltipStyle('row', i)">插入行</div>
         </div>
       </template>
+
+      <!-- 悬停单元格左缘时的行插入 + 联动：蓝圆显示在该行下边界的左条上（左条上层，
+           解决飞书式「+被条带挡住」），预览线横贯整行 -->
+      <button
+        v-if="dotHover && dotHover.kind === 'row'"
+        type="button"
+        class="dot-plus is-edge"
+        :style="{ left: `${clampLeft(hover.geom.left - 10)}px`, top: `${hover.geom.rowBounds[dotHover.index]}px` }"
+        title="在此边界上方插入行"
+        @click="insertAtDot('row', dotHover.index)"
+      >+</button>
 
       <!-- 小点悬停的插入预览线（wrapper 外渲染，pointer-events: none 不干扰悬停；left clamp 防裁剪） -->
       <div v-if="dotHover && dotHover.kind === 'col'" class="preview-line preview-line--col" :style="{ left: `${clampLeft(hover.geom.colBounds[dotHover.index])}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }" />
@@ -994,6 +1049,14 @@ onBeforeUnmount(() => {
 }
 .dot.is-hover .dot-tooltip {
   display: block;
+}
+
+/* 悬停单元格左缘时的行插入 + 联动按钮：显示在左条上层，与 wrapper 内的蓝圆同款 */
+.dot-plus.is-edge {
+  z-index: 5;
+  margin: -10px 0 0 -10px;
+  display: flex;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.18);
 }
 
 /* 选中列 / 行的蓝底（盖在单元格上方，不挡文字点击） */
