@@ -200,13 +200,12 @@ function findTableNode(cellPos: number): { node: TablePMNode; start: number } | 
   return null
 }
 
-/** 选中第 col 列 / 第 row 行：起止格的文档位置 + 覆盖矩形 */
-function selectBand(kind: 'col' | 'row', index: number) {
+/** 第 col 列 / 第 row 行的 CellSelection 起止格（文档位置）；找不到所属表格返回 null */
+function bandCellRange(kind: 'col' | 'row', index: number, cellPos: number): { anchor: number; head: number } | null {
   const editor = props.editor
-  const current = hover.value
-  if (!editor || !current) return
-  const found = findTableNode(current.geom.cellPos)
-  if (!found) return
+  if (!editor) return null
+  const found = findTableNode(cellPos)
+  if (!found) return null
   const map = TableMap.get(found.node)
 
   let anchorIdx: number
@@ -220,9 +219,17 @@ function selectBand(kind: 'col' | 'row', index: number) {
     anchorIdx = row * map.width // 该行第一列
     headIdx = row * map.width + map.width - 1 // 该行最后一列
   }
-  const anchor = found.start + map.map[anchorIdx]
-  const head = found.start + map.map[headIdx]
-  editor.view.dispatch(editor.state.tr.setSelection(CellSelection.create(editor.state.doc, anchor, head)))
+  return { anchor: found.start + map.map[anchorIdx], head: found.start + map.map[headIdx] }
+}
+
+/** 选中第 col 列 / 第 row 行：起止格的文档位置 + 覆盖矩形 */
+function selectBand(kind: 'col' | 'row', index: number) {
+  const editor = props.editor
+  const current = hover.value
+  if (!editor || !current) return
+  const range = bandCellRange(kind, index, current.geom.cellPos)
+  if (!range) return
+  editor.view.dispatch(editor.state.tr.setSelection(CellSelection.create(editor.state.doc, range.anchor, range.head)))
 
   const geom = current.geom
   const rect =
@@ -315,7 +322,18 @@ function run(action: Action) {
   const editor = props.editor
   const current = hover.value
   if (!editor || !current) return
-  const chain = editor.chain().focus().setTextSelection(current.geom.cellPos)
+  // 有列 / 行选中时，先恢复对应的 CellSelection，再构造命令链：
+  // 否则下面的 setTextSelection(cellPos) 会把它覆盖成悬停格所在行列，删错目标。
+  if (selection.value) {
+    const range = bandCellRange(selection.value.kind, selection.value.index, current.geom.cellPos)
+    if (range) {
+      editor.view.dispatch(editor.state.tr.setSelection(CellSelection.create(editor.state.doc, range.anchor, range.head)))
+    }
+  }
+  // 先 dispatch 再 chain()，命令链才能拿到恢复选中后的新 state
+  const chain = selection.value
+    ? editor.chain().focus()
+    : editor.chain().focus().setTextSelection(current.geom.cellPos)
   switch (action) {
     case 'headerRow':
       chain.toggleHeaderRow().run()
@@ -585,8 +603,10 @@ function onMouseMove(event: MouseEvent) {
     hide()
     return
   }
-  // 换了表格才整体重算；同一表格内只需保证 geom 还在
+  // 换了表格才整体重算；同一表格内只需保证 geom 还在。
+  // 换表时旧表格的列 / 行选中对新表已无意义，先清掉再重建悬停
   if (!hover.value || hover.value.geom.el !== cell.closest('table')) {
+    clearSelection()
     showForCell(cell)
   }
 }
@@ -647,8 +667,8 @@ onBeforeUnmount(() => {
 <template>
   <div v-if="editor" ref="rootRef" class="table-overlay">
     <template v-if="visible && hover">
-      <!-- 顶条：按列分段 -->
-      <div class="band band--col">
+      <!-- 顶条：按列分段（容器钉在表格顶上方 10px，分段按钮 left 已是 container 坐标） -->
+      <div class="band band--col" :style="{ top: `${hover.geom.top - 10}px` }">
         <button
           v-for="(bound, i) in hover.geom.colBounds.slice(0, -1)"
           :key="`col-${i}`"
@@ -659,8 +679,8 @@ onBeforeUnmount(() => {
           @click="selectBand('col', i)"
         />
       </div>
-      <!-- 左条：按行分段 -->
-      <div class="band band--row">
+      <!-- 左条：按行分段（容器钉在表格左方 10px，分段按钮 top 已是 container 坐标） -->
+      <div class="band band--row" :style="{ left: `${hover.geom.left - 10}px` }">
         <button
           v-for="(bound, i) in hover.geom.rowBounds.slice(0, -1)"
           :key="`row-${i}`"
@@ -686,18 +706,18 @@ onBeforeUnmount(() => {
       />
 
       <!-- 左上角表格手柄 + 加行按钮 -->
-      <button type="button" class="table-handle" title="表格操作" @click="openTableMenu($event)">
+      <button type="button" class="table-handle" :style="{ left: `${hover.geom.left - 50}px`, top: `${hover.geom.top - 34}px` }" title="表格操作" @click="openTableMenu($event)">
         <span class="table-handle__icon"><TableOutlined /></span>
         <span class="table-handle__grip" aria-hidden="true">⋮⋮</span>
       </button>
-      <button type="button" class="table-plus" title="在下方插入行" @click="run('appendRow')">+</button>
+      <button type="button" class="table-plus" :style="{ left: `${hover.geom.left - 50}px`, top: `${hover.geom.top - 6}px` }" title="在下方插入行" @click="run('appendRow')">+</button>
 
       <!-- 边界小点：列边界（含最左与最右） -->
       <template v-for="(bound, i) in hover.geom.colBounds" :key="`cd-${i}`">
         <button
           type="button"
           class="dot dot--col"
-          :style="{ left: `${bound}px`, top: `${hover.geom.top - 15}px` }"
+          :style="{ left: `${bound}px`, top: `${hover.geom.top - 16}px` }"
           @mouseenter="hoverDot('col', i, $event)"
           @mouseleave="leaveDot"
           @click="insertAtDot('col', i)"
@@ -708,7 +728,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="dot dot--row"
-          :style="{ left: `${hover.geom.left - 15}px`, top: `${bound}px` }"
+          :style="{ left: `${hover.geom.left - 16}px`, top: `${bound}px` }"
           @mouseenter="hoverDot('row', i, $event)"
           @mouseleave="leaveDot"
           @click="insertAtDot('row', i)"
@@ -739,7 +759,7 @@ onBeforeUnmount(() => {
       <div v-if="selection" class="selection-rect" :style="{ left: `${selection.rect.left}px`, top: `${selection.rect.top}px`, width: `${selection.rect.width}px`, height: `${selection.rect.height}px` }" />
 
       <!-- 选中后的浮动工具栏 -->
-      <div v-if="selection" class="sel-toolbar" :style="{ left: `${selection.rect.left + selection.rect.width / 2}px`, top: `${hover.geom.top - 46}px` }" @mousedown.prevent>
+      <div v-if="selection" class="sel-toolbar" :style="{ left: `${selection.rect.left + selection.rect.width / 2}px`, top: `${hover.geom.top - 48}px` }" @mousedown.prevent>
         <button type="button" class="sel-toolbar__item" title="左对齐" @click="run('alignLeft')">L</button>
         <button type="button" class="sel-toolbar__item" title="居中" @click="run('alignCenter')">C</button>
         <button type="button" class="sel-toolbar__item" title="右对齐" @click="run('alignRight')">R</button>
@@ -787,12 +807,10 @@ onBeforeUnmount(() => {
 }
 .band--col {
   left: 0;
-  top: 0;
   height: 10px;
 }
 .band--row {
   top: 0;
-  left: 0;
   width: 10px;
 }
 .band__seg {
@@ -800,7 +818,6 @@ onBeforeUnmount(() => {
   padding: 0;
   background: var(--bg-hover);
   border: none;
-  border-radius: 2px;
   cursor: pointer;
   transition: background-color 0.12s;
 }
@@ -916,7 +933,6 @@ onBeforeUnmount(() => {
 .preview-line {
   position: absolute;
   background: var(--primary);
-  border-radius: 1px;
   pointer-events: none;
 }
 .preview-line--col {
