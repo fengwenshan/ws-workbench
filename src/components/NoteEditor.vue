@@ -34,6 +34,14 @@ const props = defineProps<{
   note: string
   /** 设置里配置的全局上传目录（null 表示 App 私有目录） */
   defaultUploadDir: string | null
+  /**
+   * 图片上传处理器（可选）：默认走 Tauri 加密上传链路；
+   * 网页 demo 等无 Tauri 环境传入浏览器实现（本地 objectURL / 自有服务），
+   * 返回可直接用于 <img src> 的地址数组。
+   */
+  uploadImages?: (files: File[]) => Promise<string[]>
+  /** 显示底部状态条（字数 / 已保存）；纯白版 demo 等极简场景关闭 */
+  showStatus?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -712,20 +720,34 @@ async function insertImages(files: File[], position: number | null = null) {
     return
   }
 
-  const result = await uploadNoteImages(images, props.defaultUploadDir)
-  if (destroyed || !editor.value || editor.value.isDestroyed) return
-  if (result.errors.length > 0) {
-    for (const message of result.errors) emit('log', 'error', `图片上传失败: ${message}`)
+  // 网页环境（demo 等）传入 uploadImages 时走浏览器实现，不走 Tauri 加密上传
+  const urls: string[] = []
+  const errors: string[] = []
+  if (props.uploadImages) {
+    try {
+      const local = await props.uploadImages(images)
+      urls.push(...local)
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error))
+    }
+  } else {
+    const result = await uploadNoteImages(images, props.defaultUploadDir)
+    urls.push(...result.urls)
+    errors.push(...result.errors)
+    if (result.failed > 0) emit('log', 'warn', `有 ${result.failed} 张图片上传失败`)
   }
-  if (result.urls.length === 0) return
+  if (destroyed || !editor.value || editor.value.isDestroyed) return
+  if (errors.length > 0) {
+    for (const message of errors) emit('log', 'error', `图片上传失败: ${message}`)
+  }
+  if (urls.length === 0) return
 
   const chain = editor.value.chain().focus()
   if (position != null) chain.setTextSelection(position)
-  for (const url of result.urls) chain.setImage({ src: url })
+  for (const url of urls) chain.setImage({ src: url })
   chain.run()
 
-  emit('log', 'success', `已插入 ${result.urls.length} 张加密图片`)
-  if (result.failed > 0) emit('log', 'warn', `有 ${result.failed} 张图片上传失败`)
+  emit('log', 'success', `已插入 ${urls.length} 张图片`)
 }
 
 // ========== 卸载 ==========
@@ -867,7 +889,7 @@ function updateActiveHeading() {
       </div>
     </div>
 
-    <div class="note-editor__status">
+    <div v-if="showStatus !== false" class="note-editor__status">
       <span>{{ wordCount }} 字</span>
       <span class="status-dot" />
       <span>{{ editing ? '编辑中…' : '已保存' }}</span>
