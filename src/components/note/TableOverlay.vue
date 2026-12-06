@@ -128,7 +128,10 @@ function measureTable(tableEl: HTMLTableElement): TableGeom | null {
     return null
   }
 
-  // 列边界：优先 colgroup 的 col（最准），拿不到退回第一行单元格累加
+  // 列边界：优先 colgroup 的 col（最准），拿不到或量出异常退回第一行单元格累加。
+  // colgroup 的 col 宽度在某些状态（WebView 布局时序、老笔记迁移中的表格）可能量出 0，
+  // 顶条/小点/拖拽热区全部依赖 colBounds，空推导会让它们整体消失且无任何提示；
+  // 首行单元格矩形是浏览器最终布局的真相，永远可用，所以做二次校验兜底。
   const colBounds: number[] = [rect.left]
   const colgroup = tableEl.querySelector('colgroup')
   const cols = colgroup ? Array.from(colgroup.querySelectorAll('col')) : []
@@ -138,9 +141,15 @@ function measureTable(tableEl: HTMLTableElement): TableGeom | null {
       acc += col.getBoundingClientRect().width
       colBounds.push(rect.left + acc)
     }
-  } else {
-    // TableView 恒渲染 colgroup，此路径仅极端兜底；首行 children 是「格子」数，
-    // 含 colspan 时格数 < 列数，量出的边界可能不准
+    const totalFromCols = colBounds[colBounds.length - 1] - colBounds[0]
+    const tableWidth = tableEl.getBoundingClientRect().width
+    // col 宽度合计与表格实际宽度差超过 2px 视为 colgroup 量测失真（0 宽 / 半布局态），
+    // 丢弃后走单元格兜底
+    if (totalFromCols < tableWidth - 2) {
+      colBounds.length = 1
+    }
+  }
+  if (colBounds.length < 2) {
     const row = tableEl.querySelector('tr')
     if (!row) return null
     let acc = 0
@@ -148,6 +157,7 @@ function measureTable(tableEl: HTMLTableElement): TableGeom | null {
       acc += cell.getBoundingClientRect().width
       colBounds.push(rect.left + acc)
     }
+    if (colBounds.length < 2) return null
   }
 
   // 行边界：逐行 tr 量 bottom
