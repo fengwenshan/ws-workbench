@@ -60,10 +60,10 @@ export function createNoteExtensions() {
     Indent,
     NoteCodeBlock.configure({ lowlight, defaultLanguage: null }),
     TableKit.configure({
-      // resizable 关闭：prosemirror-tables 的 columnResizing 是「每格一个 handle」，
-      // 视觉上竖线断断续续。列宽拖拽改成 TableOverlay 里的自定义实现（整列一条连续竖线）。
-      // cellMinWidth 抬高到 100，空表格也有合理宽度、不会被 table-layout:fixed 挤成窄条。
-      table: { resizable: false, cellMinWidth: 100, HTMLAttributes: { class: 'note-table' } },
+      // 列宽拖拽用官方 prosemirror-tables 的 columnResizing 插件（resizable: true）：
+      // 悬停列边界光标变 col-resize，拖动实时改列宽，松手写入 colwidth。
+      // 行列插入 / 删除 / 表头切换的浮层 UI 由 TableOverlay 提供。
+      table: { resizable: true, cellMinWidth: 100, HTMLAttributes: { class: 'note-table' } },
       tableCell: { HTMLAttributes: { class: 'note-cell' } },
       tableHeader: { HTMLAttributes: { class: 'note-cell note-cell--head' } },
     }),

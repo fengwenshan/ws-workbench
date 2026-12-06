@@ -1284,8 +1284,15 @@ function updateActiveHeading() {
   background: rgba(37, 99, 235, 0.08);
   pointer-events: none;
 }
-/* 列宽拖拽已改为 TableOverlay 里的自定义整列连续竖线（columnResizing 插件已关闭），
-   这里不再需要 .column-resize-handle 相关样式 */
+/* 原生 columnResizing 的列宽拖拽把手：官方插件在单元格右缘渲染 5px 宽的
+   .column-resize-handle（Decoration.widget），保持官方几何不做改造——
+   只给它加深色底以便看见，悬停整行显示品牌蓝竖线由 .resize-cursor 完成 */
+.note-prose .column-resize-handle {
+  background: transparent;
+}
+.note-prose .resize-cursor {
+  cursor: col-resize;
+}
 /* 占位提示：只在顶层空块显示，表格单元格里一律不显示
    （空表每个格子都飘一句提示太吵；扩展层也会过滤，这里做兜底） */
 .note-prose p.is-editor-empty:first-child::before,
