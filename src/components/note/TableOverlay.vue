@@ -893,9 +893,11 @@ onBeforeUnmount(() => {
 
       <!-- 悬停单元格左缘时的行插入 + 联动：蓝圆显示在左条左缘外侧（飞书同款位置，
            圆心 ≈ 表左 − 15px），完全不与左条重叠，杜绝「被条带压住」的视觉；
+           仅边缘联动（source='edge'）时显示：直接悬停小点（source='dot'）时
+           wrapper 自己的蓝圆已在同一位置显示，不关 source 两个圆会叠在一起；
            预览线横贯整行 -->
       <button
-        v-if="dotHover && dotHover.kind === 'row'"
+        v-if="dotHover && dotHover.kind === 'row' && dotHover.source === 'edge'"
         type="button"
         class="dot-plus is-edge"
         :style="{ left: `${clampLeft(hover.geom.left - 25)}px`, top: `${hover.geom.rowBounds[dotHover.index]}px` }"
