@@ -95,6 +95,22 @@ function toLocal(rect: DOMRect) {
   }
 }
 
+/** 手柄 / 小点 / 预览线贴近容器左缘时的防裁剪 clamp（表格被滚动容器裁剪时仍留在可视区） */
+function clampLeft(value: number): number {
+  return Math.max(2, value)
+}
+
+/**
+ * 小点 wrapper 被 clamp 到左缘时，tooltip 改为左对齐（left 0 + 去掉 translateX），
+ * 否则 translateX(-50%) 会让 tooltip 溢出容器左缘被裁掉一半。
+ */
+function dotTooltipStyle(kind: 'col' | 'row', index: number): { left: string; transform: string } | undefined {
+  const current = hover.value
+  if (!current) return undefined
+  const raw = kind === 'col' ? current.geom.colBounds[index] : current.geom.left - 16
+  return raw < 2 ? { left: '0px', transform: 'none' } : undefined
+}
+
 /** 量出表格完整几何：边界 x/y 全部相对 container；cellPos 在测量时现算，保证不陈旧 */
 function measureTable(tableEl: HTMLTableElement): TableGeom | null {
   const editor = props.editor
@@ -635,6 +651,20 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
+/**
+ * 任意祖先滚动容器的滚动都要重算（capture 捕获 .tableWrapper 的横向滚动、
+ * 主滚动区、未来嵌套容器）。父级 tick 只覆盖主滚动与 transaction，
+ * tableWrapper 自己横向滚时不经过它，不监听则 band / 小点 / 手柄停在旧坐标。
+ */
+function onDocScroll(event: Event) {
+  const current = hover.value
+  if (!current) return
+  const target = event.target
+  if (!(target instanceof Node)) return
+  // target 是悬停表格的祖先滚动容器才重算；无关容器的滚动不跟着抖
+  if (target.contains(current.geom.el)) refresh()
+}
+
 const rootRef = ref<HTMLElement | null>(null)
 
 watch(
@@ -650,6 +680,7 @@ onMounted(() => {
   document.addEventListener('mousemove', moveColResize)
   document.addEventListener('mouseup', endColResize)
   document.addEventListener('keydown', onKeydown)
+  document.addEventListener('scroll', onDocScroll, true)
 })
 
 onBeforeUnmount(() => {
@@ -658,6 +689,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('mousemove', moveColResize)
   document.removeEventListener('mouseup', endColResize)
   document.removeEventListener('keydown', onKeydown)
+  document.removeEventListener('scroll', onDocScroll, true)
 })
 </script>
 
@@ -702,12 +734,12 @@ onBeforeUnmount(() => {
         @mousedown.prevent="startColResize(i + 1, $event)"
       />
 
-      <!-- 左上角表格手柄 + 加行按钮 -->
-      <button type="button" class="table-handle" :style="{ left: `${hover.geom.left - 50}px`, top: `${hover.geom.top - 34}px` }" title="表格操作" @click="openTableMenu($event)">
+      <!-- 左上角表格手柄 + 加行按钮（left clamp 防被滚动容器左缘裁剪） -->
+      <button type="button" class="table-handle" :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 34}px` }" title="表格操作" @click="openTableMenu($event)">
         <span class="table-handle__icon"><TableOutlined /></span>
         <span class="table-handle__grip" aria-hidden="true">⋮⋮</span>
       </button>
-      <button type="button" class="table-plus" :style="{ left: `${hover.geom.left - 50}px`, top: `${hover.geom.top - 6}px` }" title="在下方插入行" @click="run('appendRow')">+</button>
+      <button type="button" class="table-plus" :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 6}px` }" title="在下方插入行" @click="run('appendRow')">+</button>
 
       <!-- 边界小点：列边界（含最左与最右）。悬停态托管在定位 wrapper 上，
            灰点 / 蓝圆 + / tooltip 都在 wrapper 内，进出不会因元素挂载卸载而抖动 -->
@@ -715,12 +747,13 @@ onBeforeUnmount(() => {
         <div
           class="dot dot--col"
           :class="{ 'is-hover': dotHover?.kind === 'col' && dotHover.index === i }"
-          :style="{ left: `${bound}px`, top: `${hover.geom.top - 16}px` }"
+          :style="{ left: `${clampLeft(bound)}px`, top: `${hover.geom.top - 16}px` }"
+          title="在此边界左侧插入列"
           @mouseenter="hoverDot('col', i)"
           @mouseleave="leaveDot"
         >
           <button type="button" class="dot-plus" title="插入列" @click="insertAtDot('col', i)">+</button>
-          <div class="dot-tooltip">插入列</div>
+          <div class="dot-tooltip" :style="dotTooltipStyle('col', i)">插入列</div>
         </div>
       </template>
       <!-- 边界小点：行边界（含表底） -->
@@ -728,18 +761,19 @@ onBeforeUnmount(() => {
         <div
           class="dot dot--row"
           :class="{ 'is-hover': dotHover?.kind === 'row' && dotHover.index === i }"
-          :style="{ left: `${hover.geom.left - 16}px`, top: `${bound}px` }"
+          :style="{ left: `${clampLeft(hover.geom.left - 16)}px`, top: `${bound}px` }"
+          title="在此边界上方插入行"
           @mouseenter="hoverDot('row', i)"
           @mouseleave="leaveDot"
         >
           <button type="button" class="dot-plus" title="插入行" @click="insertAtDot('row', i)">+</button>
-          <div class="dot-tooltip">插入行</div>
+          <div class="dot-tooltip" :style="dotTooltipStyle('row', i)">插入行</div>
         </div>
       </template>
 
-      <!-- 小点悬停的插入预览线（wrapper 外渲染，pointer-events: none 不干扰悬停） -->
-      <div v-if="dotHover && dotHover.kind === 'col'" class="preview-line preview-line--col" :style="{ left: `${hover.geom.colBounds[dotHover.index]}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }" />
-      <div v-if="dotHover && dotHover.kind === 'row'" class="preview-line preview-line--row" :style="{ top: `${hover.geom.rowBounds[dotHover.index]}px`, left: `${hover.geom.left}px`, width: `${hover.geom.width}px` }" />
+      <!-- 小点悬停的插入预览线（wrapper 外渲染，pointer-events: none 不干扰悬停；left clamp 防裁剪） -->
+      <div v-if="dotHover && dotHover.kind === 'col'" class="preview-line preview-line--col" :style="{ left: `${clampLeft(hover.geom.colBounds[dotHover.index])}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }" />
+      <div v-if="dotHover && dotHover.kind === 'row'" class="preview-line preview-line--row" :style="{ top: `${hover.geom.rowBounds[dotHover.index]}px`, left: `${clampLeft(hover.geom.left)}px`, width: `${Math.max(0, hover.geom.width - Math.max(0, 2 - hover.geom.left))}px` }" />
 
       <!-- 拖列宽时的蓝竖线 -->
       <div v-if="dragLine !== null && !resizeDrag" class="preview-line preview-line--col" :style="{ left: `${hover.geom.colBounds[dragLine]}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }" />
