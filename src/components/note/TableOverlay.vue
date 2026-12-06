@@ -69,10 +69,14 @@ type MenuKind = 'table'
 
 const hover = ref<HoverState | null>(null)
 const selection = ref<SelectionState | null>(null)
-const menu = ref<{ kind: MenuKind; left: number; top: number } | null>(null)
+const menu = ref<{ kind: MenuKind; left: number; top: number; headerRow: boolean; headerCol: boolean } | null>(null)
 
-/** 小点悬停：kind + 边界序号。colIndex 取 0..cols（0 = 最左插列，cols = 最右插列）；rowIndex 同理 */
-const dotHover = ref<{ kind: 'col' | 'row'; index: number; left: number; top: number } | null>(null)
+/**
+ * 小点悬停：只记 kind + 边界序号，位置渲染时从 geom 现算。
+ * 悬停态由小点的定位 wrapper 托管（dot / 蓝圆 + / tooltip 都在 wrapper 内），
+ * wrapper 的 mouseenter / mouseleave 不会因内部元素挂载卸载而抖动。
+ */
+const dotHover = ref<{ kind: 'col' | 'row'; index: number } | null>(null)
 /** 拖拽列宽时记录悬停边界，显示蓝竖线 */
 const dragLine = ref<number | null>(null)
 
@@ -91,11 +95,22 @@ function toLocal(rect: DOMRect) {
   }
 }
 
-/** 量出表格完整几何：边界 x/y 全部相对 container */
-function measureTable(tableEl: HTMLTableElement, cellPos: number): TableGeom | null {
+/** 量出表格完整几何：边界 x/y 全部相对 container；cellPos 在测量时现算，保证不陈旧 */
+function measureTable(tableEl: HTMLTableElement): TableGeom | null {
+  const editor = props.editor
+  if (!editor) return null
   const base = props.container?.getBoundingClientRect()
   if (!base) return null
   const rect = toLocal(tableEl.getBoundingClientRect())
+
+  // cellPos 现算：文档在表上方增删后，旧位置会落到表外（resolve 出别的表格），
+  // 命令就会无声失效或误伤；取不到（DOM 与 doc 短暂不同步）时整体放弃，调用方走 hide()
+  let cellPos = 0
+  try {
+    cellPos = editor.view.posAtDOM(tableEl.querySelector('td, th'), 0)
+  } catch {
+    return null
+  }
 
   // 列边界：优先 colgroup 的 col（最准），拿不到退回第一行单元格累加
   const colBounds: number[] = [rect.left]
@@ -108,6 +123,8 @@ function measureTable(tableEl: HTMLTableElement, cellPos: number): TableGeom | n
       colBounds.push(rect.left + acc)
     }
   } else {
+    // TableView 恒渲染 colgroup，此路径仅极端兜底；首行 children 是「格子」数，
+    // 含 colspan 时格数 < 列数，量出的边界可能不准
     const row = tableEl.querySelector('tr')
     if (!row) return null
     let acc = 0
@@ -129,17 +146,10 @@ function measureTable(tableEl: HTMLTableElement, cellPos: number): TableGeom | n
 }
 
 function showForCell(cell: HTMLElement) {
-  const editor = props.editor
-  if (!editor) return
+  if (!props.editor) return
   const tableEl = cell.closest('table') as HTMLTableElement | null
   if (!tableEl) return
-  let cellPos = 0
-  try {
-    cellPos = editor.view.posAtDOM(cell, 0)
-  } catch {
-    return
-  }
-  const geom = measureTable(tableEl, cellPos)
+  const geom = measureTable(tableEl)
   if (!geom) return
   hover.value = { geom }
   if (menu.value) menu.value = null
@@ -161,7 +171,7 @@ function refresh() {
     hide()
     return
   }
-  const geom = measureTable(current.geom.el, current.geom.cellPos)
+  const geom = measureTable(current.geom.el)
   if (!geom) {
     hide()
     return
@@ -176,16 +186,6 @@ function refresh() {
 }
 
 // ========== 选中列 / 行 ==========
-
-function findTableStart(cellPos: number): number | null {
-  const editor = props.editor
-  if (!editor) return null
-  const $pos = editor.state.doc.resolve(cellPos)
-  for (let depth = $pos.depth; depth > 0; depth -= 1) {
-    if ($pos.node(depth).type.name === 'table') return $pos.start(depth)
-  }
-  return null
-}
 
 function findTableNode(cellPos: number): { node: TablePMNode; start: number } | null {
   const editor = props.editor
@@ -231,11 +231,9 @@ function selectBand(kind: 'col' | 'row', index: number) {
   if (!range) return
   editor.view.dispatch(editor.state.tr.setSelection(CellSelection.create(editor.state.doc, range.anchor, range.head)))
 
-  const geom = current.geom
-  const rect =
-    kind === 'col'
-      ? { left: geom.colBounds[index] ?? geom.left, top: geom.top, width: (geom.colBounds[index + 1] ?? geom.left + geom.width) - (geom.colBounds[index] ?? geom.left), height: geom.height }
-      : { left: geom.left, top: geom.rowBounds[index] ?? geom.top, width: geom.width, height: (geom.rowBounds[index + 1] ?? geom.top + geom.height) - (geom.rowBounds[index] ?? geom.top) }
+  // 边界缺失时保留旧 rect（measureTable 已保证边界齐全，这里只是防御）
+  const rect = computeSelectionRect(kind, index, current.geom)
+  if (!rect) return
   selection.value = { kind, index, rect }
   menu.value = null
 }
@@ -273,10 +271,14 @@ function openTableMenu(event: MouseEvent) {
   }
   const base = props.container?.getBoundingClientRect()
   if (!base) return
+  // 表头开关是打开瞬间的快照：键盘事务下 computed 读不到最新 doc，
+  // 且命令跑完事务变化也不会反过来重算快照态
   menu.value = {
     kind: 'table',
     left: event.clientX - base.left + 6,
     top: event.clientY - base.top + 6,
+    headerRow: found ? isHeaderRowOn(editor, found) : false,
+    headerCol: found ? isHeaderColOn(editor, found) : false,
   }
 }
 
@@ -284,13 +286,8 @@ function closeMenu() {
   menu.value = null
 }
 
-/** 当前表格首行是否是表头（决定「标题行」开关的显示态） */
-const headerRowOn = computed(() => {
-  const current = hover.value
-  const editor = props.editor
-  if (!current || !editor) return false
-  const found = findTableNode(current.geom.cellPos)
-  if (!found) return false
+/** 首行每个格子都是 tableHeader 才算「标题行」开着 */
+function isHeaderRowOn(editor: Editor, found: { node: TablePMNode }): boolean {
   const map = TableMap.get(found.node)
   const headerType = editor.state.schema.nodes.tableHeader
   for (let col = 0; col < map.width; col += 1) {
@@ -298,15 +295,10 @@ const headerRowOn = computed(() => {
     if (!cell || cell.type !== headerType) return false
   }
   return true
-})
+}
 
-/** 当前表格首列是否是表头 */
-const headerColOn = computed(() => {
-  const current = hover.value
-  const editor = props.editor
-  if (!current || !editor) return false
-  const found = findTableNode(current.geom.cellPos)
-  if (!found) return false
+/** 首列每个格子都是 tableHeader 才算「标题列」开着 */
+function isHeaderColOn(editor: Editor, found: { node: TablePMNode }): boolean {
   const map = TableMap.get(found.node)
   const headerType = editor.state.schema.nodes.tableHeader
   for (let row = 0; row < map.height; row += 1) {
@@ -314,7 +306,7 @@ const headerColOn = computed(() => {
     if (!cell || cell.type !== headerType) return false
   }
   return true
-})
+}
 
 type Action = 'headerRow' | 'headerCol' | 'distribute' | 'deleteTable' | 'alignLeft' | 'alignCenter' | 'alignRight' | 'deleteCol' | 'deleteRow' | 'appendRow'
 
@@ -347,6 +339,7 @@ function run(action: Action) {
     case 'deleteTable':
       chain.deleteTable().run()
       hide()
+      clearSelection()
       return
     case 'alignLeft':
       chain.setTextAlign('left').run()
@@ -439,19 +432,9 @@ function insertAtDot(kind: 'col' | 'row', index: number) {
   requestAnimationFrame(() => refresh())
 }
 
-/** 小点悬停回调：记录位置给 template 渲染蓝圆 + 预览线 + tooltip */
-function hoverDot(kind: 'col' | 'row', index: number, event: MouseEvent) {
-  const current = hover.value
-  if (!current) return
-  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  const base = props.container?.getBoundingClientRect()
-  if (!base) return
-  dotHover.value = {
-    kind,
-    index,
-    left: rect.left - base.left + rect.width / 2,
-    top: rect.top - base.top + rect.height / 2,
-  }
+/** 小点悬停回调：wrapper 进出时记录 / 清除，蓝圆与 tooltip 由 wrapper hover 控制显隐 */
+function hoverDot(kind: 'col' | 'row', index: number) {
+  dotHover.value = { kind, index }
 }
 
 function leaveDot() {
@@ -467,6 +450,8 @@ interface ResizeDrag {
   startWidth: number
   cellMinWidth: number
   tableNode: TablePMNode
+  /** 表格在文档中的起始位置，开拖时快照；mouseup 不能依赖悬停态（Esc 会清掉 hover） */
+  tableStart: number
   tableEl: HTMLTableElement
   colgroup: HTMLTableColElement
 }
@@ -515,6 +500,7 @@ function startColResize(guideIndex: number, event: MouseEvent) {
     startWidth,
     cellMinWidth,
     tableNode: found.node,
+    tableStart: found.start,
     tableEl,
     colgroup: colgroup as HTMLTableColElement,
   }
@@ -544,12 +530,10 @@ function endColResize() {
   const editor = props.editor
   if (!editor) return
 
-  const { tableNode, colIndex } = drag
+  const { tableNode, colIndex, tableStart } = drag
   const map = TableMap.get(tableNode)
   const width = computeFinalWidth(drag)
 
-  const tableStart = findTableStart(hover.value?.geom.cellPos ?? 0)
-  if (tableStart == null) return
   const tr = editor.state.tr
 
   for (let row = 0; row < map.height; row += 1) {
@@ -608,6 +592,19 @@ function onMouseMove(event: MouseEvent) {
   if (!hover.value || hover.value.geom.el !== cell.closest('table')) {
     clearSelection()
     showForCell(cell)
+  } else {
+    // 同表悬停也要重算几何（文档 / 滚动变化后 cellPos 与边界都可能陈旧）
+    const geom = measureTable(hover.value.geom.el)
+    if (!geom) {
+      hide()
+      return
+    }
+    hover.value = { geom }
+    if (selection.value) {
+      const rect = computeSelectionRect(selection.value.kind, selection.value.index, geom)
+      if (rect) selection.value = { ...selection.value, rect }
+      else selection.value = null
+    }
   }
 }
 
@@ -712,45 +709,37 @@ onBeforeUnmount(() => {
       </button>
       <button type="button" class="table-plus" :style="{ left: `${hover.geom.left - 50}px`, top: `${hover.geom.top - 6}px` }" title="在下方插入行" @click="run('appendRow')">+</button>
 
-      <!-- 边界小点：列边界（含最左与最右） -->
+      <!-- 边界小点：列边界（含最左与最右）。悬停态托管在定位 wrapper 上，
+           灰点 / 蓝圆 + / tooltip 都在 wrapper 内，进出不会因元素挂载卸载而抖动 -->
       <template v-for="(bound, i) in hover.geom.colBounds" :key="`cd-${i}`">
-        <button
-          type="button"
+        <div
           class="dot dot--col"
+          :class="{ 'is-hover': dotHover?.kind === 'col' && dotHover.index === i }"
           :style="{ left: `${bound}px`, top: `${hover.geom.top - 16}px` }"
-          @mouseenter="hoverDot('col', i, $event)"
+          @mouseenter="hoverDot('col', i)"
           @mouseleave="leaveDot"
-          @click="insertAtDot('col', i)"
-        />
+        >
+          <button type="button" class="dot-plus" title="插入列" @click="insertAtDot('col', i)">+</button>
+          <div class="dot-tooltip">插入列</div>
+        </div>
       </template>
       <!-- 边界小点：行边界（含表底） -->
       <template v-for="(bound, i) in hover.geom.rowBounds" :key="`rd-${i}`">
-        <button
-          type="button"
+        <div
           class="dot dot--row"
+          :class="{ 'is-hover': dotHover?.kind === 'row' && dotHover.index === i }"
           :style="{ left: `${hover.geom.left - 16}px`, top: `${bound}px` }"
-          @mouseenter="hoverDot('row', i, $event)"
+          @mouseenter="hoverDot('row', i)"
           @mouseleave="leaveDot"
-          @click="insertAtDot('row', i)"
-        />
-      </template>
-
-      <!-- 小点悬停：蓝圆 + 预览线 + tooltip -->
-      <template v-if="dotHover">
-        <div v-if="dotHover.kind === 'col'" class="preview-line preview-line--col" :style="{ left: `${hover.geom.colBounds[dotHover.index]}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }" />
-        <div v-else class="preview-line preview-line--row" :style="{ top: `${hover.geom.rowBounds[dotHover.index]}px`, left: `${hover.geom.left}px`, width: `${hover.geom.width}px` }" />
-        <button
-          type="button"
-          class="dot-plus"
-          :style="dotHover.kind === 'col' ? { left: `${hover.geom.colBounds[dotHover.index]}px`, top: `${dotHover.top}px` } : { left: `${dotHover.left}px`, top: `${hover.geom.rowBounds[dotHover.index]}px` }"
-          @mouseenter="hoverDot(dotHover.kind, dotHover.index, $event)"
-          @mouseleave="leaveDot"
-          @click="insertAtDot(dotHover.kind, dotHover.index)"
-        >+</button>
-        <div class="dot-tooltip" :style="{ left: `${dotHover.left}px`, top: `${dotHover.top - 40}px` }">
-          {{ dotHover.kind === 'col' ? '插入列' : '插入行' }}
+        >
+          <button type="button" class="dot-plus" title="插入行" @click="insertAtDot('row', i)">+</button>
+          <div class="dot-tooltip">插入行</div>
         </div>
       </template>
+
+      <!-- 小点悬停的插入预览线（wrapper 外渲染，pointer-events: none 不干扰悬停） -->
+      <div v-if="dotHover && dotHover.kind === 'col'" class="preview-line preview-line--col" :style="{ left: `${hover.geom.colBounds[dotHover.index]}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }" />
+      <div v-if="dotHover && dotHover.kind === 'row'" class="preview-line preview-line--row" :style="{ top: `${hover.geom.rowBounds[dotHover.index]}px`, left: `${hover.geom.left}px`, width: `${hover.geom.width}px` }" />
 
       <!-- 拖列宽时的蓝竖线 -->
       <div v-if="dragLine !== null && !resizeDrag" class="preview-line preview-line--col" :style="{ left: `${hover.geom.colBounds[dragLine]}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }" />
@@ -771,10 +760,10 @@ onBeforeUnmount(() => {
       <!-- 表格手柄菜单 -->
       <div v-if="menu" class="handle-menu" :style="{ left: `${menu.left}px`, top: `${menu.top}px` }" @mousedown.prevent>
         <button type="button" class="handle-item" @click="run('headerRow')">
-          <TableOutlined /> 标题行 <span class="handle-item__switch" :class="{ 'is-on': headerRowOn }" />
+          <TableOutlined /> 标题行 <span class="handle-item__switch" :class="{ 'is-on': menu.headerRow }" />
         </button>
         <button type="button" class="handle-item" @click="run('headerCol')">
-          <TableOutlined /> 标题列 <span class="handle-item__switch" :class="{ 'is-on': headerColOn }" />
+          <TableOutlined /> 标题列 <span class="handle-item__switch" :class="{ 'is-on': menu.headerCol }" />
         </button>
         <button type="button" class="handle-item" @click="run('distribute')">
           <TableOutlined /> 均分列宽
@@ -880,14 +869,11 @@ onBeforeUnmount(() => {
   border-color: var(--primary);
 }
 
-/* 边界小点：3px 灰点 + 12px 透明热区 */
+/* 边界小点：12px 透明热区（定位 wrapper），中心 4px 灰点 */
 .dot {
   position: absolute;
   width: 12px;
   height: 12px;
-  padding: 0;
-  background: transparent;
-  border: none;
   cursor: pointer;
 }
 .dot::after {
@@ -895,13 +881,13 @@ onBeforeUnmount(() => {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 3px;
-  height: 3px;
+  width: 4px;
+  height: 4px;
   background: var(--text-disabled);
   border-radius: 50%;
   transform: translate(-50%, -50%);
 }
-.dot:hover::after {
+.dot.is-hover::after {
   opacity: 0;
 }
 .dot--col {
@@ -913,15 +899,16 @@ onBeforeUnmount(() => {
   margin-top: -6px;
 }
 
-/* 小点悬停后的蓝色 + 圆按钮（20px）与预览线（2px） */
+/* 小点悬停后的蓝色 + 圆按钮（20px，中心对齐灰点）与 tooltip，都在 wrapper 内 */
 .dot-plus {
   position: absolute;
-  display: flex;
+  top: -4px;
+  left: -4px;
+  display: none;
   align-items: center;
   justify-content: center;
   width: 20px;
   height: 20px;
-  margin: -10px 0 0 -10px;
   font-size: 12px;
   line-height: 1;
   color: var(--on-primary);
@@ -929,6 +916,9 @@ onBeforeUnmount(() => {
   border: none;
   border-radius: 50%;
   cursor: pointer;
+}
+.dot.is-hover .dot-plus {
+  display: flex;
 }
 .preview-line {
   position: absolute;
@@ -945,7 +935,10 @@ onBeforeUnmount(() => {
 }
 .dot-tooltip {
   position: absolute;
+  top: -36px;
+  left: 6px;
   z-index: 30;
+  display: none;
   padding: 4px 10px;
   font-size: 12px;
   color: var(--on-primary);
@@ -954,6 +947,9 @@ onBeforeUnmount(() => {
   transform: translateX(-50%);
   pointer-events: none;
   white-space: nowrap;
+}
+.dot.is-hover .dot-tooltip {
+  display: block;
 }
 
 /* 选中列 / 行的蓝底（盖在单元格上方，不挡文字点击） */
@@ -1071,10 +1067,10 @@ onBeforeUnmount(() => {
 .handle-item__switch::after {
   content: '';
   position: absolute;
-  top: 1px;
-  left: 1px;
-  width: 10px;
-  height: 10px;
+  top: 2px;
+  left: 2px;
+  width: 8px;
+  height: 8px;
   background: var(--bg-primary);
   border-radius: 50%;
   transition: left 0.15s;
@@ -1083,7 +1079,7 @@ onBeforeUnmount(() => {
   background: var(--primary);
 }
 .handle-item__switch.is-on::after {
-  left: 11px;
+  left: 12px;
 }
 .handle-sep {
   display: block;
