@@ -507,6 +507,8 @@ function readColWidths(tableNode: TablePMNode, cellMinWidth: number): number[] {
 }
 
 /** 开始拖某条列边界：guideIndex 是 colBounds 序号（1..cols = 第 1..cols 条右边界） */
+/** 列宽拖拽：按下时先记录起点，鼠标移动超过 3px 才真正开始拖（转 prevent 阻止
+ *  PM 选区）；未超过就松开 = 一次点击，光标已由 PM 自己定位到边界旁的文本上 */
 function startColResize(guideIndex: number, event: MouseEvent) {
   const editor = props.editor
   const current = hover.value
@@ -523,18 +525,64 @@ function startColResize(guideIndex: number, event: MouseEvent) {
   const colIndex = Math.max(0, Math.min(guideIndex - 1, widths.length - 1))
   const startWidth = widths[colIndex] ?? cellMinWidth
 
-  resizeDrag.value = {
+  pendingColResize.value = {
+    guideIndex,
     colIndex,
     startX: event.clientX,
-    startWidth,
-    cellMinWidth,
+    startY: event.clientY,
     tableNode: found.node,
     tableStart: found.start,
     tableEl,
     colgroup: colgroup as HTMLTableColElement,
+    cellMinWidth,
+    startWidth,
   }
-  dragLine.value = guideIndex
+}
+
+/** 待拖拽状态：mousedown 已按下但未超过拖动阈值 */
+const pendingColResize = ref<{ guideIndex: number; colIndex: number; startX: number; startY: number; tableNode: TablePMNode; tableStart: number; tableEl: HTMLTableElement; colgroup: HTMLTableColElement; cellMinWidth: number; startWidth: number } | null>(null)
+
+function onMouseMovePending(event: MouseEvent) {
+  const pending = pendingColResize.value
+  if (!pending || resizeDrag.value) return
+  const dx = Math.abs(event.clientX - pending.startX)
+  const dy = Math.abs(event.clientY - pending.startY)
+  if (dx < 3 && dy < 3) return
+  // 超过阈值：转入真正的列宽拖拽
+  pendingColResize.value = null
+  resizeDrag.value = {
+    colIndex: pending.colIndex,
+    startX: pending.startX,
+    startWidth: pending.startWidth,
+    cellMinWidth: pending.cellMinWidth,
+    tableNode: pending.tableNode,
+    tableStart: pending.tableStart,
+    tableEl: pending.tableEl,
+    colgroup: pending.colgroup,
+  }
+  dragLine.value = pending.guideIndex
+  // 拖拽开始后要阻止 PM 的文本选区跟随
   event.preventDefault()
+}
+
+/**
+ * guide 上的一次「点击」（按下未拖动）：把光标定位到【左侧格】内容末尾
+ * （飞书同款：点列边界 = 光标进左格）。拖拽转入后 pending 已清空，这里直接跳过；
+ * 不用 posAtCoords——边界线上的坐标常解析到表格外段落，直接用 TableMap 定位更稳。
+ */
+function locateCursorAfterGuideClick(guideIndex: number, event: MouseEvent) {
+  if (pendingColResize.value) return
+  const editor = props.editor
+  if (!editor) return
+  const current = hover.value
+  if (!current) return
+  const found = findTableNode(current.geom.cellPos)
+  if (!found) return
+  const map = TableMap.get(found.node)
+  // guideIndex 是 colBounds 序号（1..cols），点击第 i 条右边界 = 光标进第 i-1 列
+  const col = Math.min(guideIndex - 1, map.width - 1)
+  const cellPos = found.start + map.map[col]
+  editor.chain().setTextSelection(cellPos + 1).focus().run()
 }
 
 function moveColResize(event: MouseEvent) {
@@ -554,6 +602,25 @@ function moveColResize(event: MouseEvent) {
 function endColResize() {
   const drag = resizeDrag.value
   dragLine.value = null
+  // 未转入拖拽的「点击」：清掉 pending，并把光标定位到点击处
+  // （guide 不在 PM DOM 内，PM 收不到这次 mousedown，得手动定位）
+  const pending = pendingColResize.value
+  pendingColResize.value = null
+  if (!drag && pending) {
+    const editor = props.editor
+    if (editor) {
+      // 边界线上 posAtCoords 可能返回 null（该点不落在任何 td 矩形内），
+      // 先试原坐标，再试左右各 2px；guide 的 click 兜底在 locateCursorAfterGuideClick
+      let coords = editor.view.posAtCoords({ left: pending.startX, top: pending.startY })
+      if (!coords) coords = editor.view.posAtCoords({ left: pending.startX - 2, top: pending.startY })
+      if (!coords) coords = editor.view.posAtCoords({ left: pending.startX + 2, top: pending.startY })
+      if (coords) {
+        editor.commands.setTextSelection(coords.pos)
+        editor.commands.focus()
+      }
+    }
+    return
+  }
   if (!drag) return
   resizeDrag.value = null
   const editor = props.editor
@@ -776,6 +843,7 @@ watch(
 onMounted(() => {
   document.addEventListener('mousemove', onMouseMove, true)
   document.addEventListener('mousedown', onDocumentMouseDown, true)
+  document.addEventListener('mousemove', onMouseMovePending, true)
   document.addEventListener('mousemove', moveColResize)
   document.addEventListener('mouseup', endColResize)
   document.addEventListener('keydown', onKeydown)
@@ -785,6 +853,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('mousemove', onMouseMove, true)
   document.removeEventListener('mousedown', onDocumentMouseDown, true)
+  document.removeEventListener('mousemove', onMouseMovePending, true)
   document.removeEventListener('mousemove', moveColResize)
   document.removeEventListener('mouseup', endColResize)
   document.removeEventListener('keydown', onKeydown)
@@ -820,7 +889,9 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <!-- 列宽拖拽热区：除最左边界外每条列边界一条（飞书：最左不可拖） -->
+      <!-- 列宽拖拽热区：除最左边界外每条列边界一条（飞书：最左不可拖）。
+           mousedown 不 prevent——点击（未拖动）时让 PM 正常把光标定位到边界旁的
+           文本上，只有真正拖动超过 3px 才转入列宽拖拽 -->
       <div
         v-for="(bound, i) in hover.geom.colBounds.slice(1)"
         :key="`cr-${i}`"
@@ -830,7 +901,8 @@ onBeforeUnmount(() => {
         title="拖动调整列宽"
         @mouseenter="dragLine = i + 1"
         @mouseleave="dragLine = null"
-        @mousedown.prevent="startColResize(i + 1, $event)"
+        @mousedown="startColResize(i + 1, $event)"
+        @click.stop="locateCursorAfterGuideClick(i + 1, $event)"
       />
 
       <!-- 左上角表格手柄 + 加行按钮（left clamp 防被滚动容器左缘裁剪） -->
