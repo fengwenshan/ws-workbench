@@ -612,6 +612,18 @@ function onMouseMove(event: MouseEvent) {
   }
   const cell = target.closest('td, th') as HTMLElement | null
   if (!cell) {
+    // 鼠标在表格内的【边界线】上（border-collapse 的共享边框 hit-test 落到
+    // tableWrapper，落不到 td）→ 用 wrapper 里的表格建立/复用悬停几何，
+    // 继续走边界提示判定（飞书：悬停横线亮行、悬停竖线亮列）
+    const wrappedTable = target instanceof Element ? target.querySelector('table') : null
+    if (wrappedTable) {
+      if (!hover.value || hover.value.geom.el !== wrappedTable) {
+        showForCell(wrappedTable.querySelector('td, th') as HTMLElement)
+        if (!hover.value) return
+      }
+      updateEdgeHint(event, hover.value.geom.el)
+      return
+    }
     if (menu.value || selection.value) return
     hide()
     return
@@ -640,39 +652,50 @@ function onMouseMove(event: MouseEvent) {
   updateEdgeHint(event, cell)
 }
 
-/** 单元格内边缘检测：左缘 1/3 区域 → 行插入提示；顶缘 1/3 区域 → 列插入提示 */
+/** 边缘检测（对齐飞书）：鼠标靠近【行边界横线】→ 行插入提示（横线预览）；
+ *  靠近【列边界竖线】→ 列插入提示（竖线预览）。判据是「到哪条边界更近」，
+ *  而不是单元格内的 1/3 区域——否则悬停在横线上会误亮列线 */
 function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
   const current = hover.value
   if (!current) return
-  const cellRect = cell.getBoundingClientRect()
-  const relX = event.clientX - cellRect.left
-  const relY = event.clientY - cellRect.top
-  // 只在换行/换列时才写状态，避免 mousemove 高频写 ref
+  const geom = current.geom
+  // geom 的边界是 container 相对坐标，鼠标坐标要先转换到同一坐标系
+  const base = props.container?.getBoundingClientRect()
+  if (!base) return
+  const px = event.clientX - base.left
+  const py = event.clientY - base.top
+
+  // 最近行边界：遍历所有行边界取垂直距离最小者
+  let nearestRowIdx = -1
+  let nearestRowDist = Number.POSITIVE_INFINITY
+  for (let i = 0; i < geom.rowBounds.length; i += 1) {
+    const d = Math.abs(py - geom.rowBounds[i])
+    if (d < nearestRowDist) {
+      nearestRowDist = d
+      nearestRowIdx = i
+    }
+  }
+  // 最近列边界：同上取水平距离最小者
+  let nearestColIdx = -1
+  let nearestColDist = Number.POSITIVE_INFINITY
+  for (let i = 0; i < geom.colBounds.length; i += 1) {
+    const d = Math.abs(px - geom.colBounds[i])
+    if (d < nearestColDist) {
+      nearestColDist = d
+      nearestColIdx = i
+    }
+  }
+
+  const EDGE_THRESHOLD = 8
+  // 横向还得落在表格范围内（超出左右缘 8px 就不算）
+  const withinTableX = px >= geom.colBounds[0] - EDGE_THRESHOLD && px <= geom.colBounds[geom.colBounds.length - 1] + EDGE_THRESHOLD
+  const withinTableY = py >= geom.rowBounds[0] - EDGE_THRESHOLD && py <= geom.rowBounds[geom.rowBounds.length - 1] + EDGE_THRESHOLD
+
   let next: { kind: 'col' | 'row'; index: number; source: 'dot' | 'edge' } | null = null
-  if (relY <= cellRect.height / 3) {
-    // 顶缘：找鼠标所在的列（左缘距哪条列边界最近）
-    const geom = current.geom
-    let colIdx = 0
-    for (let i = 0; i < geom.colBounds.length - 1; i += 1) {
-      if (event.clientX >= geom.colBounds[i] && event.clientX < geom.colBounds[i + 1]) {
-        colIdx = i
-        break
-      }
-    }
-    // 顶缘提示显示在该列左边界处（贴近鼠标所在格的左缘）
-    next = { kind: 'col', index: colIdx, source: 'edge' }
-  } else if (relX <= cellRect.width / 3) {
-    // 左缘：行插入提示显示在该行下边界处
-    const geom = current.geom
-    const cellRectTop = cellRect.top
-    let rowIdx = 0
-    for (let i = 0; i < geom.rowBounds.length - 1; i += 1) {
-      if (cellRectTop >= geom.rowBounds[i] && cellRectTop < geom.rowBounds[i + 1]) {
-        rowIdx = i
-        break
-      }
-    }
-    next = { kind: 'row', index: rowIdx, source: 'edge' }
+  if (withinTableY && nearestRowDist <= EDGE_THRESHOLD && nearestRowDist <= nearestColDist) {
+    next = { kind: 'row', index: nearestRowIdx, source: 'edge' }
+  } else if (withinTableX && nearestColDist <= EDGE_THRESHOLD && nearestColDist < nearestRowDist) {
+    next = { kind: 'col', index: nearestColIdx, source: 'edge' }
   }
   const cur = dotHover.value
   if (next?.kind !== cur?.kind || next?.index !== cur?.index || next?.source !== cur?.source) {
