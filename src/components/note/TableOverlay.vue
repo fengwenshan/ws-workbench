@@ -450,7 +450,7 @@ function isHeaderColOn(editor: Editor, found: { node: TablePMNode }): boolean {
   return true
 }
 
-type Action = 'headerRow' | 'headerCol' | 'distribute' | 'deleteTable' | 'alignLeft' | 'alignCenter' | 'alignRight' | 'deleteCol' | 'deleteRow' | 'appendRow'
+type Action = 'headerRow' | 'headerCol' | 'distribute' | 'deleteTable' | 'alignLeft' | 'alignCenter' | 'alignRight' | 'deleteCol' | 'deleteRow'
 
 function run(action: Action) {
   const editor = props.editor
@@ -497,9 +497,6 @@ function run(action: Action) {
       break
     case 'deleteRow':
       chain.deleteRow().run()
-      break
-    case 'appendRow':
-      chain.addRowAfter().run()
       break
   }
   closeMenu()
@@ -843,12 +840,13 @@ onBeforeUnmount(() => {
         :style="{ left: `${bound}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }"
       />
 
-      <!-- 左上角表格手柄 + 加行按钮（left clamp 防被滚动容器左缘裁剪）：
-           手柄可按住整表拖动（draggable + dragstart 构造 PM 拖拽数据），点击弹菜单 -->
+      <!-- 左上角表格手柄（left clamp 防被滚动容器左缘裁剪）：与表格顶对齐，
+           点击弹菜单，按住可整表拖动（draggable + dragstart 构造 PM 拖拽数据）。
+           末尾追加行走表底边界的插入小点（dot--row 最后一个） -->
       <button
         type="button"
         class="table-handle"
-        :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 34}px` }"
+        :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 6}px` }"
         title="表格操作（按住拖动整表）"
         draggable="true"
         @dragstart="onHandleDragStart"
@@ -858,7 +856,6 @@ onBeforeUnmount(() => {
         <span class="table-handle__icon"><TableOutlined /></span>
         <span class="table-handle__grip" aria-hidden="true">⋮⋮</span>
       </button>
-      <button type="button" class="table-plus" :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 6}px` }" title="在下方插入行" @click="run('appendRow')">+</button>
 
       <!-- 边界小点：列边界（含最左与最右）。悬停态托管在定位 wrapper 上，
            灰点 / 蓝圆 + / tooltip 都在 wrapper 内，进出不会因元素挂载卸载而抖动；
@@ -1025,22 +1022,6 @@ onBeforeUnmount(() => {
   line-height: 1;
   color: var(--text-secondary);
   letter-spacing: -2px;
-}
-.table-plus {
-  position: absolute;
-  width: 24px;
-  height: 24px;
-  font-size: 14px;
-  line-height: 1;
-  color: var(--text-primary);
-  background: var(--bg-primary);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  cursor: pointer;
-}
-.table-plus:hover {
-  color: var(--primary);
-  border-color: var(--primary);
 }
 
 /* 边界小点：12px 透明热区（定位 wrapper），中心 4px 灰点 */
