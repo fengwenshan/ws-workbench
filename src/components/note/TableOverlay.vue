@@ -652,9 +652,11 @@ function onMouseMove(event: MouseEvent) {
   updateEdgeHint(event, cell)
 }
 
-/** 边缘检测（对齐飞书）：鼠标靠近【行边界横线】→ 行插入提示（横线预览）；
- *  靠近【列边界竖线】→ 列插入提示（竖线预览）。判据是「到哪条边界更近」，
- *  而不是单元格内的 1/3 区域——否则悬停在横线上会误亮列线 */
+/** 边缘检测（对齐飞书）：三级判定——
+ *  1. 鼠标贴近【行边界横线】（上下 8px）→ 行插入提示（横线预览）；
+ *  2. 鼠标贴近【列边界竖线】（左右 8px）→ 列插入提示（竖线预览）；
+ *  3. 鼠标在单元格【左缘 1/3 宽度】内 → 该格所在行的行插入提示（悬停左边就能
+ *     看到行 +，不用精确对准小点）。判据是「到哪条边界更近」，避免悬停横线误亮列线 */
 function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
   const current = hover.value
   if (!current) return
@@ -687,15 +689,33 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
   }
 
   const EDGE_THRESHOLD = 8
-  // 横向还得落在表格范围内（超出左右缘 8px 就不算）
-  const withinTableX = px >= geom.colBounds[0] - EDGE_THRESHOLD && px <= geom.colBounds[geom.colBounds.length - 1] + EDGE_THRESHOLD
+  const CELL_LEFT_ZONE = 1 / 3
   const withinTableY = py >= geom.rowBounds[0] - EDGE_THRESHOLD && py <= geom.rowBounds[geom.rowBounds.length - 1] + EDGE_THRESHOLD
+  const withinTableX = px >= geom.colBounds[0] - EDGE_THRESHOLD && px <= geom.colBounds[geom.colBounds.length - 1] + EDGE_THRESHOLD
+
+  // 单元格矩形（相对 container）
+  const cellRect = cell.getBoundingClientRect()
+  const cellLeft = cellRect.left - base.left
+  const cellWidth = cellRect.width
 
   let next: { kind: 'col' | 'row'; index: number; source: 'dot' | 'edge' } | null = null
   if (withinTableY && nearestRowDist <= EDGE_THRESHOLD && nearestRowDist <= nearestColDist) {
+    // 1. 横线上 → 行提示（优先级最高，避免悬停横线误亮列线）
     next = { kind: 'row', index: nearestRowIdx, source: 'edge' }
   } else if (withinTableX && nearestColDist <= EDGE_THRESHOLD && nearestColDist < nearestRowDist) {
+    // 2. 竖线上 → 列提示
     next = { kind: 'col', index: nearestColIdx, source: 'edge' }
+  } else if (cellLeft >= geom.colBounds[0] && px - cellLeft <= cellWidth * CELL_LEFT_ZONE) {
+    // 3. 单元格左缘 1/3 区域 → 该格所在行的行提示
+    let rowIdx = -1
+    const cellMidY = cellRect.top + cellRect.height / 2 - base.top
+    for (let i = 0; i < geom.rowBounds.length - 1; i += 1) {
+      if (cellMidY >= geom.rowBounds[i] && cellMidY < geom.rowBounds[i + 1]) {
+        rowIdx = i
+        break
+      }
+    }
+    if (rowIdx >= 0) next = { kind: 'row', index: rowIdx, source: 'edge' }
   }
   const cur = dotHover.value
   if (next?.kind !== cur?.kind || next?.index !== cur?.index || next?.source !== cur?.source) {

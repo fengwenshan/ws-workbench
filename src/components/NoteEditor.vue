@@ -4,6 +4,7 @@ import { EditorContent, useEditor } from '@tiptap/vue-3'
 import { DragHandle } from '@tiptap/extension-drag-handle-vue-3'
 import { NodeRange } from '@tiptap/extension-node-range'
 import { DOMSerializer, type Node as PMNode } from '@tiptap/pm/model'
+import { TextSelection } from '@tiptap/pm/state'
 import type { JSONContent } from '@tiptap/core'
 import type { LogLevel } from '@/types'
 import { createNoteExtensions } from '@/editor/note/extensions'
@@ -46,6 +47,26 @@ const emit = defineEmits<{
 
 const scrollRef = ref<HTMLElement | null>(null)
 const docRef = ref<HTMLElement | null>(null)
+
+/**
+ * DragHandle 的嵌套配置必须是【组件外常量】：模板里内联对象每次渲染都是新引用，
+ * DragHandle 内部 watch(deep) 会跟着触发，反复销毁重建 PM 插件——
+ * 重建间隙会把 slash 建议的插件状态冲掉，表现为「空行输入 / 菜单弹不出来」。
+ */
+const DRAG_HANDLE_NESTED = {
+  defaultRules: true,
+  rules: [
+    {
+      id: 'noHandleInsideTableCell',
+      evaluate: ({ parent }: { parent?: { type?: { name?: string } } | null }) => {
+        // 表格单元格里不显示块手柄（飞书同款）：单元格内的段落手柄
+        // 会叠在表格浮层的行列条带 / 插入 + 上，视觉冲突且无法点击
+        const name = parent?.type?.name
+        return name === 'tableCell' || name === 'tableHeader' ? 1000 : 0
+      },
+    },
+  ],
+}
 /** Tiptap 的 Editor 不是 reactive，用一个计数器驱动工具栏 / 表格浮层刷新 */
 const stateTick = ref(0)
 /** 滚动时只让 FormatBubble 重算位置，不必带着工具栏一起重渲染 */
@@ -75,6 +96,24 @@ const editor = useEditor({
   ],
   editorProps: {
     attributes: { class: 'note-prose', spellcheck: 'false' },
+    // 光标在单元格内时 Ctrl+A 只选当前单元格内容（飞书同款）：
+    // 默认 selectAll 会全选整个文档（把表格也一起选中），用户感知是「失去焦点」
+    handleKeyDown: (view, event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+        const $pos = view.state.selection.$from
+        for (let depth = $pos.depth; depth > 0; depth -= 1) {
+          const node = $pos.node(depth)
+          if (node.type.name === 'tableCell' || node.type.name === 'tableHeader') {
+            event.preventDefault()
+            const cellStart = $pos.before(depth) + 1
+            const cellEnd = $pos.after(depth) - 1
+            view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, cellStart, cellEnd)))
+            return true
+          }
+        }
+      }
+      return false
+    },
     handlePaste: (_view, event) => {
       const files = Array.from(event.clipboardData?.files ?? [])
       if (files.length === 0) return false
@@ -787,20 +826,7 @@ function updateActiveHeading() {
         <DragHandle
           v-if="editor"
           :editor="editor"
-          :nested="{
-            defaultRules: true,
-            rules: [
-              {
-                id: 'noHandleInsideTableCell',
-                evaluate: ({ parent }) => {
-                  // 表格单元格里不显示块手柄（飞书同款）：单元格内的段落手柄
-                  // 会叠在表格浮层的行列条带 / 插入 + 上，视觉冲突且无法点击
-                  const name = parent?.type?.name
-                  return name === 'tableCell' || name === 'tableHeader' ? 1000 : 0
-                },
-              },
-            ],
-          }"
+          :nested="DRAG_HANDLE_NESTED"
           :compute-position-config="{ strategy: 'absolute' }"
           :on-node-change="onNodeChange"
         >
