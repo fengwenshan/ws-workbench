@@ -40,7 +40,10 @@ pub enum Error {
     NotInstalled,
     /// 没登录（或登录态读不出来）
     NotLoggedIn(String),
-    /// dws 明确返回失败，message 是它自己的错误文案（不含 token）
+    /// dws 明确返回失败，message 是它自己的错误文案（不含 token）。
+    /// `code` 是 dws 的退出码，只用于日志 / 调试，不进用户文案，
+    /// 所以这里标注 allow，避免 dead_code 告警。
+    #[allow(dead_code)]
     Cli { code: Option<i64>, message: String },
     /// 输出里找不到 JSON 信封
     Unexpected(String),
