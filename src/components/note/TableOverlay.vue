@@ -666,6 +666,8 @@ function onMouseMove(event: MouseEvent) {
 function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
   const current = hover.value
   if (!current) return
+  const editor = props.editor
+  if (!editor) return
   const geom = current.geom
   // geom 的边界是 container 相对坐标，鼠标坐标要先转换到同一坐标系
   const base = props.container?.getBoundingClientRect()
@@ -717,15 +719,26 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
     }
   } else if (withinTableX && nearestColDist <= EDGE_THRESHOLD && nearestColDist < nearestRowDist) {
     // 2. 竖线上 → 列提示,整条竖线任意高度都响应(蓝圆出现在列小点列,预览线
-    //    横贯表格);最左边界(index 0)与最右边界(index = length-1)除外:
-    //    最左不可拖(飞书同款),最右是列宽拖拽把手区(handle 5px 在最后格右缘),
-    //    这两处悬停交给原生 col-resize 光标,不弹插入提示
-    if (nearestColIdx !== 0 && nearestColIdx !== geom.colBounds.length - 1) {
+    //    横贯表格);最左边界(index 0)除外——飞书同款「最左边界不可拖」。
+    //    最右边界(index = length-1)同样响应插入提示:那里也是可拖边界
+    //    (官方 handle 在最后格右缘 5px),无提示会误导用户以为不可操作
+    if (nearestColIdx !== 0) {
       next = { kind: 'col', index: nearestColIdx, source: 'edge' }
     } else {
       next = null
     }
   }
+  // 列宽可拖光标兜底:官方插件把 resize-cursor 挂在 view.dom,但 hit-test
+  // 落到 TABLE 自身(最右边界 0.5px 条)时它的 domCellAround 找不到单元格,
+  // 类不会挂 —— 这里按「贴近任一可拖列边界」自己挂/摘,光标语义与官方一致
+  const nearDraggableCol =
+    nearestColIdx > 0 &&
+    withinTableX &&
+    Math.abs(px - geom.colBounds[nearestColIdx]) <= EDGE_THRESHOLD &&
+    nearestColDist <= nearestRowDist
+  const viewDom = editor.view.dom
+  if (nearDraggableCol) viewDom.classList.add('resize-cursor')
+  else if (!nearDraggableCol) viewDom.classList.remove('resize-cursor')
   const cur = dotHover.value
   if (next?.kind !== cur?.kind || next?.index !== cur?.index || next?.source !== cur?.source) {
     dotHover.value = next
