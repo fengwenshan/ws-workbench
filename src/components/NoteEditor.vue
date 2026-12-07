@@ -133,6 +133,10 @@ function onDocMouseUp(event: MouseEvent) {
   if (!(target instanceof Element)) return
   const img = target.closest('.note-prose img') as HTMLImageElement | null
   if (!img) return
+  // 点击图片时浏览器会生成 LI→img 的原生 Range,::selection 蓝底盖在正文文字上
+  // (PM 的 NodeSelection 是另一套,不受影响);清掉原生选区,蓝底立刻消失
+  const domSel = window.getSelection()
+  if (domSel && domSel.type === 'Range') domSel.removeAllRanges()
   const src = img.getAttribute('src') ?? ''
   // 已选中再点同一张 → 预览;否则进入选中态
   if (selectedImgSrc.value && selectedImgSrc.value === src) {
@@ -1394,17 +1398,26 @@ function updateActiveHeading() {
   background: var(--primary-soft);
 }
 /* 三态边框(对齐飞书):
-   hover = 浅蓝细框;点击选中 = 品牌蓝细框 + 放大镜光标(再单击进预览) */
+   hover = 品牌蓝半透明框(soft token 在白图上几乎不可见,这里用 primary 45%);
+   点击选中 = 品牌蓝 2px 框 + 放大镜光标(再单击进预览) */
 .note-prose [data-resize-container][data-node='image']:hover img {
-  outline: 1px solid var(--primary-soft);
+  outline: 1.5px solid color-mix(in srgb, var(--primary) 45%, transparent);
   outline-offset: 2px;
   border-radius: 8px;
 }
 .note-prose [data-resize-container].is-img-selected img {
-  outline: 1.5px solid var(--primary);
+  outline: 2px solid var(--primary);
   outline-offset: 2px;
   border-radius: 8px;
   cursor: zoom-in;
+}
+/* 点击图片时浏览器会给 LI→img 生成原生 Range,::selection 蓝底会盖在正文文字上
+   (PM 的 NodeSelection 与它并存);图片自己不参与文字选区 */
+.note-prose [data-resize-container][data-node='image']::selection {
+  background: transparent;
+}
+.note-prose [data-resize-container][data-node='image'] *::selection {
+  background: transparent;
 }
 .note-prose mark {
   padding: 0 2px;
