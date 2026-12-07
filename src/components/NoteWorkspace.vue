@@ -6,6 +6,7 @@ import NoteSidebar from './NoteSidebar.vue'
 import NoteOutline from './note/NoteOutline.vue'
 import type { LogLevel } from '@/types'
 import { parseNoteAssets } from '@/utils/note-assets'
+import { parseNoteHeadings } from '@/utils/note-text'
 
 /**
  * 笔记工作区：左侧大纲列 + 正文 + 右下附件浮层。
@@ -59,6 +60,8 @@ watch(
 )
 
 const assetCount = computed(() => parseNoteAssets(markdown.value).length)
+/** 正文里有没有标题:没有标题的笔记没有大纲可展开,左侧不显示展开 icon */
+const hasHeadings = computed(() => parseNoteHeadings(markdown.value).length > 0)
 
 function onEditorUpdate(value: string) {
   markdown.value = value
@@ -180,9 +183,10 @@ onBeforeUnmount(() => {
         @log="onLog"
       />
 
-      <!-- 收起时的大纲入口：浮在正文左上角，透明底，不占位 -->
+      <!-- 收起时的大纲入口：浮在正文左上角，透明底，不占位。
+           没有标题的笔记没有大纲可展开,不渲染 -->
       <button
-        v-if="!outlineOpen"
+        v-if="!outlineOpen && hasHeadings"
         type="button"
         class="note-outline-open"
         aria-label="展开大纲"
