@@ -72,9 +72,9 @@ function measureImage(imgEl: HTMLImageElement): HoverState | null {
   const node = editor.state.doc.nodeAt(pos)
   if (!node || node.type.name !== 'image') return null
   const local = toLocal(imgEl.getBoundingClientRect())
-  // 工具栏贴图片上缘居中;图片贴容器上缘时往下放,避免出滚动区被裁
-  const toolbarLeft = Math.max(0, local.left + imgEl.getBoundingClientRect().width / 2)
-  const toolbarTop = local.top > 40 ? local.top - 40 : local.top + 8
+  // 工具栏底边压在图片上缘(压线 4px,飞书同款);图片贴容器上缘时往内放,避免被裁
+  const toolbarLeft = Math.max(24, local.left + imgEl.getBoundingClientRect().width / 2)
+  const toolbarTop = local.top > 56 ? local.top - 36 : local.top + 8
   return { el: imgEl, pos, left: toolbarLeft, top: toolbarTop }
 }
 
@@ -183,14 +183,17 @@ onBeforeUnmount(() => {
   z-index: 12;
   pointer-events: none;
 }
+/* 白底圆角图标条(对齐飞书):内部分组留竖分隔线,底边压在图片上缘 */
 .image-toolbar {
   position: absolute;
   display: flex;
+  align-items: center;
   gap: 2px;
-  padding: 4px;
+  height: 40px;
+  padding: 0 6px;
   background: var(--bg-primary);
   border: 1px solid var(--border-color);
-  border-radius: 6px;
+  border-radius: 10px;
   box-shadow: var(--shadow-popover);
   transform: translateX(-50%);
   pointer-events: auto;
@@ -199,20 +202,30 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  font-size: 13px;
-  color: var(--text-primary);
+  width: 32px;
+  height: 32px;
+  font-size: 16px;
+  color: var(--text-secondary);
   background: transparent;
   border: none;
-  border-radius: 4px;
+  border-radius: 6px;
   cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 .image-toolbar__item:hover {
+  color: var(--text-primary);
   background: var(--bg-hover);
 }
+/* 当前对齐态:浅蓝底 + 品牌蓝(飞书选中键同款) */
 .image-toolbar__item.is-active {
   color: var(--primary);
   background: var(--primary-soft);
+}
+/* 分组分隔线:图标组之间的浅灰竖线 */
+.image-toolbar__sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--border-color);
 }
 </style>
