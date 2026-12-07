@@ -704,6 +704,10 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
 
   const EDGE_THRESHOLD = 8
   const CELL_LEFT_ZONE = 1 / 3
+  /** 行插入提示(蓝圆 + 预览线)只在靠近表左端时出现:飞书里插入动作发生在
+      行边界左端的小点上,悬停横线中部只是"加粗高亮"不出现插入 UI;
+      范围 = 左条 + 小点热区(表左 −24 ~ 表左 +36) */
+  const ROW_HINT_LEFT_ZONE = 36
   const withinTableY = py >= geom.rowBounds[0] - EDGE_THRESHOLD && py <= geom.rowBounds[geom.rowBounds.length - 1] + EDGE_THRESHOLD
   const withinTableX = px >= geom.colBounds[0] - EDGE_THRESHOLD && px <= geom.colBounds[geom.colBounds.length - 1] + EDGE_THRESHOLD
 
@@ -714,8 +718,12 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
 
   let next: { kind: 'col' | 'row'; index: number; source: 'dot' | 'edge' } | null = null
   if (withinTableY && nearestRowDist <= EDGE_THRESHOLD && nearestRowDist <= nearestColDist) {
-    // 1. 横线上 → 行提示（优先级最高，避免悬停横线误亮列线）
-    next = { kind: 'row', index: nearestRowIdx, source: 'edge' }
+    // 1. 横线上 → 行提示,但插入 UI 只在靠左端时出;线中部悬停不弹(飞书同款)
+    if (px <= geom.colBounds[0] + ROW_HINT_LEFT_ZONE) {
+      next = { kind: 'row', index: nearestRowIdx, source: 'edge' }
+    } else {
+      next = null
+    }
   } else if (withinTableX && nearestColDist <= EDGE_THRESHOLD && nearestColDist < nearestRowDist) {
     // 2. 竖线上 → 列提示
     next = { kind: 'col', index: nearestColIdx, source: 'edge' }
@@ -1059,6 +1067,19 @@ onBeforeUnmount(() => {
 .dot--row {
   margin-left: -6px;
   margin-top: -6px;
+}
+/* 灰点热区扩大到 22px 并压过 is-edge 蓝圆:鼠标靠近小点时命中灰点热区
+   (is-hover 亮蓝圆),远离时才轮到边缘联动的 is-edge——两者互斥不叠影,
+   点灰点与点蓝圆等效(insertAtDot),不用再"精确点蓝圆" */
+.dot--col,
+.dot--row {
+  z-index: 30;
+}
+.dot--col::before,
+.dot--row::before {
+  content: '';
+  position: absolute;
+  inset: -5px;
 }
 
 /* 小点悬停后的蓝色 + 圆按钮（20px，中心对齐灰点）与 tooltip，都在 wrapper 内 */
