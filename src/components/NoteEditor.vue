@@ -1375,9 +1375,23 @@ function updateActiveHeading() {
   display: block;
   width: fit-content;
 }
+/* 图片在 wrapper 里 display:inline 时底部留 baseline 空隙,wrapper 随之变高,
+   四角把手(锚 wrapper)与图片边缘脱节——块级化 + 上下 margin 归零(块间空隙
+   由容器的 margin-block 提供),把手圆心才能正对图片角 */
+.note-prose [data-resize-wrapper] img {
+  display: block;
+  margin-block: 0;
+}
+.note-prose [data-resize-container][data-node='image'] {
+  margin-block: 0.4em;
+}
+.note-prose [data-resize-wrapper] {
+  line-height: 0;
+}
 /* 四角缩放把手:默认是 0 尺寸的透明 div,补上品牌蓝圆点与抓取光标。
-   对齐豆包:把手只在图片选中时显示(单击选中,再单击预览),
-   悬停时也显示,方便直接拖拽缩放 */
+   官方把手锚在 wrapper 四角(top:0 / bottom:0 …),盒子整体落在图片内侧;
+   用 translate 外拉半个身位,让【圆心】正对图片角点(飞书同款,一半压在图外)。
+   transform 不影响 mousedown 命中(浏览器按视觉盒命中) */
 .note-prose [data-resize-handle] {
   width: 12px;
   height: 12px;
@@ -1388,6 +1402,18 @@ function updateActiveHeading() {
   z-index: 5;
   opacity: 0;
   transition: opacity 0.12s ease;
+}
+.note-prose [data-resize-handle='top-left'] {
+  transform: translate(-50%, -50%);
+}
+.note-prose [data-resize-handle='top-right'] {
+  transform: translate(50%, -50%);
+}
+.note-prose [data-resize-handle='bottom-left'] {
+  transform: translate(-50%, 50%);
+}
+.note-prose [data-resize-handle='bottom-right'] {
+  transform: translate(50%, 50%);
 }
 .note-prose [data-resize-container]:hover [data-resize-handle],
 .note-prose [data-resize-container].is-img-selected [data-resize-handle] {
