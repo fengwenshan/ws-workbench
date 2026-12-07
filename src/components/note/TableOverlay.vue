@@ -733,16 +733,16 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
       next = { kind: 'col', index: nearestColIdx, source: 'edge' }
     }
   } else if (cellLeft >= geom.colBounds[0] && px - cellLeft <= cellWidth * CELL_LEFT_ZONE) {
-    // 3. 单元格左缘 1/3 区域 → 该格所在行的行提示
-    let rowIdx = -1
-    const cellMidY = cellRect.top + cellRect.height / 2 - base.top
-    for (let i = 0; i < geom.rowBounds.length - 1; i += 1) {
-      if (cellMidY >= geom.rowBounds[i] && cellMidY < geom.rowBounds[i + 1]) {
-        rowIdx = i
-        break
+    // 3. 单元格左缘 1/3 且贴近该行上边界 → 该行的行提示。
+    //    x 与分支 1 同限(表左 +36 内)、y 与分支 1 同限(边界 ±8px):
+    //    用户规则是「只有小点身上才亮」,单元格中部悬停不该整行亮线
+    if (px <= geom.colBounds[0] + ROW_HINT_LEFT_ZONE && nearestRowDist <= EDGE_THRESHOLD) {
+      let rowIdx = nearestRowIdx
+      // 鼠标贴近的是哪条行边界,提示就落在哪条(与分支 1 一致,不再按 cell 中部算)
+      if (rowIdx >= 0 && rowIdx < geom.rowBounds.length - 1) {
+        next = { kind: 'row', index: rowIdx, source: 'edge' }
       }
     }
-    if (rowIdx >= 0) next = { kind: 'row', index: rowIdx, source: 'edge' }
   }
   const cur = dotHover.value
   if (next?.kind !== cur?.kind || next?.index !== cur?.index || next?.source !== cur?.source) {
