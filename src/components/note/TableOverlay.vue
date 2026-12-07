@@ -717,9 +717,10 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
     }
   } else if (withinTableX && nearestColDist <= EDGE_THRESHOLD && nearestColDist < nearestRowDist) {
     // 2. 竖线上 → 列提示,整条竖线任意高度都响应(蓝圆出现在列小点列,预览线
-    //    横贯表格);最左边界(index 0)除外——飞书同款「最左边界不可拖」,
-    //    在表左侧插列走独立的列小点
-    if (nearestColIdx !== 0) {
+    //    横贯表格);最左边界(index 0)与最右边界(index = length-1)除外:
+    //    最左不可拖(飞书同款),最右是列宽拖拽把手区(handle 5px 在最后格右缘),
+    //    这两处悬停交给原生 col-resize 光标,不弹插入提示
+    if (nearestColIdx !== 0 && nearestColIdx !== geom.colBounds.length - 1) {
       next = { kind: 'col', index: nearestColIdx, source: 'edge' }
     } else {
       next = null
