@@ -752,17 +752,25 @@ function onDocumentMouseDown(event: MouseEvent) {
   if (!(target instanceof Element)) return
   // 点浮层内部（菜单 / 工具栏 / 手柄）不关
   if (rootRef.value?.contains(target)) return
-  // 最右边界(表右缘 0.5px 条)上按下:官方 columnResizing 的 hit-test
-  // 只认单元格内(target 是 TABLE 自身时 domCellAround 失败),拖不动最后列宽;
-  // 这里自己接管这条带的拖拽:跟踪 mousemove 更新最后列 colwidth
+  // 最右边界(表右缘亮线)附近按下:官方 columnResizing 的 hit-test 只认
+  // 单元格内(target 是 TABLE 自身或表外空白时 domCellAround 失败),
+  // 拖不动最后列宽;这里自己接管:鼠标 x 在【最后边界 ±6px】、y 在表格纵向
+  // 范围内即启动,不依赖 target 是什么(亮线在,拖就该生效)
   const editor = props.editor
-  if (editor && !editor.isDestroyed && target.matches('table')) {
-    const t = target.getBoundingClientRect()
-    const px = event.clientX
-    if (t.right - px <= 6 && px >= t.left) {
-      startLastColResize(editor, t.right)
-      event.preventDefault()
-      return
+  if (editor && !editor.isDestroyed && hover.value) {
+    const g = hover.value.geom
+    const lastBound = g.colBounds[g.colBounds.length - 1]
+    const base = props.container?.getBoundingClientRect()
+    if (base) {
+      const px = event.clientX - base.left
+      const py = event.clientY - base.top
+      const nearX = Math.abs(px - lastBound) <= 6
+      const inY = py >= g.rowBounds[0] && py <= g.rowBounds[g.rowBounds.length - 1]
+      if (nearX && inY) {
+        startLastColResize(editor, base.left + lastBound)
+        event.preventDefault()
+        return
+      }
     }
   }
   // 点到表格单元格之外：清选中、关菜单
