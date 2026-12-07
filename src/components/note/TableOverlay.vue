@@ -724,10 +724,10 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
       next = null
     }
   } else if (withinTableX && nearestColDist <= EDGE_THRESHOLD && nearestColDist < nearestRowDist) {
-    // 2. 竖线上 → 列提示,仅当鼠标在竖线顶部段(表顶 ~ +40,列小点一列);
-    //    最左边界(index 0)除外——飞书同款「最左边界不可拖」,在表左侧
-    //    插列走独立的列小点
-    if (nearestColIdx !== 0 && py >= geom.rowBounds[0] && py <= geom.rowBounds[0] + COL_HINT_TOP_ZONE) {
+    // 2. 竖线上 → 列提示,整条竖线任意高度都响应(蓝圆出现在列小点列,预览线
+    //    横贯表格);最左边界(index 0)除外——飞书同款「最左边界不可拖」,
+    //    在表左侧插列走独立的列小点
+    if (nearestColIdx !== 0) {
       next = { kind: 'col', index: nearestColIdx, source: 'edge' }
     } else {
       next = null

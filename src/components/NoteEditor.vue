@@ -1486,11 +1486,13 @@ function updateActiveHeading() {
 }
 /* 原生 columnResizing 的列宽拖拽把手：官方插件在单元格右缘渲染 5px 宽的
    .column-resize-handle（Decoration.widget），保持官方几何不做改造——
-   只给它加深色底以便看见，悬停整行显示品牌蓝竖线由 .resize-cursor 完成 */
+   只给它加深色底以便看见。悬停边界时官方插件把 resize-cursor 类挂在
+   ProseMirror 根元素上,光标要让整个表格区域继承(col-resize) */
 .note-prose .column-resize-handle {
   background: transparent;
 }
-.note-prose .resize-cursor {
+.note-prose.resize-cursor,
+.note-prose.resize-cursor * {
   cursor: col-resize;
 }
 /* 占位提示：只在顶层空块显示，表格单元格里一律不显示
