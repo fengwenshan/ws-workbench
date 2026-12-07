@@ -86,9 +86,11 @@ function close() {
   emit('update:open', false)
 }
 
-/** 顺时针旋转 90°;奇数次(90/270)交换适应窗口的宽高基准,重新适应 */
+/** 顺时针旋转(累计角度):每次 +90 且不取模——若在 270→0 之间过渡,CSS 会
+    逆时针倒转 270°,视觉变成「反方向重置」;累计值让插值永远顺时针。
+    判断「奇数次(90/270)」用累计值 % 180;切图 / 重开时归零 */
 function rotate() {
-  rotation.value = (rotation.value + 90) % 360
+  rotation.value += 90
   if (rotation.value % 180 === 90) computeFit()
 }
 
