@@ -63,7 +63,14 @@ export function createNoteExtensions() {
       // 列宽拖拽用官方 prosemirror-tables 的 columnResizing 插件（resizable: true）：
       // 悬停列边界光标变 col-resize，拖动实时改列宽，松手写入 colwidth。
       // 行列插入 / 删除 / 表头切换的浮层 UI 由 TableOverlay 提供。
-      table: { resizable: true, cellMinWidth: 100, HTMLAttributes: { class: 'note-table' } },
+      table: {
+        resizable: true,
+        cellMinWidth: 100,
+        // 拖拽热区宽度(官方默认 5px):扩到 12px,鼠标在最右边界条上也能
+        // 直接拖最后一列宽;同时 handleMouseMove 会把 resize-cursor 挂上
+        handleWidth: 12,
+        HTMLAttributes: { class: 'note-table' },
+      },
       tableCell: { HTMLAttributes: { class: 'note-cell' } },
       tableHeader: { HTMLAttributes: { class: 'note-cell note-cell--head' } },
     }),

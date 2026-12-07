@@ -730,7 +730,9 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
   }
   // 列宽可拖光标兜底:官方插件把 resize-cursor 挂在 view.dom,但 hit-test
   // 落到 TABLE 自身(最右边界 0.5px 条)时它的 domCellAround 找不到单元格,
-  // 类不会挂 —— 这里按「贴近任一可拖列边界」自己挂/摘,光标语义与官方一致
+  // 类不会挂 —— 这里按「贴近任一可拖列边界」自己挂/摘,光标语义与官方一致。
+  // 最右边界可拖由官方 handleWidth(12px 热区)覆盖:鼠标在边界条上即进入热区,
+  // mousedown 直接激活官方拖拽,无需我们再合成事件
   const nearDraggableCol =
     nearestColIdx > 0 &&
     withinTableX &&
@@ -750,18 +752,87 @@ function onDocumentMouseDown(event: MouseEvent) {
   if (!(target instanceof Element)) return
   // 点浮层内部（菜单 / 工具栏 / 手柄）不关
   if (rootRef.value?.contains(target)) return
-  // 点到表格单元格之外：清选中、关菜单
+  // 最右边界(表右缘 0.5px 条)上按下:官方 columnResizing 的 hit-test
+  // 只认单元格内(target 是 TABLE 自身时 domCellAround 失败),拖不动最后列宽;
+  // 这里自己接管这条带的拖拽:跟踪 mousemove 更新最后列 colwidth
   const editor = props.editor
-  if (editor && !editor.view.dom.contains(target)) {
+  if (editor && !editor.isDestroyed && target.matches('table')) {
+    const t = target.getBoundingClientRect()
+    const px = event.clientX
+    if (t.right - px <= 6 && px >= t.left) {
+      startLastColResize(editor, t.right)
+      event.preventDefault()
+      return
+    }
+  }
+  // 点到表格单元格之外：清选中、关菜单
+  const hideNow = () => {
     clearSelection()
     closeMenu()
-    hide()
+  }
+  if (editor && !editor.view.dom.contains(target)) {
+    hideNow()
     return
   }
   if (!target.closest('td, th')) {
-    clearSelection()
-    closeMenu()
+    hideNow()
   }
+}
+
+/** 最右边界列宽自管拖拽:从起始 x 与最后列宽度跟踪 mousemove,
+    实时 setNodeMarkup 写 colwidth(与官方 draggedWidth/updateColumnWidth 等价) */
+function startLastColResize(editor: Editor, boundaryX: number) {
+  const state = editor.state
+  // 找鼠标附近(文档里第一个)表格
+  let tableNode: import('@tiptap/pm/model').Node | null = null
+  let tableStart = 0
+  state.doc.descendants((node, pos) => {
+    if (!tableNode && node.type.name === 'table') {
+      tableNode = node
+      tableStart = pos + 1
+      return false
+    }
+  })
+  if (!tableNode) return
+  const map = TableMap.get(tableNode)
+  const lastCol = map.width - 1
+  const startX = boundaryX
+  const startWidth = currentLastColWidth(state, tableStart, map, lastCol)
+  const doc = document
+  const onMove = (e: MouseEvent) => {
+    const width = Math.max(100, startWidth + (e.clientX - startX))
+    applyLastColWidth(editor, tableStart, map, lastCol, width)
+  }
+  const onUp = () => {
+    doc.removeEventListener('mousemove', onMove)
+    doc.removeEventListener('mouseup', onUp)
+  }
+  doc.addEventListener('mousemove', onMove)
+  doc.addEventListener('mouseup', onUp)
+}
+
+/** 当前 hover 表的最后列宽(取第一行最后格 colwidth 或实测宽度) */
+function currentLastColWidth(state: { doc: import('@tiptap/pm/model').Node }, tableStart: number, map: { width: number; map: number[] }, lastCol: number): number {
+  const cellPos = tableStart + map.map[lastCol]
+  const cell = state.doc.nodeAt(cellPos)
+  const colwidth = cell?.attrs.colwidth as number[] | undefined
+  return colwidth?.[colwidth.length - 1] ?? 100
+}
+
+/** 把 width 写进最后一列所有行最后格的 colwidth(一次事务) */
+function applyLastColWidth(editor: Editor, tableStart: number, map: { width: number; height: number; map: number[] }, lastCol: number, width: number) {
+  const tr = editor.state.tr
+  for (let row = 0; row < map.height; row += 1) {
+    const mapIndex = row * map.width + lastCol
+    if (row && map.map[mapIndex] === map.map[mapIndex - map.width]) continue
+    const pos = tableStart + map.map[mapIndex]
+    const cell = editor.state.doc.nodeAt(pos)
+    if (!cell) continue
+    const colwidth = (cell.attrs.colwidth as number[] | undefined)?.slice() ?? [100]
+    colwidth[colwidth.length - 1] = width
+    tr.setNodeMarkup(pos, null, { ...cell.attrs, colwidth })
+  }
+  if (tr.docChanged) editor.view.dispatch(tr)
 }
 
 function onKeydown(event: KeyboardEvent) {
