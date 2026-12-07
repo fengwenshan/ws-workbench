@@ -1352,7 +1352,6 @@ function updateActiveHeading() {
   max-width: 100%;
   height: auto;
   margin: 0.4em 0;
-  border-radius: 6px;
 }
 /* 图片对齐(data-align 由 ImageOverlay 写入,left 缺省不落属性)。
    data-align 渲染在 img 上;NodeView 链是 container > wrapper(relative) > img,
