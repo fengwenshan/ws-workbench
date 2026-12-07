@@ -1393,7 +1393,13 @@ function updateActiveHeading() {
 .note-prose [data-resize-handle]:hover {
   background: var(--primary-soft);
 }
-/* 选中态:图片外圈品牌蓝细框 + 放大镜光标(再单击进预览) */
+/* 三态边框(对齐飞书):
+   hover = 浅蓝细框;点击选中 = 品牌蓝细框 + 放大镜光标(再单击进预览) */
+.note-prose [data-resize-container][data-node='image']:hover img {
+  outline: 1px solid var(--primary-soft);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
 .note-prose [data-resize-container].is-img-selected img {
   outline: 1.5px solid var(--primary);
   outline-offset: 2px;
