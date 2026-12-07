@@ -836,13 +836,14 @@ onBeforeUnmount(() => {
            悬停列边界时光标变化即是提示,不渲染常显竖线 —— 每条列边界都亮
            一条蓝线会盖过表格自己的边框,hover 一进来满屏竖线 -->
 
-      <!-- 左上角表格手柄（left clamp 防被滚动容器左缘裁剪）：与表格顶对齐，
-           点击弹菜单，按住可整表拖动（draggable + dragstart 构造 PM 拖拽数据）。
+      <!-- 左上角表格手柄（left clamp 防被滚动容器左缘裁剪）：悬在表格正上方、
+           底缘离表格顶 10px —— y 向与左侧行小点列(从表顶开始)错开,不遮挡;
+           点击弹菜单,按住可整表拖动（draggable + dragstart 构造 PM 拖拽数据）。
            末尾追加行走表底边界的插入小点（dot--row 最后一个） -->
       <button
         type="button"
         class="table-handle"
-        :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 6}px` }"
+        :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 34}px` }"
         title="表格操作（按住拖动整表）"
         draggable="true"
         @dragstart="onHandleDragStart"
