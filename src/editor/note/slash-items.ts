@@ -142,6 +142,15 @@ export function createSlashItems(pickImages: () => void): SlashItem[] {
       run: (editor) =>
         editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
     },
+    {
+      id: 'highlight-block',
+      title: '高亮块',
+      group: '常用',
+      keywords: ['callout', 'highlight', 'gaoliangkuai', 'tip'],
+      icon: ICONS.bulb,
+      tone: 'orange',
+      run: (editor) => editor.chain().focus().setHighlightBlock().run(),
+    },
   ]
 }
 

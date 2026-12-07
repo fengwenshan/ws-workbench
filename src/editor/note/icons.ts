@@ -50,6 +50,8 @@ export const ICONS = {
     '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.4 3.6h11.2M6.6 8h7M2.4 12.4h11.2"/></svg>',
   alignJustify:
     '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.4 3.6h11.2M2.4 8h11.2M2.4 12.4h11.2"/></svg>',
+  bulb:
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M8 2.6a3.8 3.8 0 0 1 2.2 6.9c-.5.4-.8.8-.8 1.4v.3H6.6v-.3c0-.6-.3-1-.8-1.4A3.8 3.8 0 0 1 8 2.6ZM6.6 13h2.8M7.2 14.6h1.6"/></svg>',
 } as const
 
 export type IconName = keyof typeof ICONS

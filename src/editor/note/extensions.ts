@@ -11,6 +11,7 @@ import { common, createLowlight } from 'lowlight'
 import { Indent } from './indent'
 import { NoteCodeBlock } from './code-block'
 import { NoteImage } from './image'
+import { HighlightBlock } from './highlight-block'
 
 /**
  * 笔记编辑器的扩展集合。
@@ -59,6 +60,7 @@ export function createNoteExtensions() {
     }),
     Indent,
     NoteCodeBlock.configure({ lowlight, defaultLanguage: null }),
+    HighlightBlock,
     TableKit.configure({
       // 列宽拖拽用官方 prosemirror-tables 的 columnResizing 插件（resizable: true）：
       // 悬停列边界光标变 col-resize，拖动实时改列宽，松手写入 colwidth。

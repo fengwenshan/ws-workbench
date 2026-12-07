@@ -75,6 +75,7 @@ export const INSERT_SECTIONS: MenuSection[] = [
     items: [
       { id: 'insert:image', title: '图片', icon: ICONS.image, tone: 'green' },
       { id: 'insert:table', title: '表格', icon: ICONS.table, tone: 'green' },
+      { id: 'insert:highlight-block', title: '高亮块', icon: ICONS.bulb, tone: 'orange' },
     ],
   },
 ]

@@ -108,6 +108,31 @@ let mouseDownPoint: { x: number; y: number } | null = null
 function onDocMouseDown(event: MouseEvent) {
   const target = event.target
   if (!(target instanceof Element)) return
+  // 高亮块图标点击:循环换色(图标是 content::before,点击落在 content 区左侧 20px)
+  const blockEl = target.closest('.note-prose [data-highlight-block]')
+  if (blockEl) {
+    const content = blockEl.querySelector('.highlight-block__content') ?? blockEl
+    const contentRect = content.getBoundingClientRect()
+    // 图标区 = content 左侧 20px(与 ::before 宽度一致)
+    if (event.clientX - contentRect.left <= 20) {
+      const editorInstance = editor.value
+      if (editorInstance && !editorInstance.isDestroyed) {
+        const colors = ['orange', 'blue', 'green', 'purple']
+        const current = blockEl.getAttribute('data-color') ?? 'orange'
+        const next = colors[(colors.indexOf(current) + 1) % colors.length]
+        // 找到该节点位置并更新 color
+        const pos = editorInstance.view.posAtDOM(blockEl, 0)
+        editorInstance.view.dispatch(
+          editorInstance.state.tr.setNodeMarkup(pos - 1, null, {
+            ...editorInstance.state.doc.nodeAt(pos - 1)?.attrs,
+            color: next,
+          }),
+        )
+      }
+      event.preventDefault()
+      return
+    }
+  }
   // 缩放把手 / 对齐工具栏上的按下不算
   if (target.closest('[data-resize-handle]') || target.closest('.image-toolbar')) {
     mouseDownPoint = null
@@ -670,6 +695,23 @@ function insertBlock(kind: string, target: { pos: number; size: number }) {
   }
   if (kind === 'table') {
     instance.chain().focus().insertContentAt(end, buildTable() as JSONContent).run()
+  }
+  if (kind === 'highlight-block') {
+    // 高亮块:插入带一个空段落的容器,光标落进内容里
+    instance
+      .chain()
+      .focus()
+      .insertContentAt(end, [
+        {
+          type: 'highlightBlock',
+          content: [{ type: 'paragraph' }],
+        },
+        { type: 'paragraph' },
+      ])
+      .run()
+    // 光标移进高亮块内容区
+    const after = end + 2
+    instance.commands.setTextSelection(Math.min(after, instance.state.doc.content.size))
   }
 }
 
@@ -1267,6 +1309,59 @@ function updateActiveHeading() {
   flex: 1;
   min-width: 0;
 }
+/* 高亮块（对齐飞书 callout）：浅色底圆角容器,首列图标,内容区正常排版。
+   四色对齐飞书:橙(默认)/蓝/绿/紫;点击图标循环换色 */
+.note-prose [data-highlight-block] {
+  display: flex;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+}
+.note-prose [data-highlight-block] {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  column-gap: 10px;
+}
+/* 图标 = 容器 ::before(grid 首列),按 data-icon 显示 emoji,点击循环换色 */
+.note-prose [data-highlight-block]::before {
+  content: '💡';
+  font-size: 15px;
+  line-height: 1.5;
+  padding-top: 3px;
+  cursor: pointer;
+  user-select: none;
+}
+.note-prose [data-highlight-block][data-icon='warn']::before { content: '⚠️'; }
+.note-prose [data-highlight-block][data-icon='question']::before { content: '❓'; }
+.note-prose [data-highlight-block][data-icon='check']::before { content: '✅'; }
+.note-prose [data-highlight-block][data-icon='fire']::before { content: '🔥'; }
+.note-prose [data-highlight-block][data-icon='star']::before { content: '⭐'; }
+/* 内容 = grid 第二列:容器内的块级子节点自动落入第二列(grid 自动放置) */
+/* 内容区里的块间距压平(容器自带 padding,内部不再叠加 margin) */
+.note-prose [data-highlight-block] > * + * {
+  margin-top: 0.5em;
+}
+.note-prose [data-highlight-block][data-color='orange'] {
+  background: #fff7ed;
+  border-color: #fed7aa;
+}
+.note-prose [data-highlight-block][data-color='blue'] {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+.note-prose [data-highlight-block][data-color='green'] {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+}
+.note-prose [data-highlight-block][data-color='purple'] {
+  background: #faf5ff;
+  border-color: #e9d5ff;
+}
+.note-prose [data-highlight-block] > .highlight-block__content p.is-editor-empty:first-child::before {
+  content: none;
+}
+
 .note-prose blockquote {
   margin: 0.6em 0;
   padding: 2px 0 2px 12px;
