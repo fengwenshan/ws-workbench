@@ -703,31 +703,31 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
   }
 
   const EDGE_THRESHOLD = 8
-  /** 行/列插入提示(蓝圆 + 预览线)只在鼠标几乎正对小点时出现:飞书里插入
-      动作只发生在小点上。行方向:鼠标 x 在小点视觉中心(表左 −16)±12 内;
-      列方向:鼠标 y 在列小点视觉中心(表顶 −16)±12 内。超过这个范围悬停
-      线条只是高亮,不出现插入 UI */
+  /** 行/列插入提示(蓝圆 + 预览线)只在靠近对应小点时出现:飞书里插入动作
+      只发生在行列边界端点的小点上,悬停线中部只是高亮不出现插入 UI。
+      行方向:鼠标 x 在行小点视觉中心(表左 −16)±12 内;
+      列方向:鼠标在竖线顶部段(表顶 ~ 表顶 +40,列小点一列)内 */
   const DOT_PROXIMITY_X = 12
-  const DOT_PROXIMITY_Y = 12
-  /** 行小点 / 列小点的视觉中心在 container 坐标里的偏移:小点定位在
-      表左 −16 / 表顶 −16(wrapper 中心),与 CSS 的 dot 定位一一对应 */
+  const COL_HINT_TOP_ZONE = 40
+  /** 行小点的视觉中心在 container 坐标里的偏移:小点定位在
+      表左 −16(wrapper 中心),与 CSS 的 dot 定位一一对应 */
   const ROW_DOT_CENTER_X = -16
-  const COL_DOT_CENTER_Y = -16
   const withinTableY = py >= geom.rowBounds[0] - EDGE_THRESHOLD && py <= geom.rowBounds[geom.rowBounds.length - 1] + EDGE_THRESHOLD
   const withinTableX = px >= geom.colBounds[0] - EDGE_THRESHOLD && px <= geom.colBounds[geom.colBounds.length - 1] + EDGE_THRESHOLD
 
   let next: { kind: 'col' | 'row'; index: number; source: 'dot' | 'edge' } | null = null
   if (withinTableY && nearestRowDist <= EDGE_THRESHOLD && nearestRowDist <= nearestColDist) {
-    // 1. 横线上 → 行提示,仅当 x 落在小点视觉中心 ±12 内
+    // 1. 横线上 → 行提示,仅当 x 落在行小点视觉中心 ±12 内
     if (Math.abs(px - (geom.colBounds[0] + ROW_DOT_CENTER_X)) <= DOT_PROXIMITY_X) {
       next = { kind: 'row', index: nearestRowIdx, source: 'edge' }
     } else {
       next = null
     }
   } else if (withinTableX && nearestColDist <= EDGE_THRESHOLD && nearestColDist < nearestRowDist) {
-    // 2. 竖线上 → 列提示,仅当 y 落在列小点视觉中心 ±12 内;最左边界(index 0)
-    //    除外——飞书同款「最左边界不可拖」,在表左侧插列走独立的列小点
-    if (nearestColIdx !== 0 && Math.abs(py - (geom.rowBounds[0] + COL_DOT_CENTER_Y)) <= DOT_PROXIMITY_Y) {
+    // 2. 竖线上 → 列提示,仅当鼠标在竖线顶部段(表顶 ~ +40,列小点一列);
+    //    最左边界(index 0)除外——飞书同款「最左边界不可拖」,在表左侧
+    //    插列走独立的列小点
+    if (nearestColIdx !== 0 && py >= geom.rowBounds[0] && py <= geom.rowBounds[0] + COL_HINT_TOP_ZONE) {
       next = { kind: 'col', index: nearestColIdx, source: 'edge' }
     } else {
       next = null
