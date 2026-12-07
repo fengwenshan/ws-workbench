@@ -120,6 +120,10 @@ function onDocMouseDown(event: MouseEvent) {
     mouseDownPoint = null
     return
   }
+  // 图片上按下:阻止浏览器生成 LI→img 的原生选区(::selection 蓝底会盖住正文,
+  // 与 PM 的 NodeSelection 无关,只是浏览器默认行为);不 stopPropagation,
+  // PM 照常收到事件完成 NodeSelection
+  event.preventDefault()
   mouseDownPoint = { x: event.clientX, y: event.clientY }
 }
 
@@ -1398,17 +1402,16 @@ function updateActiveHeading() {
   background: var(--primary-soft);
 }
 /* 三态边框(对齐飞书):
-   hover = 品牌蓝半透明框(soft token 在白图上几乎不可见,这里用 primary 45%);
-   点击选中 = 品牌蓝 2px 框 + 放大镜光标(再单击进预览) */
+   hover = 品牌蓝 45% 框;点击选中 = 品牌蓝 2px 直角框 + 放大镜光标(再单击进预览)。
+   outline 会跟随元素的 border-radius,这里不加 radius,飞书是直角框。
+   选中规则多补一个 [data-node] 把特异性提到与 hover 相同,靠源码顺序覆盖 */
 .note-prose [data-resize-container][data-node='image']:hover img {
   outline: 1.5px solid color-mix(in srgb, var(--primary) 45%, transparent);
   outline-offset: 2px;
-  border-radius: 8px;
 }
-.note-prose [data-resize-container].is-img-selected img {
+.note-prose [data-resize-container][data-node='image'].is-img-selected img {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
-  border-radius: 8px;
   cursor: zoom-in;
 }
 /* 点击图片时浏览器会给 LI→img 生成原生 Range,::selection 蓝底会盖在正文文字上
