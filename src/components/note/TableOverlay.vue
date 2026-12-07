@@ -703,45 +703,30 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
   }
 
   const EDGE_THRESHOLD = 8
-  const CELL_LEFT_ZONE = 1 / 3
-  /** 行插入提示(蓝圆 + 预览线)只在靠近表左端时出现:飞书里插入动作发生在
-      行边界左端的小点上,悬停横线中部只是"加粗高亮"不出现插入 UI;
-      范围 = 左条 + 小点热区(表左 −24 ~ 表左 +36) */
-  const ROW_HINT_LEFT_ZONE = 36
+  /** 行/列插入提示(蓝圆 + 预览线)只在靠近对应小点时出现:飞书里插入动作
+      只发生在行列边界端点的小点上,悬停线中部只是高亮不出现插入 UI。
+      行方向:靠近行小点(x = 表左 ±24);列方向:靠近列小点(悬停列边界顶部
+      y = 表顶 ±24 的范围,与顶条小点列一致) */
+  const DOT_PROXIMITY_X = 24
+  const DOT_PROXIMITY_Y = 24
   const withinTableY = py >= geom.rowBounds[0] - EDGE_THRESHOLD && py <= geom.rowBounds[geom.rowBounds.length - 1] + EDGE_THRESHOLD
   const withinTableX = px >= geom.colBounds[0] - EDGE_THRESHOLD && px <= geom.colBounds[geom.colBounds.length - 1] + EDGE_THRESHOLD
 
-  // 单元格矩形（相对 container）
-  const cellRect = cell.getBoundingClientRect()
-  const cellLeft = cellRect.left - base.left
-  const cellWidth = cellRect.width
-
   let next: { kind: 'col' | 'row'; index: number; source: 'dot' | 'edge' } | null = null
   if (withinTableY && nearestRowDist <= EDGE_THRESHOLD && nearestRowDist <= nearestColDist) {
-    // 1. 横线上 → 行提示,但插入 UI 只在靠左端时出;线中部悬停不弹(飞书同款)
-    if (px <= geom.colBounds[0] + ROW_HINT_LEFT_ZONE) {
+    // 1. 横线上 → 行提示,仅当 x 靠近行小点(表左 ±24)
+    if (Math.abs(px - geom.colBounds[0]) <= DOT_PROXIMITY_X) {
       next = { kind: 'row', index: nearestRowIdx, source: 'edge' }
     } else {
       next = null
     }
   } else if (withinTableX && nearestColDist <= EDGE_THRESHOLD && nearestColDist < nearestRowDist) {
-    // 2. 竖线上 → 列提示;最左边界(index 0)除外——飞书同款「最左边界不可拖」,
-    //    在表左侧插入列走独立的列小点(dot--col 第 0 个),边界悬停不出线
-    if (nearestColIdx === 0) {
-      next = null
-    } else {
+    // 2. 竖线上 → 列提示,仅当 y 靠近列小点(表顶 ±24);最左边界(index 0)除外
+    //    ——飞书同款「最左边界不可拖」,在表左侧插列走独立的列小点
+    if (nearestColIdx !== 0 && Math.abs(py - geom.rowBounds[0]) <= DOT_PROXIMITY_Y) {
       next = { kind: 'col', index: nearestColIdx, source: 'edge' }
-    }
-  } else if (cellLeft >= geom.colBounds[0] && px - cellLeft <= cellWidth * CELL_LEFT_ZONE) {
-    // 3. 单元格左缘 1/3 且贴近该行上边界 → 该行的行提示。
-    //    x 与分支 1 同限(表左 +36 内)、y 与分支 1 同限(边界 ±8px):
-    //    用户规则是「只有小点身上才亮」,单元格中部悬停不该整行亮线
-    if (px <= geom.colBounds[0] + ROW_HINT_LEFT_ZONE && nearestRowDist <= EDGE_THRESHOLD) {
-      let rowIdx = nearestRowIdx
-      // 鼠标贴近的是哪条行边界,提示就落在哪条(与分支 1 一致,不再按 cell 中部算)
-      if (rowIdx >= 0 && rowIdx < geom.rowBounds.length - 1) {
-        next = { kind: 'row', index: rowIdx, source: 'edge' }
-      }
+    } else {
+      next = null
     }
   }
   const cur = dotHover.value
