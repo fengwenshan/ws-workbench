@@ -470,6 +470,35 @@ function onNodeChange(payload: { node: unknown; pos: number }) {
       activeBlock.value = null
       return
     }
+    // 高亮块(callout)是【一整块】:内容里的段落/标题不显示块手柄(飞书同款,
+    // 用户反馈图一红框),操作由块自身的左上手柄承担;悬停内容区时显示
+    // highlightBlock 块的手柄(pos = 容器自身,选区铺满整块)
+    if (
+      typeName === 'highlightBlock' ||
+      (parent && parent.type.name === 'highlightBlock')
+    ) {
+      // 容器 pos:内容块 pos 回退 —— resolve 向上直到 highlightBlock
+      let blockPos = payload.pos
+      if (parent && parent.type.name === 'highlightBlock') {
+        for (let d = $pos.depth; d >= 0; d -= 1) {
+          if ($pos.node(d).type.name === 'highlightBlock') {
+            blockPos = $pos.before(d)
+            break
+          }
+        }
+      }
+      const blockNode = instance.state.doc.nodeAt(blockPos)
+      activeBlock.value = {
+        pos: blockPos,
+        size: blockNode?.nodeSize ?? size,
+        type: 'highlightBlock',
+        empty: false,
+        icon: ICONS.bulb,
+      }
+      const dom = instance.view.nodeDOM(blockPos) as HTMLElement | null
+      handleBridgeHeight.value = Math.max(24, Math.min(480, Math.round(dom?.getBoundingClientRect().height ?? 24)))
+      return
+    }
     activeBlock.value = {
       pos: payload.pos,
       size,
