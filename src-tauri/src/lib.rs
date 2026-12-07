@@ -1535,6 +1535,7 @@ pub fn run() {
             commands::clipboard_stats,
             commands::clipboard_copy,
             commands::clipboard_copy_image,
+            commands::clipboard_write_image_bytes,
             commands::clipboard_delete,
             commands::clipboard_clear,
             commands::clipboard_export_image,

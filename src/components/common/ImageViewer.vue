@@ -9,25 +9,31 @@ import {
   PlusOutlined,
   RightOutlined,
   MinusOutlined,
+  RotateRightOutlined,
 } from '@ant-design/icons-vue'
+import { writeImageBytesToClipboard } from '@/api/clipboard'
 import type { LogLevel } from '@/types'
 
 /**
- * 笔记图片全屏预览(对齐飞书/豆包的查看器):
+ * 通用图片查看器(全屏遮罩):笔记图片预览、LanLink 聊天大图、上传面板附件预览共用。
  *
- * - 暗色遮罩 + 居中大图,底部工具栏:◀ n/N ▶ 翻页 | 缩小 百分比 放大 适应窗口 | 复制 下载
+ * - 暗色遮罩 + 居中大图,底部工具栏:◀ n/N ▶ 翻页 | 缩小 百分比 放大 适应窗口 旋转 | 复制 下载
  * - 缩放:按钮 ±25%、Ctrl/普通滚轮 ±10%、双击切换 100% ↔ 适应窗口;放大后按住图片拖拽平移
+ * - 旋转:每次顺时针 90°(快捷键 R),随缩放一起 transform
  * - 关闭:右上角 ×、Esc、点遮罩空白
  *
- * 图片地址直接进 <img src>:demo 是 objectURL,应用内是 wst-img 协议按需解密,
- * 两条链路都不落临时文件。复制 / 下载用 fetch → blob,失败给可见提示并记日志。
+ * 图片地址直接进 <img src>:objectURL / wst-img / wsclip 协议都可用,不落临时文件。
+ * 复制:Tauri 环境走 clipboard_write_image_bytes 命令写系统剪贴板(微信/钉钉可贴),
+ * web 环境退回 ClipboardItem。
  */
 const props = defineProps<{
   open: boolean
-  /** 正文里全部图片地址,预览在其间切换 */
+  /** 全部图片地址,预览在其间切换;单图传一项即可 */
   images: string[]
   /** 初始聚焦第几张(0 起) */
-  startIndex: number
+  startIndex?: number
+  /** 查看器标题(alt 文案,下载文件名兜底),不传用「图片」 */
+  title?: string
 }>()
 
 const emit = defineEmits<{
@@ -62,6 +68,8 @@ let lastClickTime = 0
 const total = computed(() => props.images.length)
 const currentSrc = computed(() => props.images[index.value] ?? '')
 const percent = computed(() => `${Math.round(scale.value * 100)}%`)
+/** 顺时针累计旋转角度(90° 步进;旋转不改尺寸属性,靠 transform 转) */
+const rotation = ref(0)
 /** 大图直接按缩放后的视觉尺寸渲染,平移由 transform 完成 */
 const displaySize = computed(() => {
   const n = natural.value
@@ -76,6 +84,12 @@ const canNext = computed(() => index.value < total.value - 1)
 
 function close() {
   emit('update:open', false)
+}
+
+/** 顺时针旋转 90°;奇数次(90/270)交换适应窗口的宽高基准,重新适应 */
+function rotate() {
+  rotation.value = (rotation.value + 90) % 360
+  if (rotation.value % 180 === 90) computeFit()
 }
 
 /** 适应窗口:容器与图片留 80px 呼吸边,超宽图最小缩到 0.1 */
@@ -171,6 +185,7 @@ function onKeydown(event: KeyboardEvent) {
   else if (event.key === '+' || event.key === '=') zoomIn()
   else if (event.key === '-') zoomOut()
   else if (event.key === '0') fitWindow()
+  else if (event.key.toLowerCase() === 'r') rotate()
 }
 
 /** 从地址提取下载文件名:wst-img 没有文件名,用序号兜底 */
@@ -195,9 +210,20 @@ async function fetchBlob(src: string): Promise<Blob> {
 async function copyImage() {
   try {
     const blob = await fetchBlob(currentSrc.value)
-    // ClipboardItem 的键是 MIME 类型(如 image/png),blob.type 就是它
-    await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })])
-    message.success('已复制图片')
+    // Tauri:走后端命令写系统剪贴板(PNG + TIFF 双表示,微信/钉钉可稳定粘贴);
+    // ClipboardItem 在 Tauri WebView 上通常不可用或写不出系统级图片。
+    // web demo:直接 ClipboardItem
+    const bytes = new Uint8Array(await blob.arrayBuffer())
+    let ok = false
+    try {
+      await writeImageBytesToClipboard(bytes)
+      ok = true
+    } catch {
+      // 命令不存在(web 环境)或写失败:退回 ClipboardItem
+      await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })])
+      ok = true
+    }
+    if (ok) message.success('已复制图片')
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     message.error('复制失败')
@@ -225,12 +251,16 @@ async function downloadImage() {
   }
 }
 
-// 打开 / 切图:重置失败态,等图片量出自然尺寸后适应窗口
+/** 查看器标题(alt / 兜底文件名):单图场景调用方传 message.file_name 等 */
+const viewerTitle = computed(() => props.title ?? '图片预览')
+
+// 打开 / 切图:重置失败态与旋转,等图片量出自然尺寸后适应窗口
 watch(
   () => [props.open, index.value] as const,
   ([open]) => {
     broken.value = false
     animating.value = true
+    rotation.value = 0
     if (open) natural.value = null
   },
 )
@@ -250,7 +280,7 @@ function onImgError() {
 watch(
   () => props.open,
   (open) => {
-    if (open) index.value = Math.min(Math.max(0, props.startIndex), Math.max(0, props.images.length - 1))
+    if (open) index.value = Math.min(Math.max(0, props.startIndex ?? 0), Math.max(0, props.images.length - 1))
   },
 )
 
@@ -279,9 +309,10 @@ onBeforeUnmount(() => {
           v-if="!broken"
           ref="imgRef"
           :src="currentSrc"
+          :alt="viewerTitle"
           class="img-preview-image"
           :class="{ 'is-dragging': dragging }"
-          :style="{ ...displaySize, transform: `translate(${offset.x}px, ${offset.y}px)`, transition: animating ? 'transform 0.15s ease, width 0.15s ease, height 0.15s ease' : 'none' }"
+          :style="{ ...displaySize, transform: `translate(${offset.x}px, ${offset.y}px) rotate(${rotation}deg)`, transition: animating ? 'transform 0.15s ease, width 0.15s ease, height 0.15s ease' : 'none' }"
           draggable="false"
           @load="onImgLoad"
           @error="onImgError"
@@ -312,6 +343,9 @@ onBeforeUnmount(() => {
         </button>
         <button type="button" class="img-preview-btn" title="适应窗口 (0)" @click="fitWindow">
           <OneToOneOutlined />
+        </button>
+        <button type="button" class="img-preview-btn" title="旋转 (R)" @click="rotate">
+          <RotateRightOutlined />
         </button>
         <span class="img-preview-sep" />
         <button type="button" class="img-preview-btn" title="复制图片" @click="copyImage">

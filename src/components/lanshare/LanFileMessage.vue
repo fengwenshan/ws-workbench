@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { message as antMessage } from 'ant-design-vue'
 import { type ChatMessage, type SendProgress } from '@/api/lanshare'
 import { openFile, revealPath, fileExists } from '@/api/system'
 import { formatBytes } from '@/components/cleaner/format'
+import ImageViewer from '@/components/common/ImageViewer.vue'
 import { loadLanShareImagePreview } from './imagePreviewCache'
 
 /**
@@ -126,21 +127,6 @@ const showImageSkeleton = computed(
     shouldBeOnDisk.value &&
     localPresence.value === 'checking',
 )
-
-function closeViewer() {
-  viewerOpen.value = false
-}
-
-function onViewerKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') closeViewer()
-}
-
-watch(viewerOpen, (open) => {
-  if (open) window.addEventListener('keydown', onViewerKeydown)
-  else window.removeEventListener('keydown', onViewerKeydown)
-})
-
-onBeforeUnmount(() => window.removeEventListener('keydown', onViewerKeydown))
 
 const percent = computed(() => {
   const p = props.progress
@@ -287,15 +273,13 @@ async function openFolderAction() {
     </div>
   </div>
 
-  <!-- 大图预览：点遮罩 / Esc 关闭，不额外引入图片查看器依赖 -->
-  <Teleport to="body">
-    <div v-if="viewerOpen && previewSrc" class="image-viewer" @click="closeViewer">
-      <img :src="previewSrc" :alt="message.file_name || '图片预览'" @click.stop />
-      <button class="image-viewer-close" type="button" aria-label="关闭预览" @click="closeViewer">
-        ×
-      </button>
-    </div>
-  </Teleport>
+  <!-- 大图预览:通用查看器(缩放/旋转/复制/下载),Esc / 遮罩 / × 关闭;
+       LanShare 没有全局日志出口,失败只在 toast 里提示 -->
+  <ImageViewer
+    v-model:open="viewerOpen"
+    :images="previewSrc ? [previewSrc] : []"
+    :title="message.file_name || '图片预览'"
+  />
 </template>
 
 <style scoped>
@@ -465,43 +449,5 @@ async function openFolderAction() {
 .pill-btn.is-primary {
   border-color: var(--primary);
   color: var(--primary);
-}
-
-/* 大图预览：铺满窗口的遮罩，图片按比例缩到视口内 */
-.image-viewer {
-  position: fixed;
-  inset: 0;
-  z-index: 3000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 32px;
-  background: rgba(15, 23, 42, 0.82);
-  cursor: zoom-out;
-}
-.image-viewer img {
-  max-width: 92vw;
-  max-height: 88vh;
-  border-radius: var(--radius-md);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
-  object-fit: contain;
-  cursor: default;
-}
-.image-viewer-close {
-  position: absolute;
-  top: 16px;
-  right: 20px;
-  width: 32px;
-  height: 32px;
-  border: none;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.16);
-  color: #fff;
-  font-size: 20px;
-  line-height: 1;
-  cursor: pointer;
-}
-.image-viewer-close:hover {
-  background: rgba(255, 255, 255, 0.28);
 }
 </style>

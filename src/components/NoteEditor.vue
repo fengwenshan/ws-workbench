@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { EditorContent, useEditor } from '@tiptap/vue-3'
 import { DragHandle } from '@tiptap/extension-drag-handle-vue-3'
 import { NodeRange } from '@tiptap/extension-node-range'
@@ -20,7 +20,7 @@ import FormatBubble from './note/FormatBubble.vue'
 import SlashMenu from './note/SlashMenu.vue'
 import TableOverlay from './note/TableOverlay.vue'
 import ImageOverlay from './note/ImageOverlay.vue'
-import ImagePreview from './note/ImagePreview.vue'
+import ImageViewer from './common/ImageViewer.vue'
 
 /**
  * 笔记编辑器（块编辑器，交互对齐飞书文档）。
@@ -77,7 +77,32 @@ function openImagePreview(imgEl: HTMLImageElement) {
   previewOpen.value = true
 }
 
-// ========== 图片单击预览(按下/抬起位移小于 4px 才算单击) ==========
+/**
+ * 图片单击两段式(对齐豆包):第一次单击 = 选中(蓝框 + 四角把手常显 + 放大镜光标),
+ * 选中态下再单击同一张 = 打开预览;单击其它位置 = 取消选中。
+ * 按下抬起位移 > 4px 视为缩放/拖拽,不算单击。
+ */
+const selectedImgSrc = ref<string | null>(null)
+
+// 选中态 class 同步到 resize 容器(NodeView DOM 不能用 Vue 绑定,直接操作 class)
+watchEffect(() => {
+  const doc = docRef.value
+  if (!doc) return
+  const src = selectedImgSrc.value
+  doc.querySelectorAll<HTMLElement>('[data-resize-container].is-img-selected').forEach((el) => {
+    el.classList.remove('is-img-selected')
+  })
+  if (!src) return
+  const containers = doc.querySelectorAll<HTMLElement>('[data-resize-container]')
+  for (const container of containers) {
+    const img = container.querySelector<HTMLImageElement>('img')
+    if (img && (img.getAttribute('src') ?? '') === src) {
+      container.classList.add('is-img-selected')
+      break
+    }
+  }
+})
+
 let mouseDownPoint: { x: number; y: number } | null = null
 
 function onDocMouseDown(event: MouseEvent) {
@@ -88,21 +113,34 @@ function onDocMouseDown(event: MouseEvent) {
     mouseDownPoint = null
     return
   }
-  const img = target.closest('.note-prose img')
-  mouseDownPoint = img ? { x: event.clientX, y: event.clientY } : null
+  const img = target.closest('.note-prose img') as HTMLImageElement | null
+  if (!img) {
+    // 点到图片外:取消选中
+    selectedImgSrc.value = null
+    mouseDownPoint = null
+    return
+  }
+  mouseDownPoint = { x: event.clientX, y: event.clientY }
 }
 
 function onDocMouseUp(event: MouseEvent) {
   const down = mouseDownPoint
   mouseDownPoint = null
   if (!down) return
-  // 位移超阈值:缩放 / 拖拽,不打开预览
+  // 位移超阈值:缩放 / 拖拽,不算单击
   if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 4) return
   const target = event.target
   if (!(target instanceof Element)) return
   const img = target.closest('.note-prose img') as HTMLImageElement | null
   if (!img) return
-  openImagePreview(img)
+  const src = img.getAttribute('src') ?? ''
+  // 已选中再点同一张 → 预览;否则进入选中态
+  if (selectedImgSrc.value && selectedImgSrc.value === src) {
+    selectedImgSrc.value = null
+    openImagePreview(img)
+  } else {
+    selectedImgSrc.value = src
+  }
 }
 
 /**
@@ -943,7 +981,7 @@ function updateActiveHeading() {
       </div>
     </div>
 
-    <ImagePreview
+    <ImageViewer
       v-model:open="previewOpen"
       :images="previewImages"
       :start-index="previewStart"
@@ -1330,15 +1368,23 @@ function updateActiveHeading() {
   display: block;
   width: fit-content;
 }
-/* 四角缩放把手:默认是 0 尺寸的透明 div,补上品牌蓝小方块与抓取光标 */
+/* 四角缩放把手:默认是 0 尺寸的透明 div,补上品牌蓝圆点与抓取光标。
+   对齐豆包:把手只在图片选中时显示(单击选中,再单击预览),
+   悬停时也显示,方便直接拖拽缩放 */
 .note-prose [data-resize-handle] {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   background: var(--bg-primary);
   border: 1.5px solid var(--primary);
-  border-radius: 3px;
+  border-radius: 50%;
   cursor: nwse-resize;
   z-index: 5;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.note-prose [data-resize-container]:hover [data-resize-handle],
+.note-prose [data-resize-container].is-img-selected [data-resize-handle] {
+  opacity: 1;
 }
 .note-prose [data-resize-handle='top-right'],
 .note-prose [data-resize-handle='bottom-left'] {
@@ -1346,6 +1392,13 @@ function updateActiveHeading() {
 }
 .note-prose [data-resize-handle]:hover {
   background: var(--primary-soft);
+}
+/* 选中态:图片外圈品牌蓝细框 + 放大镜光标(再单击进预览) */
+.note-prose [data-resize-container].is-img-selected img {
+  outline: 1.5px solid var(--primary);
+  outline-offset: 2px;
+  border-radius: 8px;
+  cursor: zoom-in;
 }
 .note-prose mark {
   padding: 0 2px;

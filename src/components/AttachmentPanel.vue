@@ -13,6 +13,8 @@ import {
 import { pickFiles, pickSavePath } from '@/utils/dialog'
 import { checkDir } from '@/api/system'
 import AttachmentPreview from '@/components/AttachmentPreview.vue'
+import ImageViewer from '@/components/common/ImageViewer.vue'
+import { noteImageUrl } from '@/utils/note-assets'
 import { basename } from '@/utils/path'
 import { formatDateTime } from '@/utils/time'
 
@@ -138,15 +140,27 @@ async function uploadPaths(paths: string[]) {
 }
 
 // ========== 预览 / 下载 ==========
-// 预览由 AttachmentPreview 走 `wst-img` 协议按需解密渲染，不落临时文件；
-// 旧的「打开」（解密到系统临时目录再交给默认程序）已移除。
+// 图片附件走通用 ImageViewer 全屏查看器(缩放/旋转/复制/下载),地址是 wst-img
+// 协议按需解密,不落临时文件;其他类型保留 AttachmentPreview 的占位提示。
+// 旧的「打开」(解密到系统临时目录再交给默认程序)已移除。
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif'])
 const previewOpen = ref(false)
 const previewMeta = ref<AttachmentMeta | null>(null)
+/** 图片预览地址(wst-img 协议,只有图片附件才有值) */
+const previewUrl = ref('')
 
 function openPreview(meta: AttachmentMeta) {
   previewMeta.value = meta
-  previewOpen.value = true
+  const ext = (meta.ext || '').toLowerCase()
+  if (IMAGE_EXTS.has(ext)) {
+    previewUrl.value = noteImageUrl(meta.id, ext, meta.dir)
+    viewerOpen.value = true
+  } else {
+    previewOpen.value = true
+  }
 }
+
+const viewerOpen = ref(false)
 
 async function handleDownload(meta: AttachmentMeta) {
   const target = await pickSavePath(meta.name)
@@ -462,7 +476,14 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 预览：图像走 wst-img 协议按需解密，不落临时文件；其他类型给出下载提示 -->
+    <!-- 图片预览:通用查看器(wst-img 协议按需解密,不落临时文件) -->
+    <ImageViewer
+      v-model:open="viewerOpen"
+      :images="previewUrl ? [previewUrl] : []"
+      :title="previewMeta?.name"
+      @log="(level, msg) => emit('log', level, msg)"
+    />
+    <!-- 非图片类型:给出下载提示 -->
     <AttachmentPreview v-model:open="previewOpen" :meta="previewMeta" />
   </div>
 </template>
