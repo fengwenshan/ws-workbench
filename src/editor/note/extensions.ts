@@ -6,11 +6,11 @@ import { Highlight } from '@tiptap/extension-highlight'
 import { Color, TextStyle } from '@tiptap/extension-text-style'
 import { TextAlign } from '@tiptap/extension-text-align'
 import { Placeholder } from '@tiptap/extension-placeholder'
-import { Image } from '@tiptap/extension-image'
 import { Markdown } from '@tiptap/markdown'
 import { common, createLowlight } from 'lowlight'
 import { Indent } from './indent'
 import { NoteCodeBlock } from './code-block'
+import { NoteImage } from './image'
 
 /**
  * 笔记编辑器的扩展集合。
@@ -73,7 +73,18 @@ export function createNoteExtensions() {
     TextStyle,
     Color,
     TextAlign.configure({ types: ['heading', 'paragraph'] }),
-    Image.configure({ inline: false, allowBase64: true }),
+    // 图片:四角拖拽缩放(官方 ResizableNodeView,锁宽高比,尺寸写进节点属性随
+    // HTML 落盘);对齐(data-align)与单击预览由 NoteEditor / ImageOverlay 承担
+    NoteImage.configure({
+      inline: false,
+      allowBase64: true,
+      resize: {
+        enabled: true,
+        directions: ['top-left', 'top-right', 'bottom-left', 'bottom-right'],
+        minWidth: 60,
+        alwaysPreserveAspectRatio: true,
+      },
+    }),
     // 占位提示全部移除（用户要求：空白行只要获取焦点即可，不放提示语）
     Placeholder.configure({
       placeholder: () => '',

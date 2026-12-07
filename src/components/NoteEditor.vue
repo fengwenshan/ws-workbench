@@ -19,6 +19,8 @@ import BlockMenu from './note/BlockMenu.vue'
 import FormatBubble from './note/FormatBubble.vue'
 import SlashMenu from './note/SlashMenu.vue'
 import TableOverlay from './note/TableOverlay.vue'
+import ImageOverlay from './note/ImageOverlay.vue'
+import ImagePreview from './note/ImagePreview.vue'
 
 /**
  * 笔记编辑器（块编辑器，交互对齐飞书文档）。
@@ -55,6 +57,53 @@ const emit = defineEmits<{
 
 const scrollRef = ref<HTMLElement | null>(null)
 const docRef = ref<HTMLElement | null>(null)
+
+// ========== 图片预览 ==========
+/** 预览浮层状态:打开时从正文收集全部图片,定位到被点的那张 */
+const previewOpen = ref(false)
+const previewImages = ref<string[]>([])
+const previewStart = ref(0)
+
+/** 从正文收集全部图片地址(DOM 是渲染真相,objectURL / wst-img 都直接可用) */
+function openImagePreview(imgEl: HTMLImageElement) {
+  const doc = docRef.value
+  if (!doc) return
+  const all = Array.from(doc.querySelectorAll<HTMLImageElement>('.note-prose img'))
+  const images = all.map((el) => el.getAttribute('src') ?? '').filter(Boolean)
+  if (images.length === 0) return
+  const index = Math.max(0, all.indexOf(imgEl))
+  previewImages.value = images
+  previewStart.value = index
+  previewOpen.value = true
+}
+
+// ========== 图片单击预览(按下/抬起位移小于 4px 才算单击) ==========
+let mouseDownPoint: { x: number; y: number } | null = null
+
+function onDocMouseDown(event: MouseEvent) {
+  const target = event.target
+  if (!(target instanceof Element)) return
+  // 缩放把手 / 对齐工具栏上的按下不算
+  if (target.closest('[data-resize-handle]') || target.closest('.image-toolbar')) {
+    mouseDownPoint = null
+    return
+  }
+  const img = target.closest('.note-prose img')
+  mouseDownPoint = img ? { x: event.clientX, y: event.clientY } : null
+}
+
+function onDocMouseUp(event: MouseEvent) {
+  const down = mouseDownPoint
+  mouseDownPoint = null
+  if (!down) return
+  // 位移超阈值:缩放 / 拖拽,不打开预览
+  if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 4) return
+  const target = event.target
+  if (!(target instanceof Element)) return
+  const img = target.closest('.note-prose img') as HTMLImageElement | null
+  if (!img) return
+  openImagePreview(img)
+}
 
 /**
  * DragHandle 的嵌套配置必须是【组件外常量】：模板里内联对象每次渲染都是新引用，
@@ -685,6 +734,8 @@ function onContextMenu(event: MouseEvent) {
 onMounted(() => {
   docRef.value?.addEventListener('dragstart', onDragStart, true)
   docRef.value?.addEventListener('contextmenu', onContextMenu)
+  docRef.value?.addEventListener('mousedown', onDocMouseDown, true)
+  docRef.value?.addEventListener('mouseup', onDocMouseUp, true)
   void nextTick(updateActiveHeading)
 })
 
@@ -753,6 +804,8 @@ async function insertImages(files: File[], position: number | null = null) {
 // ========== 卸载 ==========
 onBeforeUnmount(() => {
   destroyed = true
+  docRef.value?.removeEventListener('mousedown', onDocMouseDown, true)
+  docRef.value?.removeEventListener('mouseup', onDocMouseUp, true)
   if (emitTimer) {
     window.clearTimeout(emitTimer)
     emitTimer = undefined
@@ -886,8 +939,16 @@ function updateActiveHeading() {
         </DragHandle>
 
         <TableOverlay :editor="editor" :container="docRef" :tick="overlayTick" />
+        <ImageOverlay :editor="editor" :container="docRef" :tick="overlayTick" />
       </div>
     </div>
+
+    <ImagePreview
+      v-model:open="previewOpen"
+      :images="previewImages"
+      :start-index="previewStart"
+      @log="(level, msg) => emit('log', level, msg)"
+    />
 
     <div v-if="showStatus !== false" class="note-editor__status">
       <span>{{ wordCount }} 字</span>
@@ -1246,6 +1307,45 @@ function updateActiveHeading() {
   height: auto;
   margin: 0.4em 0;
   border-radius: 6px;
+}
+/* 图片对齐(data-align 由 ImageOverlay 写入,left 缺省不落属性)。
+   data-align 渲染在 img 上;NodeView 链是 container > wrapper(relative) > img,
+   img 铺满 wrapper,margin 要加在 container 上,用 :has 反查;
+   无容器的老笔记裸 img 直接生效 */
+.note-prose img[data-align='center'],
+.note-prose [data-resize-container]:has(img[data-align='center']) {
+  margin-inline: auto;
+}
+.note-prose img[data-align='right'],
+.note-prose [data-resize-container]:has(img[data-align='right']) {
+  margin-left: auto;
+  margin-right: 0;
+}
+/* 官方 ResizableNodeView 外壳:容器让出宽度自适应,wrapper 相对定位放手柄。
+   图片带 width 属性时官方直接把 px 写在 img 上,容器要跟随而不是撑满整行 */
+.note-prose [data-resize-container] {
+  max-width: 100%;
+}
+.note-prose [data-resize-container][data-node='image'] {
+  display: block;
+  width: fit-content;
+}
+/* 四角缩放把手:默认是 0 尺寸的透明 div,补上品牌蓝小方块与抓取光标 */
+.note-prose [data-resize-handle] {
+  width: 10px;
+  height: 10px;
+  background: var(--bg-primary);
+  border: 1.5px solid var(--primary);
+  border-radius: 3px;
+  cursor: nwse-resize;
+  z-index: 5;
+}
+.note-prose [data-resize-handle='top-right'],
+.note-prose [data-resize-handle='bottom-left'] {
+  cursor: nesw-resize;
+}
+.note-prose [data-resize-handle]:hover {
+  background: var(--primary-soft);
 }
 .note-prose mark {
   padding: 0 2px;
