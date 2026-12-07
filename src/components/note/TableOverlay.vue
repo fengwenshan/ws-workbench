@@ -773,10 +773,13 @@ function onDocumentMouseDown(event: MouseEvent) {
       }
     }
   }
-  // 点到表格单元格之外：清选中、关菜单
+  // 点到表格单元格之外：清选中、关菜单、收起悬停浮层。
+  // hide 一并执行:点击不产生 mousemove(按下前鼠标已停在目标上),若只清
+  // 选区不清 hover,点击标题等正文区域后表格浮层会一直亮着(用户截图的残留)
   const hideNow = () => {
     clearSelection()
     closeMenu()
+    hide()
   }
   if (editor && !editor.view.dom.contains(target)) {
     hideNow()
