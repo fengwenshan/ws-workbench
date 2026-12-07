@@ -103,6 +103,13 @@ function clampLeft(value: number): number {
   return Math.max(2, value)
 }
 
+/** 手柄 y 防裁剪:表格贴内容顶时 top-34 会算出负值,浮层被滚动容器顶缘裁掉
+    (主应用里笔记上方是页签栏,负值部分显示在页签栏底下,观感是「被遮挡」)。
+    钳到容器顶(0),手柄完整可见,压住表格顶缘是可接受折中 */
+function clampTop(value: number): number {
+  return Math.max(0, value)
+}
+
 /**
  * 小点 wrapper 被 clamp 到左缘时，tooltip 改为左对齐（left 0 + 去掉 translateX），
  * 否则 translateX(-50%) 会让 tooltip 溢出容器左缘被裁掉一半。
@@ -843,7 +850,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="table-handle"
-        :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${hover.geom.top - 34}px` }"
+        :style="{ left: `${clampLeft(hover.geom.left - 50)}px`, top: `${clampTop(hover.geom.top - 34)}px` }"
         title="表格操作（按住拖动整表）"
         draggable="true"
         @dragstart="onHandleDragStart"
