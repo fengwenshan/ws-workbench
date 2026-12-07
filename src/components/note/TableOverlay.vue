@@ -880,11 +880,15 @@ onBeforeUnmount(() => {
           <div class="dot-tooltip" :style="dotTooltipStyle('col', i)">插入列</div>
         </div>
       </template>
-      <!-- 边界小点：行边界（含表底） -->
+      <!-- 边界小点：行边界（含表底）。边缘联动(is-edge)蓝圆出现时,同一边界的
+           灰点要藏起来——否则灰点叠在蓝圆边缘,看起来像多出一个点 -->
       <template v-for="(bound, i) in hover.geom.rowBounds" :key="`rd-${i}`">
         <div
           class="dot dot--row"
-          :class="{ 'is-hover': dotHover?.kind === 'row' && dotHover.index === i && dotHover.source === 'dot' }"
+          :class="{
+            'is-hover': dotHover?.kind === 'row' && dotHover.index === i && dotHover.source === 'dot',
+            'is-covered': dotHover?.kind === 'row' && dotHover.index === i && dotHover.source === 'edge',
+          }"
           :style="{ left: `${clampLeft(hover.geom.left - 16)}px`, top: `${bound}px` }"
           :title="dotHover?.kind === 'row' && dotHover.index === i && dotHover.source === 'edge' ? undefined : '在此边界上方插入行'"
           @mouseenter="hoverDot('row', i)"
@@ -1057,6 +1061,11 @@ onBeforeUnmount(() => {
   transform: translate(-50%, -50%);
 }
 .dot.is-hover::after {
+  opacity: 0;
+}
+/* 边缘联动(is-edge)蓝圆盖住同边界的灰点时,灰点视觉也藏起来,
+   免得灰点叠在蓝圆边缘看起来像多出一个点 */
+.dot.is-covered::after {
   opacity: 0;
 }
 .dot--col {
