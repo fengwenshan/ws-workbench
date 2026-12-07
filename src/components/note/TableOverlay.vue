@@ -838,15 +838,9 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <!-- 列宽拖拽走官方 columnResizing 插件（原生 handle + resize-cursor 光标），
-           浮层不再渲染自己的拖拽热区。这里保留一个【视觉提示条】：悬停列边界
-           附近时显示品牌蓝竖线，提示用户此处可拖（实际拖拽由原生 handle 接管） -->
-      <div
-        v-for="(bound, i) in hover.geom.colBounds.slice(1)"
-        :key="`cr-${i}`"
-        class="col-boundary-hint"
-        :style="{ left: `${bound}px`, top: `${hover.geom.top}px`, height: `${hover.geom.height}px` }"
-      />
+      <!-- 列宽拖拽走官方 columnResizing 插件(原生 handle + col-resize 光标):
+           悬停列边界时光标变化即是提示,不渲染常显竖线 —— 每条列边界都亮
+           一条蓝线会盖过表格自己的边框,hover 一进来满屏竖线 -->
 
       <!-- 左上角表格手柄（left clamp 防被滚动容器左缘裁剪）：与表格顶对齐，
            点击弹菜单，按住可整表拖动（draggable + dragstart 构造 PM 拖拽数据）。
@@ -1193,17 +1187,6 @@ onBeforeUnmount(() => {
   height: 16px;
   margin: 0 2px;
   background: var(--border-color);
-}
-
-/* 列边界视觉提示条：悬停浮层时在列边界处显示 2px 浅蓝竖线（非交互，纯提示）。
-   实际列宽拖拽由官方 columnResizing 插件的把手（5px、单元格右缘）接管 */
-.col-boundary-hint {
-  position: absolute;
-  width: 2px;
-  margin-left: -1px;
-  background: var(--primary);
-  opacity: 0.35;
-  pointer-events: none;
 }
 
 /* 手柄菜单 */
