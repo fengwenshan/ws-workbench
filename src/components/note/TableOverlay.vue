@@ -615,12 +615,14 @@ function onMouseMove(event: MouseEvent) {
   }
   const cell = target.closest('td, th') as HTMLElement | null
   if (!cell) {
-    // 鼠标在表格内的【边界线】上（border-collapse 的共享边框 hit-test 落到
-    // tableWrapper 或 TABLE 自身，落不到 td）→ 用表格建立/复用悬停几何，
-    // 继续走边界提示判定（飞书：悬停横线亮行、悬停竖线亮列）。
-    // target 是 TABLE 本身（最右边界处）或 wrapper 都要认出来：
+    // 鼠标在表格内的【边界线 / wrapper 空隙】上（border-collapse 的共享边框
+    // hit-test 落到 tableWrapper 或 TABLE 自身，落不到 td）→ 用表格建立/复用
+    // 悬停几何，继续走边界提示判定（飞书：悬停横线亮行、悬停竖线亮列）。
+    // 注意不能用 querySelector('table')——鼠标在正文任意空白处时 target 是
+    // prose 根,querySelector 会命中表格导致浮层永不隐藏;只认 target 自身
+    // 是 table,或 target 在表格 DOM 子树内
     const wrappedTable = target instanceof Element
-      ? (target.matches('table') ? (target as HTMLTableElement) : target.querySelector('table'))
+      ? (target.matches('table') ? (target as HTMLTableElement) : target.closest('table'))
       : null
     if (wrappedTable) {
       if (!hover.value || hover.value.geom.el !== wrappedTable) {
