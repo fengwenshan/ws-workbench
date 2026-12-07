@@ -725,8 +725,13 @@ function updateEdgeHint(event: MouseEvent, cell: HTMLElement) {
       next = null
     }
   } else if (withinTableX && nearestColDist <= EDGE_THRESHOLD && nearestColDist < nearestRowDist) {
-    // 2. 竖线上 → 列提示
-    next = { kind: 'col', index: nearestColIdx, source: 'edge' }
+    // 2. 竖线上 → 列提示;最左边界(index 0)除外——飞书同款「最左边界不可拖」,
+    //    在表左侧插入列走独立的列小点(dot--col 第 0 个),边界悬停不出线
+    if (nearestColIdx === 0) {
+      next = null
+    } else {
+      next = { kind: 'col', index: nearestColIdx, source: 'edge' }
+    }
   } else if (cellLeft >= geom.colBounds[0] && px - cellLeft <= cellWidth * CELL_LEFT_ZONE) {
     // 3. 单元格左缘 1/3 区域 → 该格所在行的行提示
     let rowIdx = -1
