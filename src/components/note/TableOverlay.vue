@@ -138,37 +138,19 @@ function measureTable(tableEl: HTMLTableElement): TableGeom | null {
     return null
   }
 
-  // 列边界：优先 colgroup 的 col（最准），拿不到或量出异常退回第一行单元格累加。
-  // colgroup 的 col 宽度在某些状态（WebView 布局时序、老笔记迁移中的表格）可能量出 0，
-  // 顶条/小点/拖拽热区全部依赖 colBounds，空推导会让它们整体消失且无任何提示；
-  // 首行单元格矩形是浏览器最终布局的真相，永远可用，所以做二次校验兜底。
+  // 列边界:直接用【首行单元格矩形右缘】累加。colgroup 的 col 宽度不含
+  // border-collapse 边框,列数多时累计差 3~4px,最右边界与表格真实边框
+  // 错开半格 —— 预览线画在边框旁形成「两根竖线」;单元格矩形是浏览器
+  // 最终布局的真相,天然含边框,任何状态下都不会漂移
   const colBounds: number[] = [rect.left]
-  const colgroup = tableEl.querySelector('colgroup')
-  const cols = colgroup ? Array.from(colgroup.querySelectorAll('col')) : []
-  if (cols.length > 0) {
-    let acc = 0
-    for (const col of cols) {
-      acc += col.getBoundingClientRect().width
-      colBounds.push(rect.left + acc)
-    }
-    const totalFromCols = colBounds[colBounds.length - 1] - colBounds[0]
-    const tableWidth = tableEl.getBoundingClientRect().width
-    // col 宽度合计与表格实际宽度差超过 2px 视为 colgroup 量测失真（0 宽 / 半布局态），
-    // 丢弃后走单元格兜底
-    if (totalFromCols < tableWidth - 2) {
-      colBounds.length = 1
-    }
+  const row = tableEl.querySelector('tr')
+  if (!row) return null
+  let acc = 0
+  for (const cell of Array.from(row.children) as HTMLElement[]) {
+    acc += cell.getBoundingClientRect().width
+    colBounds.push(rect.left + acc)
   }
-  if (colBounds.length < 2) {
-    const row = tableEl.querySelector('tr')
-    if (!row) return null
-    let acc = 0
-    for (const cell of Array.from(row.children) as HTMLElement[]) {
-      acc += cell.getBoundingClientRect().width
-      colBounds.push(rect.left + acc)
-    }
-    if (colBounds.length < 2) return null
-  }
+  if (colBounds.length < 2) return null
 
   // 行边界：逐行 tr 量 bottom
   const rowBounds: number[] = [rect.top]
@@ -634,9 +616,12 @@ function onMouseMove(event: MouseEvent) {
   const cell = target.closest('td, th') as HTMLElement | null
   if (!cell) {
     // 鼠标在表格内的【边界线】上（border-collapse 的共享边框 hit-test 落到
-    // tableWrapper，落不到 td）→ 用 wrapper 里的表格建立/复用悬停几何，
-    // 继续走边界提示判定（飞书：悬停横线亮行、悬停竖线亮列）
-    const wrappedTable = target instanceof Element ? target.querySelector('table') : null
+    // tableWrapper 或 TABLE 自身，落不到 td）→ 用表格建立/复用悬停几何，
+    // 继续走边界提示判定（飞书：悬停横线亮行、悬停竖线亮列）。
+    // target 是 TABLE 本身（最右边界处）或 wrapper 都要认出来：
+    const wrappedTable = target instanceof Element
+      ? (target.matches('table') ? (target as HTMLTableElement) : target.querySelector('table'))
+      : null
     if (wrappedTable) {
       if (!hover.value || hover.value.geom.el !== wrappedTable) {
         showForCell(wrappedTable.querySelector('td, th') as HTMLElement)
