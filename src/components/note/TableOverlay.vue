@@ -1108,11 +1108,14 @@ onBeforeUnmount(() => {
 }
 .preview-line--col {
   width: 2px;
-  margin-left: -1px;
+  /* border-collapse 下 1px 边框绘制在共享边界右侧半像素:colBounds 累加值是
+     边界左格的右缘,边框中心在 +0.5 —— 线中心(offset -1 + left + 1)对准它,
+     否则与表格自身边框并排错出半像素,看起来像两根线 */
+  margin-left: -0.5px;
 }
 .preview-line--row {
   height: 2px;
-  margin-top: -1px;
+  margin-top: -0.5px;
 }
 .dot-tooltip {
   position: absolute;
