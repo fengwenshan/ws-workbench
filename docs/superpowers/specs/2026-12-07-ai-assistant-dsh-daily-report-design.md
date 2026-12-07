@@ -66,7 +66,7 @@
 | 配置项 | 来源 | 读取方式 |
 | --- | --- | --- |
 | baseURL / 模型列表 / apiKeyEnv 引用名 | `~/.dsh/settings.yaml.imported` 的 `llm-pi-ai.providers.*` | Rust `serde_yaml` 解析 |
-| API Key | `~/.dsh/.credentials.yaml` | 按 `apiKeyEnv`（如 `RISEN_API_KEY`）→ `records.<ref>.payload.secret` |
+| API Key | `~/.dsh/.credentials.yaml` | 按 `apiKeyEnv`（如 `RISEN_API_KEY`）→ `refs.<apiKeyEnv>` 直取值（已实测确认；`records.*.payload.secret` 是平台凭据，与 API Key 无关） |
 | 用户手动覆盖 | ws-workbench 加密配置 | 手动值优先级最高 |
 
 - 同步来的密钥只在内存中使用，不写入 ws-workbench 的 config.json（不落第二份）。
