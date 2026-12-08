@@ -43,6 +43,11 @@ pub struct OaLoginResult {
 }
 
 /// 用保存的账号登录。Chrome + 插件可用时同步全部 cookie；否则回退 ticket 方式。
+// TODO(platform-verify:windows): 选「默认浏览器」时是否走 cookie 桥（映射本身已实机验证：
+// UserChoice 的 ProgId 能解析到 Chrome 并标记 is_default）；验证步骤：Windows 实机装 0.0.2
+// 插件并设为 Chrome 默认，OA 页点登录；期望：日志出现「登录模式: cookies」、
+// `cookie 同步: 成功`，浏览器落在 OA 首页且 /rsprj/web/ 不跳登录页。需真实 OA 账号，
+// 不能在无账号的 CI 里验证；验证通过后删除本 TODO。
 #[tauri::command]
 pub async fn oa_login(
     app: AppHandle,

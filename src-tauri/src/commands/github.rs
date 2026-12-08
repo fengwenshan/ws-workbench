@@ -92,6 +92,11 @@ fn validate_selection(selections: &[AccelSelection]) -> Result<Vec<HostEntry>, S
 }
 
 /// 把前端选定的映射写进系统 hosts 加速块（读 → 改块 → 校验 → 备份 → 提权写）。
+// TODO(platform-verify:windows): 整链路的 UAC 弹窗 + hosts 写入 + DNS flush 是否正常（github
+// 模块本身平台无关，写入复用 hosts/file/windows.rs）；验证步骤：Windows 实机加速页点「测试」
+// 选几个地址后点「应用」，在 UAC 弹窗点「是」；期望：弹窗只出现一次、hosts 里出现
+// `ws-workbench: github-accel (begin/end)` 块、返回「已刷新 DNS 缓存」，再点「移除」块消失且
+// 提示刷新成功。UAC 无法在 CI / 沙箱里验证；验收通过后删除本 TODO。
 fn apply_impl(selections: &[AccelSelection]) -> Result<HostsSaveResult, String> {
     let entries = validate_selection(selections)?;
 
