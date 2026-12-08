@@ -13,15 +13,20 @@ import { closeSlashMenu, slashMenu } from '@/editor/note/slash-state'
 
 const MENU_WIDTH = 264
 const MENU_MAX_HEIGHT = 340
+/** 菜单实际渲染高度:翻转定位用它,选项少时(如 /ta 只剩一项)按 340 翻会把
+    菜单推到视口顶部,远离光标;实测高度让菜单底边贴住视口底缘 */
+const menuHeight = ref(MENU_MAX_HEIGHT)
 
 const style = computed(() => {
   const viewportWidth = window.innerWidth
   const viewportHeight = window.innerHeight
   const x = Math.max(8, Math.min(slashMenu.x, viewportWidth - MENU_WIDTH - 12))
-  // 光标下方放不下时翻到上方，避免菜单被窗口底边裁掉
+  // 光标下方放不下时翻到上方,避免菜单被窗口底边裁掉。
+  // 翻转后菜单【底边贴视口底缘】(不是按 maxHeight 上推):
+  // 选项少时菜单矮,按 340 上推会让菜单飘到视口顶部,远离光标
   const below = slashMenu.y
-  const flip = below + MENU_MAX_HEIGHT > viewportHeight - 8
-  const y = flip ? Math.max(8, below - MENU_MAX_HEIGHT - 26) : below
+  const flip = below + menuHeight.value > viewportHeight - 8
+  const y = flip ? Math.max(8, viewportHeight - 8 - menuHeight.value) : below
   return {
     left: `${x}px`,
     top: `${y}px`,
@@ -29,6 +34,16 @@ const style = computed(() => {
     maxHeight: `${MENU_MAX_HEIGHT}px`,
   }
 })
+
+// 菜单高度随内容变化(过滤后选项变少)同步测量
+watch(
+  () => slashMenu.items.length,
+  () => {
+    nextTick(() => {
+      if (menuRef.value) menuHeight.value = menuRef.value.offsetHeight || MENU_MAX_HEIGHT
+    })
+  },
+)
 
 function showGroup(index: number): boolean {
   if (index === 0) return true
