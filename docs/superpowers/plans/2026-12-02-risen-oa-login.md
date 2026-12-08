@@ -82,7 +82,9 @@
 - [x] `oa/bridge.rs`：127.0.0.1 随机端口 + 一次性 token 服务，`/cookies` 下发、`/done` / `/failed` 确认；扩展 ID 按路径 SHA-256 计算。
 - [x] `commands/oa.rs`：Chrome + 插件已加载走 cookie 同步；其它回退 ticket；`mode / synced / sync_error` 返回前端。
 - [x] `software/macos.rs`：从 LaunchServices 识别默认浏览器，`default` 能解析到 Chrome。
+- [x] `software/windows.rs`：从 `UrlAssociations\<scheme>\UserChoice` 的 ProgId 反查 open command，
+  默认浏览器已映射到 `is_default`（2026-12-08 Windows 实机：Chrome 被标记，实机自检用例全绿）。
 - [x] 扩展 `risen-oa-chrome`：`cookies` 权限 + `127.0.0.1` host 权限 + `tabs/bridge.tsx`；版本 0.0.2。
 - [x] 实机：默认 Chrome + 0.0.2 插件 → 登录日志 `cookie 收集完成: 7 条`、`cookie 同步: 成功`；OA 首页打开；`/rsprj/web/` 显示「瑞成项目管理平台」。
 - [x] `pnpm build`、`cargo test --lib` 绿。
-- [ ] Windows：扩展 ID、默认浏览器、完整登录实机验证（`TODO(platform-verify:windows)`）。
+- [ ] Windows：扩展 ID、完整登录实机验证（`TODO(platform-verify:windows)`）；默认浏览器映射已实现并实机验证（见 Task 6）。

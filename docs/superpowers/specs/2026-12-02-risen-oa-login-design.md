@@ -243,7 +243,7 @@ cookie 同步，项目管理系统等子系统才不会再跳登录页。
 
 - 非 Chrome、插件未加载、插件 0.0.1（无 bridge 页）→ ticket 回退，toast 明确提示项目管理系统可能需重新登录；
 - 0.0.2 新增 `cookies` 权限；从 0.0.1 升级的机器如果 Chrome 未应用新权限，需要重启 Chrome；
-- Windows 的扩展 ID 路径格式与默认浏览器识别待实机验证（`TODO(platform-verify:windows)`）。
+- Windows 的扩展 ID 路径格式与完整登录待实机验证（`TODO(platform-verify:windows)`）；默认浏览器识别已实现（2026-12-08：`UserChoice` ProgId → open command → `is_default`，Windows 实机验证通过）。
 
 ### 11.6 验证
 

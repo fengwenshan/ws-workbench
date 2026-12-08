@@ -229,6 +229,7 @@ pub(crate) fn locate_360se() -> Option<PathBuf> {
 pub fn browsers() -> Vec<InstalledApp> {
     let mut found: Vec<(&str, &str, PathBuf, bool)> = Vec::new();
     let program_roots = ["ProgramFiles", "ProgramFiles(x86)"].map(std::env::var_os);
+    let default_program = default_browser_program();
 
     for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
         if let Some(root) = std::env::var_os(key) {
@@ -278,10 +279,89 @@ pub fn browsers() -> Vec<InstalledApp> {
         .into_iter()
         .map(|(id, name, program, supports_extensions)| {
             let icon = icons.get(&program).cloned();
-            // TODO(platform-verify:windows): 默认浏览器 https UserChoice 尚未映射到 is_default，default 登录会回退 ticket；验证步骤：Windows 设 Chrome 为默认后点登录，期望走 cookies 桥；期望：/rsprj/web/ 不跳登录页。
-            InstalledApp::new(id, name, program, icon, false, supports_extensions)
+            let is_default = same_executable(&program, default_program.as_deref());
+            InstalledApp::new(id, name, program, icon, is_default, supports_extensions)
         })
         .collect()
+}
+
+/// 读系统默认 http/https 处理器指向的可执行文件。
+///
+/// Windows 的默认浏览器存在 `HKCU\...\UrlAssociations\<scheme>\UserChoice` 的
+/// `ProgId`（如 `ChromeHTML` / `MSEdgeHTM` / `360seURL`），ProgId 本身不是浏览器 id，
+/// 再查 `HKCR\<ProgId>\shell\open\command` 拿真实命令行、抠出 exe 路径。
+/// https 优先，读不到再退 http；任一步失败返回 None（全部不标默认，与旧行为一致）。
+fn default_browser_program() -> Option<PathBuf> {
+    for scheme in ["https", "http"] {
+        if let Some(prog_id) = user_choice_prog_id(scheme) {
+            if let Some(path) = prog_id_open_command(&prog_id) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// `HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\<scheme>\UserChoice` 的 ProgId。
+fn user_choice_prog_id(scheme: &str) -> Option<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(
+            format!(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}\UserChoice"),
+            KEY_READ,
+        )
+        .ok()?;
+    let value: String = key.get_value("ProgId").ok()?;
+    let prog_id = value.trim();
+    (!prog_id.is_empty()).then(|| prog_id.to_string())
+}
+
+/// `HKCR\<ProgId>\shell\open\command` 的命令行里抠出 exe 路径。
+///
+/// 典型值：`"C:\...\chrome.exe" --single-argument %1`、`"C:\...\360se.exe" "%1"`。
+/// 有引号取引号内路径；没有引号时（老式注册表写法）取第一个空白前的片段。
+fn prog_id_open_command(prog_id: &str) -> Option<PathBuf> {
+    use winreg::enums::HKEY_CLASSES_ROOT;
+    use winreg::RegKey;
+
+    let key = RegKey::predef(HKEY_CLASSES_ROOT)
+        .open_subkey(format!(r"{prog_id}\shell\open\command"))
+        .ok()?;
+    let command: String = key.get_value("").ok()?;
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let raw = if let Some(rest) = command.strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else {
+        command.split_whitespace().next()?
+    };
+    let path = PathBuf::from(raw);
+    path.is_file().then_some(path)
+}
+
+/// 两条路径是否指向同一个 exe：只比文件名（大小写不敏感）。
+///
+/// 不比全路径：浏览器可能同时装在 ProgramFiles 与 LOCALAPPDATA，探测到的副本
+/// 与注册表指向的副本不必是同一个文件；同一台机器上文件名相同的两个不同浏览器
+/// 几乎不存在，误标风险可忽略。
+fn same_executable(a: &Path, b: Option<&Path>) -> bool {
+    let Some(b) = b else {
+        return false;
+    };
+    let name_of = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.to_ascii_lowercase())
+    };
+    match (name_of(a), name_of(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// 从一组可执行文件里批量取 64px 图标，返回「可执行文件路径 → data URL」。
@@ -522,5 +602,61 @@ mod tests {
             se360.program.canonicalize().unwrap(),
             program.canonicalize().unwrap()
         );
+    }
+
+    /// 同一 exe 才算默认：比文件名、忽略大小写；None / 无文件名都返回 false
+    #[test]
+    fn same_executable_compares_file_name_case_insensitively() {
+        assert!(same_executable(
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some(Path::new(r"C:\Users\demo\AppData\Local\Google\Chrome\Application\CHROME.EXE")),
+        ));
+        assert!(!same_executable(
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some(Path::new(r"C:\Program Files\Mozilla Firefox\firefox.exe")),
+        ));
+        assert!(!same_executable(
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            None,
+        ));
+        assert!(!same_executable(Path::new(r"C:\"), Some(Path::new(r"C:\chrome.exe"))));
+    }
+
+    /// 实机自检：UserChoice 里读出的 ProgId 与 open command 指向本机真实存在的 exe
+    #[test]
+    #[ignore = "读本机注册表，手动跑"]
+    fn default_browser_program_points_to_existing_exe() {
+        let Some(program) = default_browser_program() else {
+            panic!("本机应能读出默认浏览器（UserChoice + open command）");
+        };
+        assert!(program.is_file(), "默认浏览器应存在: {}", program.display());
+        let prog_id = user_choice_prog_id("https").expect("https 应有 UserChoice ProgId");
+        assert!(prog_id.ends_with("URL") || prog_id.contains("HTML"), "ProgId 形态异常: {prog_id}");
+    }
+
+    /// 实机自检：默认浏览器标记恰好落在探测到的那个浏览器上（单选）；
+    /// 若 UserChoice 指向的浏览器不在探测清单里（如 Safari 类），允许全不标
+    #[test]
+    #[ignore = "读本机注册表，手动跑"]
+    fn exactly_one_detected_browser_matches_default() {
+        let default_program = default_browser_program();
+        let catalog = browsers();
+        let marked: Vec<&str> = catalog
+            .iter()
+            .filter(|app| {
+                app.is_default && same_executable(&app.program, default_program.as_deref())
+            })
+            .map(|app| app.id.as_str())
+            .collect();
+        assert!(marked.len() <= 1, "最多标一个默认浏览器，实际: {marked:?}");
+        if let Some(program) = default_program {
+            let name = program.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let detected = catalog
+                .iter()
+                .any(|app| same_executable(&app.program, Some(&program)));
+            if detected {
+                assert_eq!(marked.len(), 1, "默认浏览器 {name} 在清单里却没有被标记");
+            }
+        }
     }
 }
