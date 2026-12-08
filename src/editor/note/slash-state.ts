@@ -16,6 +16,8 @@ export interface SlashMenuState {
   /** 浮层左上角坐标（相对视口） */
   x: number
   y: number
+  /** 光标矩形顶部（视口坐标）：翻转定位时菜单底边贴它,不遮当前行 */
+  caretTop: number
   query: string
 }
 
@@ -25,6 +27,7 @@ export const slashMenu = reactive<SlashMenuState>({
   active: 0,
   x: 0,
   y: 0,
+  caretTop: 0,
   query: '',
 })
 

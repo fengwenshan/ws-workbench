@@ -83,6 +83,7 @@ function syncMenu(props: SuggestionProps<SlashItem>) {
   slashMenu.query = props.query
   slashMenu.x = rect?.left ?? 0
   slashMenu.y = (rect?.bottom ?? 0) + 6
+  slashMenu.caretTop = rect?.top ?? 0
   // 没有候选时仍然弹层，用「没有匹配」提示，避免用户以为没触发
   slashMenu.open = true
 }

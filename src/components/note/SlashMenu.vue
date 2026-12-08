@@ -22,11 +22,12 @@ const style = computed(() => {
   const viewportHeight = window.innerHeight
   const x = Math.max(8, Math.min(slashMenu.x, viewportWidth - MENU_WIDTH - 12))
   // 光标下方放不下时翻到上方,避免菜单被窗口底边裁掉。
-  // 翻转后菜单【底边贴视口底缘】(不是按 maxHeight 上推):
-  // 选项少时菜单矮,按 340 上推会让菜单飘到视口顶部,远离光标
+  // 翻转后菜单【底边贴光标行顶部】(不是按 maxHeight 上推,也不贴视口底):
+  // 贴视口底会把 /ta 所在的当前输入行遮住;贴光标行顶,菜单随选项增减
+  // 向上生长,始终可见当前行。上方空间不足时钳到视口顶 8px
   const below = slashMenu.y
   const flip = below + menuHeight.value > viewportHeight - 8
-  const y = flip ? Math.max(8, viewportHeight - 8 - menuHeight.value) : below
+  const y = flip ? Math.max(8, slashMenu.caretTop - 6 - menuHeight.value) : below
   return {
     left: `${x}px`,
     top: `${y}px`,
