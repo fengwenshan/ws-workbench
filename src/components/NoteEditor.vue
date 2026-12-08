@@ -1366,27 +1366,25 @@ function updateActiveHeading() {
 /* 高亮块（对齐飞书 callout）：浅色底圆角容器,首列图标,内容区正常排版。
    四色对齐飞书:橙(默认)/蓝/绿/紫;点击图标循环换色 */
 .note-prose [data-highlight-block] {
-  display: flex;
-  gap: 10px;
-  padding: 12px 14px;
+  display: block;
+  position: relative;
+  padding: 12px 14px 12px 34px;
   border-radius: 8px;
   border: 1px solid transparent;
 }
-.note-prose [data-highlight-block] {
-  display: block;
-  position: relative;
-  padding-left: 34px;
-}
-/* 图标 = 容器 ::before 绝对定位(内容是多段落时不能占 grid 单元格,
-   否则第二段落起会被自动流放进图标列,挤成一字一行),按 data-icon 显示
+/* 图标 = 容器 ::before 绝对定位在左侧留白带内(内容是多段落时不能占
+   grid 单元格,否则第二段落起会被自动流放进图标列,挤成一字一行),
+   左右居中于 34px 留白带(灯宽 ~15 → left ≈ 10),按 data-icon 显示
    emoji,点击循环换色 */
 .note-prose [data-highlight-block]::before {
   content: '💡';
   position: absolute;
-  left: 14px;
+  left: 10px;
   top: 12px;
   font-size: 15px;
   line-height: 1.5;
+  width: 14px;
+  text-align: center;
   cursor: pointer;
   user-select: none;
 }
