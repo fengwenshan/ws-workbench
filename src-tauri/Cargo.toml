@@ -47,6 +47,8 @@ libc = "0.2"
 nix = { version = "0.29", features = ["net", "ioctl", "socket", "fs"] }
 tauri-plugin-updater = "2.11.0"
 tauri-plugin-process = "2.3.1"
+# GitHub 加速：测速阶段的并发限流（信号量）
+tokio = { version = "1", default-features = false, features = ["sync"] }
 # 更新包断点续传：自己发 Range 请求，所以直接用插件同一套 reqwest / rustls。
 # updater 插件关掉了 reqwest 的默认特性，改用 rustls 的 no-provider，
 # 运行时必须由我们自己装 ring provider（见 updates::ensure_crypto_provider），
@@ -86,8 +88,7 @@ socket2 = "0.6"
 
 [dev-dependencies]
 # updates 模块的测试要直接 await 断点续传的下载函数（本机 mock HTTP 服务）
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

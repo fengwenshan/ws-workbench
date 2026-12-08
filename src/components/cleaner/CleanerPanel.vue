@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Menu } from 'ant-design-vue'
 import PaneResizer from '@/components/PaneResizer.vue'
@@ -7,6 +7,7 @@ import InstalledAppsPanel from './InstalledAppsPanel.vue'
 import SleepPanel from './SleepPanel.vue'
 import HostsEditor from '@/components/hosts/HostsEditor.vue'
 import ClipboardManager from '@/components/clipboard/ClipboardManager.vue'
+import GithubPanel from '@/components/github/GithubPanel.vue'
 
 /**
  * 「系统」工具页：页头 + 页签。
@@ -27,7 +28,7 @@ const props = defineProps<{
   menuCollapsed?: boolean
 }>()
 
-type TabKey = 'apps' | 'sleep' | 'hosts' | 'clipboard'
+type TabKey = 'apps' | 'sleep' | 'hosts' | 'clipboard' | 'github'
 
 const cleaner = useCleaner()
 const tab = ref<TabKey>('sleep')
@@ -38,6 +39,7 @@ const visited = ref<Set<TabKey>>(new Set<TabKey>(['sleep']))
 const navItems: { key: TabKey; label: string }[] = [
   { key: 'sleep', label: '屏幕休眠' },
   { key: 'hosts', label: 'Hosts' },
+  { key: 'github', label: 'GitHub 加速' },
   { key: 'clipboard', label: '剪贴板' },
   { key: 'apps', label: '软件卸载' },
 ]
@@ -85,6 +87,9 @@ const clipboardTabActive = computed(() => props.active && tab.value === 'clipboa
       </div>
       <div v-show="tab === 'hosts'" class="cleaner-pane">
         <HostsEditor v-if="visited.has('hosts')" :active="hostsTabActive" />
+      </div>
+      <div v-show="tab === 'github'" class="cleaner-pane">
+        <GithubPanel v-if="visited.has('github')" />
       </div>
       <div v-show="tab === 'clipboard'" class="cleaner-pane">
         <ClipboardManager v-if="visited.has('clipboard')" :active="clipboardTabActive" />

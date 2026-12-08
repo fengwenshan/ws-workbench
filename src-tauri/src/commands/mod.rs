@@ -13,6 +13,8 @@ mod config;
 mod dingtalk;
 // 「用 DeepSeek 打开」：工作区请求文件 + DSH 插件安装
 mod deepseek;
+// GitHub 加速（测速 + 写 hosts）
+mod github;
 // Hosts 在线编辑
 mod hosts;
 // 局域网分享（发现 + HTTP 收发）
@@ -34,6 +36,7 @@ pub use clipboard::*;
 pub use config::*;
 pub use dingtalk::*;
 pub use deepseek::*;
+pub use github::*;
 pub use hosts::*;
 pub use lanshare::*;
 pub use openwith::*;

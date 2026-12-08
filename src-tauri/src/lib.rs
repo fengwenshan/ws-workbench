@@ -13,6 +13,8 @@ mod browser_ext;
 mod oa;
 mod software;
 mod cleaner;
+/// GitHub 加速：DoH 解析 + 钉 IP 实测 + hosts 加速块维护
+mod github;
 /// 剪贴板历史（macOS / Windows）
 mod clipboard;
 /// Hosts 在线编辑（macOS + Windows）
@@ -1549,6 +1551,10 @@ pub fn run() {
             commands::hosts_backups,
             commands::hosts_restore,
             commands::hosts_open_file_dir,
+            commands::github_accel_status,
+            commands::github_accel_test,
+            commands::github_accel_apply,
+            commands::github_accel_remove,
             // 局域网分享（2026-11-13 设计）：快照 / 设置 / 发送 / 清空记录（端口常开，无启停）
             commands::lan_share_snapshot,
             commands::lan_share_unread_total,
