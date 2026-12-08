@@ -104,6 +104,12 @@ watchEffect(() => {
 })
 
 let mouseDownPoint: { x: number; y: number } | null = null
+/** 最后一次鼠标位置:onNodeChange 校正用(官方 posAtCoords 偶发返回错块) */
+let lastMouse = { x: -1, y: -1 }
+
+function onDocMouseMove(event: MouseEvent) {
+  lastMouse = { x: event.clientX, y: event.clientY }
+}
 
 function onDocMouseDown(event: MouseEvent) {
   const target = event.target
@@ -480,6 +486,42 @@ function onNodeChange(payload: { node: unknown; pos: number }) {
       activeBlock.value = null
       return
     }
+    // posAtCoords 在 callout 最后一行的行间/底部空隙会返回块【结束位置】
+    // (pos === blockEnd),nodeAt(pos) 是块后的顶层段落 —— 不命中上面的
+    // parent 判定,手柄会出现在内容左侧。鼠标在 callout 边缘上同样视为
+    // 悬停 callout,不出手柄
+    const before = $pos.nodeBefore
+    const after = $pos.nodeAfter
+    const touchesCallout =
+      (before && before.type.name === 'highlightBlock') ||
+      (after && after.type.name === 'highlightBlock')
+    if (touchesCallout) {
+      activeBlock.value = null
+      return
+    }
+    // 官方 mousemove 的 posAtCoords 偶发返回【顶层段落】(即使鼠标在 callout
+    // 内,坐标被 clampToContent 校到别的块):用最后真实鼠标坐标复核 ——
+    // 坐标落在某个 highlightBlock 内则视为悬停该块,不出手柄
+    const mouseInCallout = (() => {
+      if (lastMouse.x < 0) return false
+      const callouts = instance.view.dom.querySelectorAll('[data-highlight-block]')
+      for (const el of callouts) {
+        const r = el.getBoundingClientRect()
+        if (
+          lastMouse.x >= r.left &&
+          lastMouse.x <= r.right &&
+          lastMouse.y >= r.top &&
+          lastMouse.y <= r.bottom
+        ) {
+          return true
+        }
+      }
+      return false
+    })()
+    if (mouseInCallout) {
+      activeBlock.value = null
+      return
+    }
     activeBlock.value = {
       pos: payload.pos,
       size,
@@ -834,6 +876,7 @@ onMounted(() => {
   docRef.value?.addEventListener('contextmenu', onContextMenu)
   docRef.value?.addEventListener('mousedown', onDocMouseDown, true)
   docRef.value?.addEventListener('mouseup', onDocMouseUp, true)
+  document.addEventListener('mousemove', onDocMouseMove, true)
   void nextTick(updateActiveHeading)
 })
 
@@ -904,6 +947,7 @@ onBeforeUnmount(() => {
   destroyed = true
   docRef.value?.removeEventListener('mousedown', onDocMouseDown, true)
   docRef.value?.removeEventListener('mouseup', onDocMouseUp, true)
+  document.removeEventListener('mousemove', onDocMouseMove, true)
   if (emitTimer) {
     window.clearTimeout(emitTimer)
     emitTimer = undefined
