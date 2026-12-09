@@ -804,7 +804,14 @@ fn create_main_window(app: &mut tauri::App) -> tauri::Result<()> {
         .cloned()
         .expect("tauri.conf.json 里缺少 main 窗口配置");
 
-    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?;
+    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+        // 状态刷新不应该受窗口可见性影响：macOS（WKWebView）默认会对不在前台的
+        // webview 做定时器节流/挂起，VPN 状态推送会被压后处理，表现为「系统通知
+        // 已经弹了，按钮还停在处理中」。这里显式关掉节流（需要 macOS 14+）。
+        //
+        // 注意：现场还有一段 2~4 秒的界面延迟与这个开关无关（关掉后仍然存在），
+        // 详见 docs/superpowers/specs/2026-12-09-vpn-ui-status-latency.md。
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
     // Windows 上隐藏系统标题栏，改由前端画标题栏和最小化/最大化/关闭按钮；
     // macOS 继续用 Overlay 的原生红绿灯，Linux 也保留系统边框。
     #[cfg(target_os = "windows")]

@@ -118,8 +118,11 @@ watch(
 
 const connectLabel = computed(() => {
   if (readonlyOwner.value) return '由另一个窗口连接'
-  if (vpn.disconnecting) return '断开中…'
-  if (vpn.connecting || vpn.phaseBusy) return '处理中…'
+  // 文案以状态机为准：断开命令可能还在等 worker 收尾，但只要状态已经翻到未连接，
+  // 就不该继续显示「断开中…」（现场：系统通知都说已断开了，按钮还在转）。
+  if (vpn.disconnecting && vpn.status.phase !== 'disconnected') return '断开中…'
+  // 同理：已经连上就不再显示「处理中…」，不管本地标记是否还在收尾。
+  if ((vpn.connecting && !vpn.isConnected) || vpn.phaseBusy) return '处理中…'
   if (!vpn.isConnected) return '连接'
   if (isPolicyOwner.value) return '断开'
   return vpn.sharesTunnel(vpn.selectedProfile?.id) ? '切换到该配置' : '切换（需断开重连）'

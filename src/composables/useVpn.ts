@@ -182,6 +182,24 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
   const isConnected = computed(() => status.value.phase === 'connected')
 
   /**
+   * 状态机落到终态就立刻收掉本地 loading。
+   *
+   * 为什么不能只靠 `connect()` / `disconnect()` 的 `finally`：那两个标记要等命令
+   * 返回或 waitForConnectOutcome 退出才清，而「界面已经是已连接 / 已断开」由状态机
+   * 决定（系统通知也是按它发的）。两者一旦错开，就会出现「通知说已连接、按钮还在
+   * 处理中」「通知说已断开、按钮还在断开中」——现场两次都碰到了。
+   */
+  watch(
+    () => status.value.phase,
+    (phase) => {
+      if (phase === 'connected' || phase === 'failed' || phase === 'disconnected') {
+        connecting.value = false
+        disconnecting.value = false
+      }
+    },
+  )
+
+  /**
    * 「检查网络」的两段 loading：检查中 → 重拨中。
    * 按钮只在连接成功后出现，但这两个阶段要让它继续可见（用户点了要有进度）。
    */
@@ -335,7 +353,7 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
       pushLog('warn', '请先选择一个 VPN 配置')
       return false
     }
-    if (connecting.value || phaseBusy.value) return false
+    if (connecting.value || disconnecting.value || phaseBusy.value) return false
     // 每次点连接都从空日志开始：上一次连接的输出只对上一次有意义，
     // 留着会让人以为这次连接也跑了那些步骤（后端 prepare() 已经删了 worker.log）。
     // 开发构建例外：调试时经常要对比上一次连接的输出，别把它清掉。
@@ -401,13 +419,13 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
     let progressed = false
     for (;;) {
       const phase = status.value.phase
-      const terminal =
-        phase === 'connected' || phase === 'failed' || phase === 'disconnected'
+      // 已连接是这一趟唯一无歧义的终点：点连接时一定不在已连接态，
+      // 所以见到它就可以直接收尾，不再依赖时间戳或中间态。
+      if (phase === 'connected') return
+      // 走到这里 phase 一定不是 connected
+      const terminal = phase === 'failed' || phase === 'disconnected'
       // 这一趟的新结果已经写进状态文件：快速失败也能立刻收尾
-      if (
-        status.value.updated_at !== baselineUpdatedAt &&
-        (phase === 'connected' || phase === 'failed')
-      ) {
+      if (status.value.updated_at !== baselineUpdatedAt && phase === 'failed') {
         return
       }
       if (!terminal) progressed = true
