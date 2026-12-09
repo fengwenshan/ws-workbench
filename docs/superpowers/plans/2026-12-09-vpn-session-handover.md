@@ -15,4 +15,10 @@
 - [x] 11. `cargo test --lib` 绿（809 passed）
 - [x] 12. `pnpm build` 绿
 - [x] 13. docs 同步（`features.md` + 设计文档）
-- [ ] 14. 重启应用手工验证（需先断开 VPN，另行约定时间）
+- [x] 14. 真机验证（macOS，2026-12-09）
+  - 开发版连接：`[启动] 复用已在运行的提权 worker`，未重新提权；隧道 1 条
+  - 强杀开发版 GUI（模拟界面崩溃/重启）：隧道 1 → 0，worker 写
+    「主进程已退出（PID 已消失），自动收尾并退出」，路由全部回收
+  - 全程只有一个带 VPN 地址的 utun，没有新增第二条
+  - 注：本机同时装有 Cisco AnyConnect，它的 `utun4`/`vpnagentd` 会被误认为
+    我们的残留；判定归属要看 `worker.log` 的 `tundev` 与 `status.json`
