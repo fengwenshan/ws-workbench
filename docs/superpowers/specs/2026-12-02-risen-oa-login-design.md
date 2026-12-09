@@ -236,14 +236,14 @@ cookie 同步，项目管理系统等子系统才不会再跳登录页。
 
 - 只监听 `127.0.0.1`，随机端口，token 一次性、15 秒后服务退出；
 - cookie 只在内存，不落盘、不写日志；应用日志只记条数与阶段；
-- 扩展 ID 由托管目录绝对路径的 SHA-256 前 16 字节映射 a-p 得到（Chrome 未打包扩展规则）；
+- 扩展 ID 由托管目录绝对路径的 SHA-256 前 16 字节映射 a-p 得到（Chrome 未打包扩展规则）；路径按字节参与哈希的形态随平台不同——**Windows 是 UTF-16LE，POSIX 是 UTF-8**（Chrome 的 `FilePath::value()` 就是 UTF-16 / UTF-8），实现在 `oa/id/{mod,macos,windows}.rs`；
 - 账号密码仍只在 Rust 应用里使用；扩展解包只能看到 `chrome.cookies.set`。
 
 ### 11.5 回退与限制
 
 - 非 Chrome、插件未加载、插件 0.0.1（无 bridge 页）→ ticket 回退，toast 明确提示项目管理系统可能需重新登录；
 - 0.0.2 新增 `cookies` 权限；从 0.0.1 升级的机器如果 Chrome 未应用新权限，需要重启 Chrome；
-- Windows 的扩展 ID 路径格式与完整登录待实机验证（`TODO(platform-verify:windows)`）；默认浏览器识别已实现（2026-12-08：`UserChoice` ProgId → open command → `is_default`，Windows 实机验证通过）。
+- Windows 的扩展 ID 已实机核对（2026-12-09：本机 Chrome `Secure Preferences` 里 2 条未打包扩展 ID 与 `oa/id` 计算结果全部一致；真实 bridge + Chrome 打开扩展页能收到 `/cookies`、`/done`），整条点击登录仍待中完整性安装版实机验证（`TODO(platform-verify:windows)`）；默认浏览器识别已实现（2026-12-08：`UserChoice` ProgId → open command → `is_default`，Windows 实机验证通过）。
 
 ### 11.6 验证
 

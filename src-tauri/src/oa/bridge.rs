@@ -11,7 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::oa::cookies::CookiePayload;
 
@@ -67,6 +66,15 @@ impl CookieBridge {
                                     .any(|(key, value)| key == "token" && value == expected_token)
                             })
                             .unwrap_or(false);
+                        // 只记方法与路径，不记 token；分不清「没连上」和「连上但 token 不对」时靠这行定位
+                        eprintln!(
+                            "[oa] 同步服务收到请求: {} token={}",
+                            request_url
+                                .as_ref()
+                                .map(|url| url.path().to_string())
+                                .unwrap_or_else(|| path.to_string()),
+                            if token_ok { "ok" } else { "invalid" }
+                        );
                         if !token_ok {
                             write_response(&mut stream, "403 Forbidden", b"{}", true);
                             continue;
@@ -147,18 +155,14 @@ fn write_response(stream: &mut TcpStream, status: &str, body: &[u8], json: bool)
     let _ = stream.flush();
 }
 
-/// Chrome 未打包扩展的 ID：绝对路径的 SHA-256 前 16 字节，每个 nibble 映射到 a-p。
-// TODO(platform-verify:windows): 未打包扩展 ID 依赖 dunce 规范化后的 Windows 路径格式；验证步骤：Windows 装 0.0.2 插件后点登录，期望 bridge 页能打开并同步 7 条 cookie；期望：OA 首页与 /rsprj/web/ 直接登录。
+/// Chrome 未打包扩展的 ID：扩展目录绝对路径的 SHA-256 前 16 字节，每个 nibble 映射到 a-p。
+///
+/// 路径按字节参与哈希的形态随平台不同（Windows 是 UTF-16LE，POSIX 是 UTF-8），
+/// 见 `crate::oa::id`；按错形态算出来的 ID 与 Chrome 注册的不一致，bridge 页会 404。
 pub fn extension_id(managed: &Path) -> Result<String, String> {
     let canonical = dunce::canonicalize(managed)
         .map_err(|err| format!("定位插件目录失败: {err}"))?;
-    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
-    let mut id = String::with_capacity(32);
-    for byte in &digest[..16] {
-        id.push((b'a' + (byte >> 4)) as char);
-        id.push((b'a' + (byte & 0x0f)) as char);
-    }
-    Ok(id)
+    Ok(crate::oa::id::extension_id(&canonical))
 }
 
 #[cfg(test)]
@@ -173,5 +177,40 @@ mod tests {
         assert_eq!(id.len(), 32);
         assert!(id.chars().all(|ch| ('a'..='p').contains(&ch)));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 实机冒烟：起真实 bridge，让 Chrome 打开扩展 bridge 页，等扩展自己回调确认。
+    /// 只发空 cookie 列表（不改浏览器 cookie），需要本机已加载插件。
+    ///
+    /// 注意：必须在**中完整性**会话里跑。低完整性（沙箱 / 受限令牌）进程拉起 chrome.exe 时，
+    /// UIPI 不让它把 URL 交给已运行的 Chrome，页面根本不会打开，表现为「一个请求都收不到」。
+    #[test]
+    #[ignore = "打开真实 Chrome 窗口，手动跑"]
+    fn real_machine_chrome_confirms_bridge() {
+        let managed = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".config/browser-extensions/risen-oa-chrome");
+        assert!(
+            managed.join("tabs/bridge.html").is_file(),
+            "扩展目录不存在: {}",
+            managed.display()
+        );
+        let id = extension_id(&managed).unwrap();
+        let browser = crate::software::browsers()
+            .into_iter()
+            .find(|browser| browser.name.contains("Chrome"))
+            .expect("本机没有探测到 Chrome");
+
+        let bridge = CookieBridge::start(Vec::new()).unwrap();
+        let url = bridge.url(&id, "https://oa.risencn.com:9508/rsprj/web/");
+        eprintln!(
+            "[probe] 浏览器={} 插件 ID={id} 端口={}",
+            browser.program.display(),
+            bridge.port
+        );
+        crate::browser_ext::open_url(&browser.id, &url).unwrap();
+        match bridge.wait(Duration::from_secs(20)) {
+            Ok(()) => eprintln!("[probe] 扩展确认成功"),
+            Err(err) => panic!("扩展没有确认: {err}"),
+        }
     }
 }

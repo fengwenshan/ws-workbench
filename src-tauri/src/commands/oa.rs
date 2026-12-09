@@ -43,11 +43,13 @@ pub struct OaLoginResult {
 }
 
 /// 用保存的账号登录。Chrome + 插件可用时同步全部 cookie；否则回退 ticket 方式。
-// TODO(platform-verify:windows): 选「默认浏览器」时是否走 cookie 桥（映射本身已实机验证：
-// UserChoice 的 ProgId 能解析到 Chrome 并标记 is_default）；验证步骤：Windows 实机装 0.0.2
-// 插件并设为 Chrome 默认，OA 页点登录；期望：日志出现「登录模式: cookies」、
-// `cookie 同步: 成功`，浏览器落在 OA 首页且 /rsprj/web/ 不跳登录页。需真实 OA 账号，
-// 不能在无账号的 CI 里验证；验证通过后删除本 TODO。
+// TODO(platform-verify:windows): 只剩「整条点击登录」这一步需要中完整性安装版实机走一遍。
+// 已实机验证的部分：默认浏览器映射到 Chrome（is_default）、扩展 ID 算法（UTF-16LE，
+// 与本机 Chrome Preferences 记录的 2 条未打包扩展 ID 全部一致）、cookie 桥握手
+// （真实 bridge + Chrome 打开扩展页 → /cookies、/done、扩展确认成功）。
+// 验证步骤：装 beta 包（中完整性；低完整性沙箱里 spawn Chrome 会被 UIPI 拦住，收不到任何回调），
+// 用真实 OA 账号在 OA 页点登录；期望：日志「登录模式: cookies」+「cookie 同步: 成功」，
+// 浏览器落在 OA 首页且 /rsprj/web/ 不跳登录页。需真实账号，不能在 CI 里验证；通过后删除本 TODO。
 #[tauri::command]
 pub async fn oa_login(
     app: AppHandle,
@@ -111,7 +113,7 @@ pub async fn oa_login(
             err
         })?;
         let url = bridge.url(&extension_id, crate::oa::login::OA_SERVICE);
-        eprintln!("[oa] 打开扩展 bridge 页");
+        eprintln!("[oa] 打开扩展 bridge 页（插件 ID: {extension_id}，端口: {}）", bridge.port);
         let opened = crate::browser_ext::open_url(&browser.id, &url);
         let sync_result = if opened.is_ok() {
             bridge.wait(std::time::Duration::from_secs(8))

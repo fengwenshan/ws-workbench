@@ -35,3 +35,5 @@
 - Hosts 在线编辑需要管理员授权；Windows 的提权写入 / UAC 取消 / DNS flush 只做了代码审查，需实机验收；非 UTF-8 的 hosts 文件会被拒绝编辑；没有语法校验，写错条目需自己负责（可随时从备份还原）
 - 更新包的断点续传只在「同版本 + 同下载 URL」内有效；服务端不支持 Range 时会退化为整包重下，系统清掉应用缓存目录后重试也会从 0 开始。Windows 上的「下载 → 退出 → 安装 → 重启」全链路只做了代码审查，需实机验收
 - 浏览器插件的 360 安全浏览器 / Edge 分支：可执行文件与 profile 路径已在 Windows 实机核对（`C:\app\360\360se6\Application\360se.exe`、安装目录下的 `User Data`），但「打开各自的扩展页（`se://extensions/` / `edge://extensions/`）」和「加载已解压后 2 秒内卡片变已安装」还要人工走一遍，见 `src-tauri/src/browser_ext/windows.rs` 的 `TODO(platform-verify:windows)`；默认浏览器已从 `UrlAssociations` 的 `UserChoice` ProgId 反查 open command 映射到 `is_default`（2026-12-08 实机验证，Chrome 正确标记），「默认浏览器」登录不再依赖 ticket 兜底
+- Windows 上 Chrome 的**未打包扩展 ID 按目录路径的 UTF-16LE 字节**做 SHA-256（macOS 是 UTF-8），算错会让 `chrome-extension://<id>/tabs/bridge.html` 直接 404、cookie 桥 8 秒超时。2026-12-09 实机核对：本机 Chrome `Secure Preferences` 里 2 条 `location=4` 记录的 ID 与 `oa::id` 算出的完全一致；真实 bridge + Chrome 打开扩展页能收到 `/cookies`、`/done`（`cargo test --lib -- --ignored oa::bridge` 的实机冒烟）
+- 低完整性（沙箱 / 受限令牌）进程拉起 `chrome.exe` 时，UIPI 不把 URL 交给已运行的 Chrome，页面根本不会打开——表现为「一个请求都没到 bridge」。开发/调试 cookie 桥必须用中完整性会话，否则会误判成插件或 ID 的问题

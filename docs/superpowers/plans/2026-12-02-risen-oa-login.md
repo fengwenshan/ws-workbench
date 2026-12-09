@@ -87,4 +87,5 @@
 - [x] 扩展 `risen-oa-chrome`：`cookies` 权限 + `127.0.0.1` host 权限 + `tabs/bridge.tsx`；版本 0.0.2。
 - [x] 实机：默认 Chrome + 0.0.2 插件 → 登录日志 `cookie 收集完成: 7 条`、`cookie 同步: 成功`；OA 首页打开；`/rsprj/web/` 显示「瑞成项目管理平台」。
 - [x] `pnpm build`、`cargo test --lib` 绿。
-- [ ] Windows：扩展 ID、完整登录实机验证（`TODO(platform-verify:windows)`）；默认浏览器映射已实现并实机验证（见 Task 6）。
+- [x] Windows 扩展 ID：Chrome 按路径 **UTF-16LE** 字节算 ID（macOS 是 UTF-8），拆到 `oa/id/{mod,macos,windows}.rs`；按本机 Chrome `Secure Preferences` 的 2 条未打包扩展交叉核对全一致（2026-12-09）。
+- [ ] Windows：整条点击登录实机验证（`commands/oa.rs` 的 `TODO(platform-verify:windows)`）。cookie 桥握手已在实机跑通（`cargo test --lib -- --ignored oa::bridge` → `/cookies`、`/done`、扩展确认成功），剩下带真实账号走一遍中完整性安装版。
