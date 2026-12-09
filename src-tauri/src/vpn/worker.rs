@@ -50,6 +50,11 @@ const DTLS_RETRY_AFTER: Duration = Duration::from_secs(2);
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_NO_REQUEST: i32 = 2;
 pub const EXIT_FAILED: i32 = 3;
+/// 这条会话已被新的一次连接请求取代：worker 拆掉自己的隧道后退出，让新 worker 接手。
+///
+/// 单独一个退出码而不是复用 `EXIT_OK`：外层 `run()` 靠它决定「不要回去等下一个请求」，
+/// 以免同一个进程又去接一份已经由别人接走的请求。
+pub const EXIT_SUPERSEDED: i32 = 4;
 
 /// 同一进程内最多自动重连几次。次数留够覆盖抖动，但不至于无限重连。
 const MAX_NETWORK_RESTARTS: u32 = 3;
@@ -63,6 +68,11 @@ enum TunnelRun {
     /// 生产者：`run_tunnel` 里读取 `restart.flag` 的分支（「检查网络」判定要重拨时）；
     /// DTLS 首连接重试会复用同一条路径，见 2026-11-29-vpn-dtls-first-connect-design.md。
     Restart,
+    /// 主进程又发起了一次新的连接（`run.id` 变了）：本趟隧道已经拆掉，进程必须退出。
+    ///
+    /// 不退就会叠成「一个连接请求两条隧道」：旧 worker 抱着自己的 utun 继续跑，
+    /// 新 worker 又建一条，路由表里同一个网段挂在不同 utun 上、谁也别想稳定。
+    Superseded,
 }
 
 /// 判断某个 PID 对应的进程是否还在。
@@ -153,12 +163,26 @@ struct Worker {
     /// DTLS 重试沿用上一趟的网络快照：重连只隔几秒，重查要 2~3 秒且结果不会变。
     /// 只在「DTLS 拖慢」这条路径上填；换网 / 重拨必须重新采集。
     reuse_snapshot: Option<NetworkSnapshot>,
+    /// 本会话开始时的 `run.id`：变了就说明主进程又发起了一次新的连接。
+    ///
+    /// 会话文件是**共享**的，不能用「文件还在不在」判断自己是否仍被需要；
+    /// 只有这个当次锁定的值能回答「现在这轮还是不是我负责」。
+    run_id: String,
+    /// 本会话开始时发起连接的那个 GUI 进程。
+    ///
+    /// `main.pid` 会被下一次连接重写：界面重启后新实例写自己的 pid，旧 worker 读到
+    /// 一个活着的 pid 就以为自己还该干活，于是跟着下一个 GUI 一直活到重启系统。
+    /// 锁住「谁下单」比反复读文件可靠。
+    owner_gui_pid: Option<u32>,
 }
 
 impl Worker {
     fn new(session: VpnSession, request: VpnRequest) -> Self {
         let applied_mode = ProxyMode::parse(&request.proxy_mode).unwrap_or(ProxyMode::Rule);
         let stamp = now();
+        // 这两个「我是谁」的值必须在把 session 移进结构体之前读出来，之后不再重读。
+        let session_run_id = session.run_id();
+        let session_owner_pid = session.read_gui_pid();
         let current_rules: Vec<VpnRule> =
             request.rules.iter().filter(|r| r.enabled).cloned().collect();
         let current_default_policy = request.default_policy.clone();
@@ -202,6 +226,10 @@ impl Worker {
             dtls_failed_seen: false,
             cstp_at: None,
             reuse_snapshot: None,
+            // 会话文件在 `Worker::new` 之后不再重读：这两个值定义的是「我是谁、
+            // 我替谁干活」，中途变化就意味着这轮会话已经归别人了。
+            run_id: session_run_id,
+            owner_gui_pid: session_owner_pid,
         }
     }
 
@@ -634,6 +662,13 @@ impl Worker {
     /// （间隔 ≥1s）都过期，并且把实测的秒数写进日志，下次能一眼分辨是
     /// 「主进程真没了」还是「心跳抖动」。
     fn check_parent_alive(&mut self) {
+        // 下单的界面换了人：新实例已经接管会话，本 worker 必须收尾，否则会跟着
+        // 一个又一个新界面一直活下去（现场攒出 10 条隧道就是这么来的）。
+        if !self.parent_lost && self.owner_gui_replaced() {
+            self.parent_lost = true;
+            self.log("[worker] 下单的界面进程已经换了（新的实例接管了会话），自动收尾并退出");
+            return;
+        }
         // 先看主进程 PID：任务管理器「结束任务」时进程立刻消失，这条路径不用等
         // 心跳过期。心跳是给「PID 文件还没写进来 / 拿不到」的情况兜底的。
         if let Some(pid) = self.session.read_gui_pid() {
@@ -675,6 +710,33 @@ impl Worker {
             "[worker] 主进程心跳已停止（{}s 未刷新），自动收尾并退出",
             age
         ));
+    }
+
+    /// 本会话是否已经被主进程的一次新连接取代。
+    ///
+    /// `run.id` 每次连接都会换（`prepare()` 写新 uuid）。它变了就意味着：
+    /// 主进程已经为新一轮连接写了新的请求，本 worker 手里的隧道与请求都过期了。
+    ///
+    /// 锁定值为空（老版本会话目录 / 测试里没有 run.id）时不判：宁可让心跳与
+    /// 停止请求兜底，也不要因为读不到这个文件就把用户正在用的隧道拆了。
+    fn superseded(&self) -> bool {
+        if self.run_id.is_empty() {
+            return false;
+        }
+        self.session.run_id() != self.run_id
+    }
+
+    /// 下单的 GUI 是否还是原来那个进程。
+    ///
+    /// 界面重启后新实例会写自己的 pid 到 `main.pid`：旧 worker 若只看「这个 pid
+    /// 还活着」就会认领新实例的会话，继续抱着隧道不放（本机现场攒到 10 条）。
+    /// 这里反过来比：pid 变了就是「下单的人已经不在了」。
+    fn owner_gui_replaced(&self) -> bool {
+        let Some(owner) = self.owner_gui_pid else {
+            // 老会话没记下 pid：无法判断，交给心跳兜底。
+            return false;
+        };
+        matches!(self.session.read_gui_pid(), Some(current) if current != owner)
     }
 
     /// 轮询 mode 文件：变化时只改判定开关，已建立的连接不受影响
@@ -1341,6 +1403,26 @@ impl Worker {
             self.poll_rules_change();
             self.check_parent_alive();
 
+            // 主进程又发起了一次新连接：本趟必须让位。这个判定必须排在
+            // 「主进程没了」之前：新 GUI 接管会话时也会重写 `main.pid`，
+            // 旧 worker 会同时满足两个条件，而只有走这条路才不会把新会话的
+            // `request.json` / `mode` / `rules` 删掉。
+            //
+            // 这里不能走下面的「正常停止流程」：那条路会删掉 request.json 与
+            // mode/rules 等控制文件，而新 worker 正要用它们。只拆自己的隧道和路由，
+            // 会话文件留给接手的那个。
+            if self.superseded() {
+                self.log(
+                    "[隧道] 收到新的连接请求（run.id 已变），拆掉本趟隧道让位：\
+                     会话文件留给接手的新 worker",
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                self.drain_output(&rx);
+                self.cleanup_routes();
+                return TunnelRun::Superseded;
+            }
+
             if self.parent_lost || self.session.is_stop_requested() {
                 if !self.parent_lost {
                     self.log("[worker] 收到停止请求");
@@ -1576,8 +1658,11 @@ impl Worker {
         let _ = child.wait();
         self.drain_output(&rx);
         self.cleanup_routes();
-        self.session.remove_control_files();
-        self.session.scrub_request();
+        // 会话已经被新请求接管时，控制文件与请求都不归我删：那会破坏正在建立的新连接。
+        if !self.superseded() {
+            self.session.remove_control_files();
+            self.session.scrub_request();
+        }
         self.set_phase(VpnPhase::Disconnected, "已断开");
         TunnelRun::Exited(EXIT_OK)
     }
@@ -1591,12 +1676,21 @@ impl Worker {
     fn run_openconnect(&mut self) -> i32 {
         let mut attempt = 0u32;
         loop {
+            // 已经来了新请求：先让位，别再拉起一趟。这条要排在「主进程没了」之前，
+            // 否则新 GUI 接管时会走 EXIT_OK，收尾阶段再把新会话的文件删掉。
+            if self.superseded() {
+                self.log("[隧道] 发现已有新的连接请求，不再拉起隧道，直接让位");
+                return EXIT_SUPERSEDED;
+            }
             // 重连间隙里用户可能已经点了断开 / 主进程已经退出：别再拉起一趟
             if self.parent_lost || self.session.is_stop_requested() {
                 return EXIT_OK;
             }
             match self.run_tunnel() {
                 TunnelRun::Exited(code) => return code,
+                // 会话已被新请求取代：隧道已拆，进程退出，不能回去等下一个请求
+                // （那份请求由主进程新拉起的 worker 接手）。
+                TunnelRun::Superseded => return EXIT_SUPERSEDED,
                 TunnelRun::Restart => {
                     attempt += 1;
                     if attempt > MAX_NETWORK_RESTARTS {
@@ -1802,20 +1896,46 @@ pub fn run(session_dir: &Path) -> i32 {
     let mut last_run = session.run_id();
     loop {
         let code = run_session(&session, t0);
+        // 本会话已被新连接取代：新 worker 正在接手，本进程直接退，
+        // 不能回到 wait_for_next_session 去和它抢同一份请求。
+        if code == EXIT_SUPERSEDED {
+            session.clear_idle();
+            remove_own_worker_info(&session);
+            return code;
+        }
         if !reuse {
-            session.remove_worker_info();
+            session.clear_idle();
+            remove_own_worker_info(&session);
             return code;
         }
+        // 进入空闲态之前打标记：主进程据此复用它（macOS 上省一次管理员密码）。
+        // 标记和「真的在等」必须同步：先标记再等，接到请求立刻清掉。
+        session.mark_idle();
         if !wait_for_next_session(&session, &last_run) {
-            session.remove_worker_info();
+            session.clear_idle();
+            remove_own_worker_info(&session);
             return code;
         }
+        session.clear_idle();
         last_run = session.run_id();
+    }
+}
+
+/// 只删「是我自己写的那份」`worker.info`。
+///
+/// 让位退出时新 worker 可能已经把它的 pid 写进去了：无条件删会抹掉接手者的登记，
+/// 下次连接又退化成「重新提权」。
+fn remove_own_worker_info(session: &VpnSession) {
+    if session.read_worker_info().map(|(pid, _, _)| pid) == Some(std::process::id()) {
+        session.remove_worker_info();
     }
 }
 
 /// 跑一趟连接（原来的 worker 主体）。
 fn run_session(session: &VpnSession, t0: Instant) -> i32 {
+    // 一旦开始干活就不再是「空闲」：主进程若在这个窗口里判定复用，
+    // 会以为可以把这个 worker 当成现成的提权进程。
+    session.clear_idle();
     let mut request = match session.read_request() {
         Ok(request) => request,
         Err(e) => {
@@ -1903,6 +2023,12 @@ fn run_session(session: &VpnSession, t0: Instant) -> i32 {
     // 所以这几个条件都要算上，否则异常退出会把 `/etc/resolver` / NRPT 规则留在地上。
     if worker.split.is_some() || worker.full.is_some() || !worker.vpn_server_ips.is_empty() {
         worker.cleanup_routes();
+    }
+    if code == EXIT_SUPERSEDED || worker.superseded() {
+        // 本会话已经归新 worker：`status.json` 和 `request.json` 都不能再动。
+        // 写状态会把新 worker 刚写的「连接中」冲成「已断开」；删请求会让它读不到参数。
+        worker.mark("本会话已让位给新的连接请求，进程退出");
+        return EXIT_SUPERSEDED;
     }
     let _ = worker.session.write_status(&worker.status);
     // 同上：连接请求里有明文密码，无论从哪条分支退出都不要留盘。
@@ -2667,6 +2793,67 @@ mod tests {
         assert!(
             !wait_for_next_session(&session, "whatever"),
             "主进程已退出，空闲 worker 必须一起退出"
+        );
+    }
+
+    /// 本会话的 `run.id` 变了 = 主进程又发起了一次连接：旧 worker 必须让位。
+    ///
+    /// 现场断言：不让位就会「一个连接请求两条隧道」，路由表里同一网段挂在不同
+    /// utun 上，谁也稳不住（本机攒到 10 条 openconnect）。
+    #[test]
+    fn superseded_when_run_id_changes() {
+        let dir = crate::test_support::TempDir::new("worker-superseded");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        session.prepare().unwrap();
+        let worker = Worker::new(session.clone(), idle_request());
+        assert!(!worker.superseded(), "同一轮会话不能被判成被取代");
+
+        // 主进程发起下一次连接：换 run.id
+        session.prepare().unwrap();
+        assert!(worker.superseded(), "run.id 变了就必须让位");
+    }
+
+    /// 读不到 `run.id` 的老会话目录不能因此拆隧道：宁可交给心跳兜底。
+    #[test]
+    fn superseded_is_false_without_run_id() {
+        let dir = crate::test_support::TempDir::new("worker-no-run-id");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        let worker = Worker::new(session.clone(), idle_request());
+        assert!(
+            !worker.superseded(),
+            "没有 run.id 时不能判定被取代（否则升级瞬间会拆掉用户正在用的隧道）"
+        );
+    }
+
+    /// 界面重启 / 被强杀后换了一个新实例：旧 worker 必须认出来并收尾，
+    /// 不能跟着新界面的 pid 一直活下去。
+    #[test]
+    fn owner_gui_replaced_when_pid_changes() {
+        let dir = crate::test_support::TempDir::new("worker-owner-replaced");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        session.write_gui_pid(4_000_000).unwrap();
+        let worker = Worker::new(session.clone(), idle_request());
+        assert!(!worker.owner_gui_replaced(), "还是同一个下单进程时不能误判");
+
+        // 新实例接管会话：写它自己的 pid
+        session.write_gui_pid(4_000_001).unwrap();
+        assert!(worker.owner_gui_replaced(), "下单的界面换了就必须收尾");
+    }
+
+    /// 连接期间没记下 GUI pid（老会话）时不能瞎判，交给心跳。
+    #[test]
+    fn owner_gui_replaced_is_false_without_recorded_pid() {
+        let dir = crate::test_support::TempDir::new("worker-owner-unknown");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        let worker = Worker::new(session.clone(), idle_request());
+        session.write_gui_pid(1).unwrap();
+        assert!(
+            !worker.owner_gui_replaced(),
+            "没记下下单进程时不能凭一个 pid 就拆隧道"
         );
     }
 

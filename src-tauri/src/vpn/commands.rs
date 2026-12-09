@@ -798,6 +798,18 @@ pub async fn vpn_connect(
         validate_rule_set(&rules, &default_policy)?;
     }
 
+    // 「有没有空闲 worker 可复用」必须在 `prepare()` **之前**问：
+    // prepare 一写新的 `run.id`，空闲 worker 200ms 内就会接手，之后再问只会得到「没有」。
+    // 判定要读 worker.info、查进程表、看 worker.idle，全部放在锁外做。
+    let exe = std::env::current_exe().map_err(|e| format!("取当前程序路径失败: {}", e))?;
+    let idle_before = {
+        let probe = {
+            let runtime = state.0.lock().map_err(|_| "内部状态锁定失败".to_string())?;
+            runtime.session.clone()
+        };
+        !elevate::is_elevated() && idle_worker_reusable(&probe, &exe)
+    };
+
     // 先落盘连接请求。持锁的部分只做文件操作，绝不跨过提权那一步。
     let session = {
         let mut runtime = state.0.lock().map_err(|_| "内部状态锁定失败".to_string())?;
@@ -818,7 +830,6 @@ pub async fn vpn_connect(
         session
     };
 
-    let exe = std::env::current_exe().map_err(|e| format!("取当前程序路径失败: {}", e))?;
     let request = VpnRequest {
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
@@ -860,9 +871,9 @@ pub async fn vpn_connect(
         session.dir.display()
     ));
     // 先看能不能复用已经在跑的空闲 worker：macOS 上这能省掉一次管理员密码。
-    // 判定全在锁外做（要读文件、查进程表），失败就照常走提权。
+    // `idle_before` 是在 `prepare()` 之前问的（那时才问得出真相），这里直接用它。
     let mut reused = false;
-    if !elevate::is_elevated() && idle_worker_reusable(&session, &exe) {
+    if idle_before {
         reused = wait_worker_picked_up(&session, Duration::from_secs(5));
         if !reused {
             // 同一个程序却没能接手：让它退出再重新提权，绝不留下两个 root worker
@@ -1243,9 +1254,10 @@ fn idle_worker_reusable(session: &VpnSession, exe: &std::path::Path) -> bool {
     if !is_process_alive(pid) {
         return false;
     }
-    // 再和 status.json 里的 worker pid 对一次：进程表里 pid 会被复用，
-    // 但「上一次会话记录的 worker」不会莫名其妙变成别的 pid。
-    if session.read_status().map(|status| status.pid).unwrap_or(0) != pid {
+    // 只有正在空闲等请求的 worker 才能复用。这里**不能**拿 `status.json` 的 worker pid
+    // 去对：新连接开始前 `prepare()` 会先删掉那份文件，判定到这里几乎必然读不到，
+    // 于是复用永远失败、每次连接都另起一个 root worker，和空闲的那个抢同一份请求。
+    if !session.is_idle() {
         return false;
     }
     if !crate::vpn::worker::same_program(std::path::Path::new(&worker_exe), exe) {
