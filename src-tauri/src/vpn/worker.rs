@@ -634,6 +634,23 @@ impl Worker {
     /// 光看日志很容易往「密码没传进去」的方向排查，其实是要先确认账号本身。
     fn auth_hint(&self) -> Option<String> {
         let text = self.tail.join("\n").to_lowercase();
+        // 连服务器都没连上时 openconnect 也会打一句 `Failed to complete authentication`，
+        // 但那和账号密码无关。必须先认出来，否则断网 / DNS 挂了会把人误导去查密码
+        // （现场：手动断网后点连接，`getaddrinfo failed`，界面却提示账号被锁）。
+        let unreachable = text.contains("getaddrinfo failed")
+            || text.contains("failed to open https connection")
+            || text.contains("could not resolve")
+            || text.contains("network is unreachable")
+            || text.contains("no route to host")
+            || text.contains("can't assign requested address");
+        if unreachable {
+            return Some(String::from(
+                "连不上 VPN 服务器：本机解析不到或连不到它的地址。\
+                 先确认这台机器的网络是通的（能打开网页），再确认服务器地址没写错、\
+                 本机 DNS 能解析它；如果刚换过网络 / 刚断开网线，等网络恢复后再点连接。\
+                 这条不是账号密码问题，不用改密码。",
+            ));
+        }
         let rejected = text.contains("login failed")
             || text.contains("failed to complete authentication")
             || text.contains("authentication failed")
@@ -2554,6 +2571,46 @@ mod tests {
         // 第一次调用就该判定，不需要等第二次心跳
         worker.check_parent_alive();
         assert!(worker.parent_lost, "PID 已消失时必须立刻判定主进程没了");
+    }
+
+    #[test]
+    fn dns_failure_is_not_reported_as_a_bad_password() {
+        // 现场：手动断网后点连接，openconnect 打的是
+        // `getaddrinfo failed` + `Failed to complete authentication`。
+        // 后者会让 auth_hint 误判成「账号密码被拒」，把人带偏到改密码上。
+        let dir = crate::test_support::TempDir::new("worker-session-dns");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        let request = VpnRequest {
+            conn_identity: String::new(),
+            proxy_mode: "rule".to_string(),
+            profile_id: "p".into(),
+            profile_name: "n".into(),
+            server: "vpn.risencn.com:1218".into(),
+            username: "u".into(),
+            password: "p".into(),
+            protocol: "anyconnect".into(),
+            connector: crate::vpn::models::ConnectorKind::Auto,
+            connector_path: "x".into(),
+            rules: vec![],
+            default_policy: "DIRECT".into(),
+            extra_args: vec![],
+            script_path: "s".into(),
+            hook_exe: "h".into(),
+            created_at: String::new(),
+        };
+        let mut worker = Worker::new(session, request);
+        worker.tail = vec![
+            "POST https://vpn.risencn.com:1218/".to_string(),
+            "getaddrinfo failed for host 'vpn.risencn.com': nodename nor servname provided".to_string(),
+            "Failed to open HTTPS connection to vpn.risencn.com".to_string(),
+            "Failed to complete authentication".to_string(),
+        ];
+        let hint = worker.auth_hint().expect("断网也要给一条可执行的提示");
+        assert!(hint.contains("连不上 VPN 服务器"), "要说清是网络/解析问题：{hint}");
+        assert!(
+            !hint.contains("账号或密码"),
+            "断网不能提示成账号密码被拒：{hint}"
+        );
     }
 
     #[test]

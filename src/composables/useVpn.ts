@@ -366,10 +366,13 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
         'info',
         `开始连接：连接器 ${result.connector_name}，提权方式 ${result.elevation}`,
       )
+      // 记下「点连接之前」的状态时间戳：判断这一趟的结果有没有真正落盘，
+      // 不能只看阶段名（见 waitForConnectOutcome）。
+      const baselineUpdatedAt = status.value.updated_at
       await refreshSnapshot()
       // invoke 返回只代表「请求已写进会话目录」；提权 + 建隧道还有几秒。
       // 这里一直转圈到状态机真的落点，否则按钮会「亮一下 → 灭 → 再亮」。
-      await waitForConnectOutcome()
+      await waitForConnectOutcome(baselineUpdatedAt)
       // 终态可能是 connected / failed / disconnected，只有第一种算成功
       return isConnected.value
     } catch (err: any) {
@@ -384,17 +387,29 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
   /**
    * 等这一次连接有结果：连上、失败、或回到未连接。
    *
-   * 判定用「是否离开过静止态」：先见到 elevating/connecting 之类才算这次连接真的
-   * 起步了；起步之后才等终态。一直没起步（用户在 UAC 框上还没点、或者 worker 没
-   * 拉起来）最多等 60 秒就把按钮放回去，别让界面一直卡在「处理中」。
+   * 判定分两种，缺一不可：
+   * - 「离开过静止态」：先见到 elevating/connecting 之类，才算这次连接真的起步了；
+   * - 「这一趟的状态已落盘」：`updated_at` 相对点连接前变了，且是 connected/failed。
+   *
+   * 第二条是为「失败得比轮询还快」准备的：断网时 openconnect 几十毫秒就返回
+   * `getaddrinfo failed`，界面一次中间态都看不到，只按第一条会干等满 60 秒
+   * （现场：一直显示处理中）。一直没起步（用户在 UAC 框上还没点、或 worker 没拉起来）
+   * 仍然最多等 60 秒，别把按钮永久锁死。
    */
-  async function waitForConnectOutcome() {
+  async function waitForConnectOutcome(baselineUpdatedAt: string) {
     const start = Date.now()
     let progressed = false
     for (;;) {
       const phase = status.value.phase
       const terminal =
         phase === 'connected' || phase === 'failed' || phase === 'disconnected'
+      // 这一趟的新结果已经写进状态文件：快速失败也能立刻收尾
+      if (
+        status.value.updated_at !== baselineUpdatedAt &&
+        (phase === 'connected' || phase === 'failed')
+      ) {
+        return
+      }
       if (!terminal) progressed = true
       if (progressed && terminal) return
       const waited = Date.now() - start
@@ -444,8 +459,10 @@ export function useVpn(config: Ref<AppConfig>, saveConfig: () => Promise<void>) 
       // 交给 worker 在同一个提权进程里重连：不需要重新授权（macOS 不会再弹密码框），
       // 也避免「断开 + 连接」把状态闪成断开、或拨到用户刚切换的另一个配置。
       networkDialing.value = true
+      // 重拨同样要记下起点时间戳：重拨失败也可能很快落盘
+      const baselineUpdatedAt = status.value.updated_at
       await invoke('vpn_request_reconnect')
-      await waitForConnectOutcome()
+      await waitForConnectOutcome(baselineUpdatedAt)
       if (!isConnected.value) throw new Error('重拨失败，请查看日志后手动重试')
       return result
     } finally {
