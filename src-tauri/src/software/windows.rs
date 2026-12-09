@@ -508,21 +508,33 @@ mod tests {
         assert_eq!(real_executable(&exe), exe);
     }
 
-    /// 真机自检：菜单里每一项都该有图标（除了确实没有图标的项）
+    /// 菜单里探测到的每一项，图标都得是 data URL（环境无关：只约束探测到的项，
+    /// 不要求某个应用一定装了——CI 的 runner 上就没有 VS Code）
     #[test]
-    fn desktop_menu_has_icons_for_every_entry() {
-        let apps = editors(&AppContext::default());
-        let mut missing = Vec::new();
-        for app in &apps {
-            match &app.icon {
-                Some(icon) => assert!(
-                    icon.starts_with("data:image/png;base64,"),
-                    "{} 的图标不是 data URL",
-                    app.id
-                ),
-                None => missing.push(app.id.clone()),
-            }
+    fn desktop_menu_icons_are_data_urls() {
+        for app in editors(&AppContext::default()) {
+            let Some(icon) = &app.icon else {
+                continue;
+            };
+            assert!(
+                icon.starts_with("data:image/png;base64,"),
+                "{} 的图标不是 data URL",
+                app.id
+            );
         }
+    }
+
+    /// 真机自检：这台开发机上终端 / PowerShell / VS Code 都装了，且都取到了图标。
+    /// 依赖本机装了什么，不能进 CI（GitHub 的 windows runner 没有 VS Code）。
+    #[test]
+    #[ignore = "依赖本机安装的编辑器，手动跑"]
+    fn desktop_menu_has_icons_for_known_apps() {
+        let apps = editors(&AppContext::default());
+        let missing: Vec<_> = apps
+            .iter()
+            .filter(|app| app.icon.is_none())
+            .map(|app| app.id.clone())
+            .collect();
         for required in ["terminal", "powershell", "vscode"] {
             assert!(
                 apps.iter()
