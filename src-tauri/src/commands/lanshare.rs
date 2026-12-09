@@ -149,58 +149,114 @@ pub fn lan_share_set_peer_remark(
     state(&app)?.set_peer_remark(&app, &peer_id, &remark)
 }
 
-/// 打开文件所在目录（接收到的文件、发送的源文件都可以用）。
-#[tauri::command]
-pub fn lan_share_open_file_dir(path: String) -> Result<(), String> {
-    let parent = parent_dir(&path)?;
-    super::system::open_dir(parent.to_string_lossy().to_string())?;
-    Ok(())
-}
-
-/// 取文件所在目录；相对路径没有父目录时回退到当前目录。
-fn parent_dir(path: &str) -> Result<std::path::PathBuf, String> {
-    let path = path.trim();
-    if path.is_empty() {
-        return Err("缺少文件路径".to_string());
-    }
-    let parent = std::path::Path::new(path)
-        .parent()
-        .ok_or_else(|| format!("无法定位文件所在目录：{path}"))?;
-    if parent.as_os_str().is_empty() {
-        Ok(std::path::PathBuf::from("."))
-    } else {
-        Ok(parent.to_path_buf())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parent_dir_resolves_absolute_and_relative() {
-        assert_eq!(
-            parent_dir("/tmp/a/b.txt").unwrap(),
-            std::path::PathBuf::from("/tmp/a")
-        );
-        assert_eq!(
-            parent_dir("relative.txt").unwrap(),
-            std::path::PathBuf::from(".")
-        );
-        assert!(parent_dir("   ").is_err());
-    }
-}
-
-
 /// LANLink 运行日志（内存环形缓冲，进程退出即消失）。
 #[tauri::command]
 pub fn lan_share_logs(max_lines: Option<usize>) -> Vec<crate::lanshare::logs::LanLogLine> {
     crate::lanshare::logs::read(max_lines.unwrap_or(200))
 }
 
+/// 图片预览的体积上限：超过就退回文件卡，不把几十 MB 的 base64 塞进 webview。
+const IMAGE_PREVIEW_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// 按扩展名认图片类型；认不出就不做强转，一律当普通文件。
+fn image_mime_for(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+/// 读本机图片并转成 data URL：文件不在了 / 不是图片 / 体积过大都返回 `None`。
+///
+/// 只认扩展名白名单，并且先看 metadata 再读内容——聊天里绝大多数是截图，
+/// 真读进来的也就几百 KB；`<img src>` 走 data URL 不需要开全局 asset 协议。
+fn read_image_data_url(path: &str) -> Option<String> {
+    use base64::Engine as _;
+
+    let target = std::path::Path::new(path);
+    let mime = image_mime_for(target)?;
+    let meta = std::fs::metadata(target).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > IMAGE_PREVIEW_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(target).ok()?;
+    Some(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+/// 聊天里图片文件的本机预览。
+///
+/// 发出方指向本机源文件、接收方指向落盘结果，两边都能预览；文件被「删除附件」
+/// 或用户自己删掉后返回 `None`，前端继续显示原来的文件卡。
+#[tauri::command]
+pub async fn lan_share_image_preview(path: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_image_data_url(&path))
+        .await
+        .map_err(|err| format!("读取图片失败: {err}"))
+}
 
 /// 清空 LANLink 内存日志。
 #[tauri::command]
 pub fn lan_share_clear_logs() {
     crate::lanshare::logs::clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ws-lan-image-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    #[test]
+    fn image_preview_returns_data_url_for_png() {
+        let dir = scratch_dir("png");
+        let file = dir.join("shot.png");
+        let mut handle = std::fs::File::create(&file).expect("创建文件");
+        handle.write_all(b"89504e470d0a1a0a").expect("写文件");
+        drop(handle);
+
+        let url = read_image_data_url(file.to_str().unwrap()).expect("应返回 data URL");
+        assert!(url.starts_with("data:image/png;base64,"), "实际: {url}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn image_preview_skips_missing_non_image_and_deleted() {
+        let dir = scratch_dir("skip");
+
+        // 文件不存在
+        assert!(read_image_data_url(dir.join("gone.png").to_str().unwrap()).is_none());
+
+        // 非图片扩展名
+        let text = dir.join("note.txt");
+        std::fs::write(&text, b"hello").expect("写文件");
+        assert!(read_image_data_url(text.to_str().unwrap()).is_none());
+
+        // 空图片文件
+        let empty = dir.join("empty.jpg");
+        std::fs::write(&empty, b"").expect("写文件");
+        assert!(read_image_data_url(empty.to_str().unwrap()).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

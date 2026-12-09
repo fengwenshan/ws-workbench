@@ -798,6 +798,18 @@ pub async fn vpn_connect(
         validate_rule_set(&rules, &default_policy)?;
     }
 
+    // 「有没有空闲 worker 可复用」必须在 `prepare()` **之前**问：
+    // prepare 一写新的 `run.id`，空闲 worker 200ms 内就会接手，之后再问只会得到「没有」。
+    // 判定要读 worker.info、查进程表、看 worker.idle，全部放在锁外做。
+    let exe = std::env::current_exe().map_err(|e| format!("取当前程序路径失败: {}", e))?;
+    let idle_before = {
+        let probe = {
+            let runtime = state.0.lock().map_err(|_| "内部状态锁定失败".to_string())?;
+            runtime.session.clone()
+        };
+        !elevate::is_elevated() && idle_worker_reusable(&probe, &exe)
+    };
+
     // 先落盘连接请求。持锁的部分只做文件操作，绝不跨过提权那一步。
     let session = {
         let mut runtime = state.0.lock().map_err(|_| "内部状态锁定失败".to_string())?;
@@ -818,7 +830,6 @@ pub async fn vpn_connect(
         session
     };
 
-    let exe = std::env::current_exe().map_err(|e| format!("取当前程序路径失败: {}", e))?;
     let request = VpnRequest {
         profile_id: profile.id.clone(),
         profile_name: profile.name.clone(),
@@ -860,9 +871,9 @@ pub async fn vpn_connect(
         session.dir.display()
     ));
     // 先看能不能复用已经在跑的空闲 worker：macOS 上这能省掉一次管理员密码。
-    // 判定全在锁外做（要读文件、查进程表），失败就照常走提权。
+    // `idle_before` 是在 `prepare()` 之前问的（那时才问得出真相），这里直接用它。
     let mut reused = false;
-    if !elevate::is_elevated() && idle_worker_reusable(&session, &exe) {
+    if idle_before {
         reused = wait_worker_picked_up(&session, Duration::from_secs(5));
         if !reused {
             // 同一个程序却没能接手：让它退出再重新提权，绝不留下两个 root worker
@@ -1243,9 +1254,10 @@ fn idle_worker_reusable(session: &VpnSession, exe: &std::path::Path) -> bool {
     if !is_process_alive(pid) {
         return false;
     }
-    // 再和 status.json 里的 worker pid 对一次：进程表里 pid 会被复用，
-    // 但「上一次会话记录的 worker」不会莫名其妙变成别的 pid。
-    if session.read_status().map(|status| status.pid).unwrap_or(0) != pid {
+    // 只有正在空闲等请求的 worker 才能复用。这里**不能**拿 `status.json` 的 worker pid
+    // 去对：新连接开始前 `prepare()` 会先删掉那份文件，判定到这里几乎必然读不到，
+    // 于是复用永远失败、每次连接都另起一个 root worker，和空闲的那个抢同一份请求。
+    if !session.is_idle() {
         return false;
     }
     if !crate::vpn::worker::same_program(std::path::Path::new(&worker_exe), exe) {
@@ -1794,6 +1806,12 @@ pub fn shutdown_and_wait(app: &AppHandle, timeout: Duration) {
 /// 而不是把安装包塞进一个还占着 exe 的环境里。
 const UPDATE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 隧道拆完后，等空闲 worker 进程退出的宽限期。
+///
+/// 空闲 worker 每 200ms 轮询一次退休标记，正常一两百毫秒就走；留 3 秒是给
+/// 慢盘 / 杀软扫描的余量。超过就不等了——隧道已经拆完，等进程只会白挡更新。
+const UPDATE_WORKER_EXIT_GRACE: Duration = Duration::from_secs(3);
+
 /// 更新安装前让 VPN 收尾：连接中 / 已连接时先请求 worker 断开，并等它退出。
 ///
 /// 不处理的后果：
@@ -1821,51 +1839,84 @@ fn prepare_update_for_install(app: &AppHandle) -> Result<(), String> {
         session.append_log(&format!("[更新] {reason}"));
         return Err(reason);
     }
-    let status = session.read_status();
-    let phase = status
-        .as_ref()
-        .map(|status| status.phase)
-        .unwrap_or(VpnPhase::Disconnected);
-    if !phase_blocks_update(phase) {
-        session.remove_control_files();
-        return Ok(());
-    }
 
-    let pid = status.as_ref().map(|status| status.pid).unwrap_or(0);
-    session.append_log("[更新] VPN 尚未断开，安装前先请求 worker 收尾");
-    elevate::stop_worker(&session);
+    if phase_blocks_update(current_phase(&session)) {
+        session.append_log("[更新] VPN 尚未断开，安装前先请求 worker 收尾");
+        elevate::stop_worker(&session);
 
-    let deadline = Instant::now() + UPDATE_STOP_TIMEOUT;
-    while !worker_stopped(&session, pid) {
-        if Instant::now() >= deadline {
-            session.append_log("[更新] worker 10 秒内没有退出，取消这次安装");
-            return Err(
-                "VPN 未能在 10 秒内断开，已取消更新：请到「代理」页手动断开后再点更新"
-                    .to_string(),
-            );
+        // 判据是「隧道拆完没有」，不是「worker 进程退没退」：
+        // macOS 的空闲 worker 为了省掉下次的管理员授权会一直留着（见
+        // `worker::run` 的 reuse 分支），拿进程退出来判永远等不到，
+        // 现场表现就是「VPN 明明已经断开，更新还报 VPN 未断开」。
+        let deadline = Instant::now() + UPDATE_STOP_TIMEOUT;
+        while phase_blocks_update(current_phase(&session)) {
+            if Instant::now() >= deadline {
+                session.append_log("[更新] 隧道 10 秒内没有拆完，取消这次安装");
+                return Err(
+                    "VPN 未能在 10 秒内断开，已取消更新：请到「代理」页手动断开后再点更新"
+                        .to_string(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        session.append_log("[更新] VPN 已断开，可以安装更新");
     }
 
-    session.append_log("[更新] VPN 已断开，可以安装更新");
+    retire_idle_worker(&session);
     session.remove_control_files();
     Ok(())
+}
+
+/// 当前状态阶段；状态文件缺失时按「未连接」处理（和启动时的判断一致）。
+fn current_phase(session: &VpnSession) -> VpnPhase {
+    session
+        .read_status()
+        .map(|status| status.phase)
+        .unwrap_or(VpnPhase::Disconnected)
+}
+
+/// 让空闲 worker 退休，并给它一个有上限的宽限期退出。
+///
+/// 为什么还要让它退：更新要替换程序文件——Windows 上 worker 是同一个 exe，
+/// 不退会占用文件；macOS 上也不该把一个 root 进程留在后台。
+/// 但它退不退**不阻塞更新**：隧道在上面已经确认拆完，超时就继续；
+/// 万一宽限期内没走，补写一次退休标记，让它下个轮询周期自己结束
+/// （主进程随后重启，它看到 GUI pid 变了也会退）。
+fn retire_idle_worker(session: &VpnSession) {
+    retire_idle_worker_with_grace(session, UPDATE_WORKER_EXIT_GRACE);
+}
+
+fn retire_idle_worker_with_grace(session: &VpnSession, grace: Duration) {
+    retire_idle_worker_inner(session, grace, is_process_alive);
+}
+
+/// 进程存活判断作为参数注入，测试里不用真的起一个常驻 worker
+/// （沙箱里 `ps` 有时不可用，直接调 `is_process_alive` 会恒为 false）。
+fn retire_idle_worker_inner(session: &VpnSession, grace: Duration, alive: impl Fn(u32) -> bool) {
+    let pid = session
+        .read_status()
+        .map(|status| status.pid)
+        .unwrap_or(0);
+    // 从没起过 worker，或者进程已经没了：没有要退休的
+    if pid == 0 || !alive(pid) {
+        return;
+    }
+
+    session.request_worker_retire();
+    let deadline = Instant::now() + grace;
+    while alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if alive(pid) {
+        session.append_log("[更新] 空闲 worker 未在宽限期内退出，继续安装（隧道已断开）");
+    } else {
+        session.append_log("[更新] 空闲 worker 已退出");
+    }
 }
 
 /// 这个阶段是否还需要等 VPN 退出。只有静止态（未连接 / 失败）不用等。
 fn phase_blocks_update(phase: VpnPhase) -> bool {
     !matches!(phase, VpnPhase::Disconnected | VpnPhase::Failed)
-}
-
-/// worker 是否已经退出：有 pid 就以进程为准；没有 pid（旧状态文件）就看状态阶段。
-fn worker_stopped(session: &VpnSession, pid: u32) -> bool {
-    if pid != 0 {
-        return !is_process_alive(pid);
-    }
-    session
-        .read_status()
-        .map(|status| !phase_blocks_update(status.phase))
-        .unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -2009,6 +2060,73 @@ mod tests {
         assert!(phase_blocks_update(VpnPhase::ConfiguringRoutes));
         assert!(phase_blocks_update(VpnPhase::Connected));
         assert!(phase_blocks_update(VpnPhase::Disconnecting));
+    }
+
+    #[test]
+    fn update_decides_by_tunnel_not_by_worker_process() {
+        // 现场 bug：macOS 的 worker 断开后以「空闲」常驻，隧道其实已经拆了，
+        // 但更新检查在等进程退出，等满 10 秒后报「VPN 未能在 10 秒内断开」。
+        // 判据必须是状态阶段：Disconnected 时不管 worker 进程还活着都要放行。
+        let dir = tempfile::tempdir().unwrap();
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session
+            .write_status(&VpnStatus {
+                phase: VpnPhase::Disconnected,
+                pid: std::process::id(), // 活着的进程（模拟常驻的空闲 worker）
+                message: "已断开".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(current_phase(&session), VpnPhase::Disconnected);
+        assert!(!phase_blocks_update(current_phase(&session)));
+    }
+
+    #[test]
+    fn missing_status_is_treated_as_disconnected() {
+        // 从没跑过 worker：状态文件不存在，不能把更新卡住
+        let dir = tempfile::tempdir().unwrap();
+        let session = VpnSession::new(dir.path().to_path_buf());
+        assert_eq!(current_phase(&session), VpnPhase::Disconnected);
+    }
+
+    #[test]
+    fn idle_worker_is_asked_to_retire() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session
+            .write_status(&VpnStatus {
+                phase: VpnPhase::Disconnected,
+                pid: 4321,
+                ..Default::default()
+            })
+            .unwrap();
+        // 模拟一个「活着且迟迟不退」的空闲 worker：只验证确实请求了退休，
+        // 且宽限期到点就放手（不 panic、不无限等）。
+        retire_idle_worker_inner(&session, Duration::from_millis(50), |_| true);
+        assert!(session.worker_retire_requested());
+    }
+
+    #[test]
+    fn dead_worker_is_not_retired_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session
+            .write_status(&VpnStatus {
+                phase: VpnPhase::Disconnected,
+                pid: 4321,
+                ..Default::default()
+            })
+            .unwrap();
+        retire_idle_worker_inner(&session, Duration::from_millis(50), |_| false);
+        assert!(!session.worker_retire_requested());
+    }
+
+    #[test]
+    fn no_worker_means_no_retire_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = VpnSession::new(dir.path().to_path_buf());
+        retire_idle_worker_with_grace(&session, Duration::from_millis(50));
+        assert!(!session.worker_retire_requested());
     }
 
     #[test]

@@ -47,9 +47,52 @@ pub struct NetworkInfo {
 
 impl NetworkInfo {
     pub fn current() -> Result<Self, String> {
-        let mut interfaces = platform_interfaces()?;
+        Self::collect(false)
+    }
+
+    /// 身份识别用：额外保留「像物理网卡、但当前没有地址」的接口。
+    ///
+    /// 启动早于 Wi-Fi 拿到 IPv4 时，`current()` 会把 en0 整块丢掉，导致设备身份取不到
+    /// （现场：指纹停在历史占位值 `02:00:00:00:00:00`）。设置页仍走 [`Self::current`]，
+    /// 展示内容不变。
+    pub fn current_including_addressless() -> Result<Self, String> {
+        Self::collect(true)
+    }
+
+    fn collect(include_addressless: bool) -> Result<Self, String> {
+        let mut interfaces = platform_interfaces(include_addressless)?;
         normalize(&mut interfaces);
         Ok(Self { interfaces })
+    }
+
+    /// 一行式网卡清单，给日志做「应用自己到底看到了什么」的快照：
+    /// `en0 mac=BA:FF:88:5E:3A:A2 ip=192.168.1.116/24；utun3 mac=- ip=10.8.0.6`。
+    ///
+    /// 没有地址的网卡只写 MAC；一块网卡都没有时返回占位文案，不会返回空串。
+    pub fn summary(&self) -> String {
+        if self.interfaces.is_empty() {
+            return "（无可展示网卡）".to_string();
+        }
+        self.interfaces
+            .iter()
+            .map(|iface| {
+                let mac = iface.mac.as_deref().unwrap_or("-");
+                let addresses: Vec<String> = iface
+                    .addresses
+                    .iter()
+                    .map(|address| match address.prefix {
+                        Some(prefix) => format!("{}/{prefix}", address.ip),
+                        None => address.ip.clone(),
+                    })
+                    .collect();
+                if addresses.is_empty() {
+                    format!("{} mac={mac}", iface.name)
+                } else {
+                    format!("{} mac={mac} ip={}", iface.name, addresses.join(","))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("；")
     }
 }
 
@@ -137,7 +180,9 @@ fn format_mac(bytes: &[u8; 6]) -> String {
 
 /// 物理网卡名称前缀。macOS 是 en0 / en1，Linux 是 eth0 / wlan0 / wlp2s0 / enp3s0 这类。
 /// 仅用于「没有可用 IP 时要不要保留这行」的判断，不影响有 IP 的接口。
-#[cfg(unix)]
+///
+/// 跟着 `keep_interface` 一起在 `test` 下编入：`cargo test --lib` 在 Windows 上也要能过。
+#[cfg(any(unix, test))]
 fn looks_physical(name: &str) -> bool {
     const PREFIXES: &[&str] = &["en", "eth", "em", "wl", "wlan", "enp", "eno", "ens", "wlp"];
     PREFIXES.iter().any(|prefix| name.starts_with(prefix))
@@ -154,10 +199,40 @@ fn is_globally_administered_mac(mac: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 这块网卡要不要保留。
+///
+/// - 有地址：留（设置页要列 IP，身份识别也要靠它排优先级）；
+/// - 没地址：只有「名字像物理网卡」才可能留。设置页还额外要求 MAC 是全局管理位
+///   （避免 `en3` / `anpi` 这类内部口刷屏）；身份识别不要求 —— macOS 的「私有 Wi-Fi
+///   地址」本身就是本地管理位，按全局管理位过滤会把 en0 误判成虚拟网卡。
+///
+/// 纯函数，便于单测（见 `mod tests`）。
+#[cfg(any(unix, test))]
+fn keep_interface(
+    has_address: bool,
+    name: &str,
+    mac: Option<&str>,
+    include_addressless: bool,
+) -> bool {
+    if has_address {
+        return true;
+    }
+    let Some(mac) = mac else {
+        return false;
+    };
+    if !looks_physical(name) {
+        return false;
+    }
+    if include_addressless {
+        return true;
+    }
+    is_globally_administered_mac(mac)
+}
+
 // ============================== macOS / Linux ==============================
 
 #[cfg(unix)]
-fn platform_interfaces() -> Result<Vec<NetworkInterface>, String> {
+fn platform_interfaces(include_addressless: bool) -> Result<Vec<NetworkInterface>, String> {
     use std::collections::BTreeMap;
 
     use nix::ifaddrs::getifaddrs;
@@ -241,14 +316,13 @@ fn platform_interfaces() -> Result<Vec<NetworkInterface>, String> {
             if entry.loopback || !entry.up {
                 return None;
             }
-            // 有可用 IP 就展示；物理网卡（且 MAC 不是软件随机出来的）即使没 IP
-            // 也留一行，方便查 MAC
-            let physical = entry
-                .mac
-                .as_deref()
-                .map(|mac| looks_physical(&name) && is_globally_administered_mac(mac))
-                .unwrap_or(false);
-            if entry.addresses.is_empty() && !physical {
+            // 有可用 IP 就展示；物理网卡即使没 IP 也可能留一行（见 keep_interface）
+            if !keep_interface(
+                !entry.addresses.is_empty(),
+                &name,
+                entry.mac.as_deref(),
+                include_addressless,
+            ) {
                 return None;
             }
             Some(NetworkInterface {
@@ -303,7 +377,9 @@ ConvertTo-Json -InputObject @($out) -Depth 5 -Compress
 "#;
 
 #[cfg(target_os = "windows")]
-fn platform_interfaces() -> Result<Vec<NetworkInterface>, String> {
+fn platform_interfaces(_include_addressless: bool) -> Result<Vec<NetworkInterface>, String> {
+    // Windows 侧 PowerShell 已经用 `HardwareInterface` 表达「物理网卡」，
+    // 有 MAC 没地址的物理网卡本来就会返回，不需要额外开关。
     let value = crate::winps::run_json(WINDOWS_SCRIPT)?;
     Ok(from_windows_json(value))
 }
@@ -404,6 +480,25 @@ mod tests {
         assert_eq!(normalize_mac("00-00-00-00-00-00"), None);
         assert_eq!(normalize_mac("aa:bb:cc:dd:ee"), None);
         assert_eq!(normalize_mac("zz:bb:cc:dd:ee:ff"), None);
+    }
+
+    /// 身份识别要能在 en0 还没拿到 IPv4 时保住它（私有 Wi-Fi 地址是本地管理位，
+    /// 不能因为 `is_globally_administered_mac` 为 false 就把整块网卡丢掉）。
+    #[test]
+    fn addressless_physical_interface_kept_only_for_identity() {
+        // 有地址：两种模式都留
+        assert!(keep_interface(true, "en0", Some("BA:FF:88:5E:3A:A2"), false));
+        assert!(keep_interface(true, "en0", Some("BA:FF:88:5E:3A:A2"), true));
+        // 没地址 + 像物理网卡 + 本地管理位：设置页不留，身份识别留
+        assert!(!keep_interface(false, "en0", Some("BA:FF:88:5E:3A:A2"), false));
+        assert!(keep_interface(false, "en0", Some("BA:FF:88:5E:3A:A2"), true));
+        // 没地址 + 全局管理位 MAC：设置页也留（方便查 MAC）
+        assert!(keep_interface(false, "en0", Some("C0:C7:DB:08:CB:2A"), false));
+        // 名字不像物理网卡：两种模式都不留
+        assert!(!keep_interface(false, "bridge100", Some("C2:C7:DB:80:96:64"), true));
+        assert!(!keep_interface(false, "vmenet0", Some("5E:6C:1E:60:FA:D9"), true));
+        // 没有 MAC：不留
+        assert!(!keep_interface(false, "en0", None, true));
     }
 
     #[test]
@@ -514,6 +609,61 @@ mod tests {
                 assert!(!address.ip.contains("::1"));
             }
         }
+    }
+
+    #[test]
+    fn summary_lists_mac_and_addresses() {
+        let info = NetworkInfo {
+            interfaces: vec![
+                NetworkInterface {
+                    name: "en0".to_string(),
+                    mac: Some("BA:FF:88:5E:3A:A2".to_string()),
+                    addresses: vec![NetworkAddress {
+                        ip: "192.168.1.116".to_string(),
+                        family: "IPv4".to_string(),
+                        prefix: Some(24),
+                    }],
+                },
+                NetworkInterface {
+                    name: "en4".to_string(),
+                    mac: Some("02:12:5D:7D:D1:A2".to_string()),
+                    addresses: Vec::new(),
+                },
+                NetworkInterface {
+                    name: "utun3".to_string(),
+                    mac: None,
+                    addresses: vec![NetworkAddress {
+                        ip: "10.8.0.6".to_string(),
+                        family: "IPv4".to_string(),
+                        prefix: None,
+                    }],
+                },
+            ],
+        };
+        assert_eq!(
+            info.summary(),
+            "en0 mac=BA:FF:88:5E:3A:A2 ip=192.168.1.116/24；en4 mac=02:12:5D:7D:D1:A2；utun3 mac=- ip=10.8.0.6"
+        );
+        assert_eq!(
+            NetworkInfo { interfaces: Vec::new() }.summary(),
+            "（无可展示网卡）"
+        );
+    }
+
+    /// 真机冒烟：打印「含无地址网卡」的枚举结果，确认 en0 即使没有 IPv4 也能被看到。
+    /// 结果依赖具体机器，不进 CI：
+    /// `cargo test --lib netinfo -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn smoke_addressless_enumeration() {
+        let info = NetworkInfo::current_including_addressless().expect("读取网卡信息");
+        for iface in &info.interfaces {
+            println!("{} mac={:?} addr={:?}", iface.name, iface.mac, iface.addresses);
+        }
+        assert!(
+            info.interfaces.iter().any(|iface| iface.name == "en0"),
+            "这台机器应该能看到 en0"
+        );
     }
 
     fn addr(ip: &str, family: &str) -> NetworkAddress {

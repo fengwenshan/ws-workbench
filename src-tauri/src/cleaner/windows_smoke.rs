@@ -283,6 +283,15 @@ fn windows_list_matches_registry_views() {
     );
     eprintln!("[smoke] 列表：{} 条（原始 {} 条）", apps.len(), raw_total);
 
+    // 图标是批量取回来的：这条断言能抓住「PowerShell 输出把管道写满 → 整批超时 →
+    // 列表里一个图标都没有」这类全量失败（2026-12-02 现场）。
+    let with_icon = apps.iter().filter(|app| app.icon.is_some()).count();
+    eprintln!("[smoke] 图标：{}/{} 条", with_icon, apps.len());
+    assert!(
+        with_icon > 0,
+        "列表里一条图标都没有：批量图标提取完全没生效"
+    );
+
     // 每条都要能回溯到合法键路径，且字段不能是乱码/空白
     for app in &apps {
         let key_path = app

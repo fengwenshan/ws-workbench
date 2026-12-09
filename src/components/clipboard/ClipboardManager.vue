@@ -443,8 +443,8 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  /* 与 Hosts / 屏幕休眠等页签一致的内容区边距 */
-  padding: 12px 20px 16px;
+  /* 列表铺满内容区：左右下不留边，底部圆角交给外层卡片裁切 */
+  padding: 12px 0 0;
   overflow: hidden;
 }
 
@@ -455,6 +455,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 12px;
   flex-shrink: 0;
+  padding: 0 20px;
 }
 
 .cm-search {
@@ -571,17 +572,17 @@ onUnmounted(() => {
   color: var(--text-muted);
   font-size: 12px;
   flex-shrink: 0;
+  padding: 0 20px;
 }
 
 /* ============================== 列表 ============================== */
 
-/* 列表：白底 + 行分隔线，整行可点（点空白处复制） */
+/* 列表：白底 + 行分隔线，整行可点（点空白处复制）；不画外框，
+   底部左右圆角由 .cleaner-main 的圆角裁切 */
 .cm-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
   background: var(--bg-primary);
 }
 
@@ -590,7 +591,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 8px 20px;
   border-bottom: 1px solid var(--border-color);
   background: var(--bg-primary);
   cursor: pointer;

@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn announce_roundtrip_and_validation() {
-        let announce = Announce::new("我的 Mac", "fp-1", 53317).with_addresses(vec![
+        let announce = Announce::new("我的 Mac", "fp-1", 53417).with_addresses(vec![
             "192.168.3.11".to_string(),
             "192.168.136.98".to_string(),
         ]);
@@ -519,7 +519,7 @@ mod tests {
     #[test]
     fn announce_without_addresses_still_parses() {
         // 旧版本不认识 addresses 字段，新版本也要能收旧报文
-        let json = r#"{"app":"ws-workbench-lanshare","type":"announce","version":1,"alias":"old","fingerprint":"fp-old","port":53317,"device_type":"desktop"}"#;
+        let json = r#"{"app":"ws-workbench-lanshare","type":"announce","version":1,"alias":"old","fingerprint":"fp-old","port":53417,"device_type":"desktop"}"#;
         let parsed = Announce::from_json(json.as_bytes()).unwrap();
         assert!(parsed.is_valid());
         assert!(parsed.addresses.is_empty());

@@ -354,7 +354,7 @@ pub(crate) fn deepseek_app_installed(app: &tauri::AppHandle) -> bool {
     #[cfg(target_os = "macos")]
     {
         let _ = app;
-        crate::commands::deepseek_bundle_path().is_some()
+        crate::software::editor_bundle("deepseek").is_some()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -368,7 +368,7 @@ pub(crate) fn launch_deepseek(app: &tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let _ = app;
-        let bundle = crate::commands::deepseek_bundle_path()
+        let bundle = crate::software::editor_bundle("deepseek")
             .ok_or_else(|| "DeepSeek Harness 没有安装".to_string())?;
         let output = std::process::Command::new("/usr/bin/open")
             .arg("-a")

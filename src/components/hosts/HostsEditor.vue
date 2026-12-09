@@ -2,6 +2,7 @@
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Modal, message } from 'ant-design-vue'
 import { formatSize, useHosts } from '@/composables/useHosts'
+import { useTheme } from '@/composables/useTheme'
 import { platform } from '@/platform'
 import { createHostsEditor, type HostsEditorHandle } from '@/editor/monacoHosts'
 
@@ -22,6 +23,8 @@ const props = defineProps<{
 }>()
 
 const hosts = useHosts()
+/** 编辑器不认 CSS 变量，主题要显式跟着应用切换（见 src/editor/monacoHosts.ts） */
+const { resolved: themeResolved } = useTheme()
 
 const editorMount = ref<HTMLDivElement | null>(null)
 const editorLoading = ref(false)
@@ -74,6 +77,7 @@ async function mountEditor(): Promise<void> {
   try {
     const handle = await createHostsEditor(container, {
       value: hosts.draft,
+      theme: themeResolved.value,
       onChange: (value) => {
         hosts.draft = value
       },
@@ -86,6 +90,8 @@ async function mountEditor(): Promise<void> {
       return
     }
     editor = handle
+    // 加载 Monaco 期间主题可能已经切过，落地后再对一次
+    handle.setTheme(themeResolved.value)
   } catch (error) {
     editorError.value = `编辑器加载失败：${error instanceof Error ? error.message : String(error)}`
   } finally {
@@ -108,6 +114,11 @@ watch(
     editor?.setReadOnly(saving)
   },
 )
+
+/** 应用亮暗切换时同步编辑器（系统外观变化也走这里，themeResolved 已含 system 分支） */
+watch(themeResolved, (theme) => {
+  editor?.setTheme(theme)
+})
 
 async function handleSave(): Promise<void> {
   if (hosts.saving || !hosts.status?.readable) return
@@ -287,7 +298,8 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 12px 20px 16px;
+  /* 编辑器铺满内容区：左右下不留边，底部圆角交给外层卡片裁切 */
+  padding: 12px 0 0;
   overflow: hidden;
 }
 
@@ -298,6 +310,7 @@ onUnmounted(() => {
   align-items: center;
   justify-content: flex-end;
   gap: 16px;
+  padding: 0 20px;
 }
 
 .hosts-actions {
@@ -329,6 +342,7 @@ onUnmounted(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  margin: 0 20px;
   padding: 8px 12px;
   border: 1px solid rgba(239, 68, 68, 0.35);
   border-radius: var(--radius-md);
@@ -353,6 +367,7 @@ onUnmounted(() => {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
+  margin: 0 20px;
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
   background: var(--bg-primary);
@@ -421,8 +436,6 @@ onUnmounted(() => {
   position: relative;
   flex: 1;
   min-height: 0;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
   background: var(--bg-primary);
   overflow: hidden;
 }
@@ -479,6 +492,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 12px;
+  padding: 0 20px 12px;
   color: var(--text-muted);
   font-size: 12px;
 }

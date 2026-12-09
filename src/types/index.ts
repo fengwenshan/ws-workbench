@@ -72,6 +72,16 @@ export interface ProjectConfig {
   pack_skip_spaced_dirs?: boolean
   /** 打包时跳过文件名含空格的路径；缺省 / true = 跳过，false = 照常打包 */
   pack_skip_spaced_files?: boolean
+  /** 点「打包」时是否生成 ZIP 压缩包；缺省 / true = 生成，false = 复制到输出目录 */
+  pack_as_zip?: boolean
+  /** 打包成功后打开产物目录并选中产物；缺省 / true = 打开，false = 不打开 */
+  pack_reveal_output?: boolean
+  /** 钉钉群 openConversationId；空 = 该项目打包完不发消息 */
+  dingtalk_chat_id?: string | null
+  /** 群名，仅用于展示 */
+  dingtalk_chat_name?: string | null
+  /** 消息带「AI 发送」角标；缺省 true */
+  dingtalk_ai_tag?: boolean
 }
 
 export interface ProjectGroup {
@@ -112,6 +122,31 @@ export interface PackResult {
   skipped_files: number
   elapsed_ms: number
   errors: string[]
+  /** 产物的绝对路径：普通打包是输出目录，ZIP 打包是 zip 文件 */
+  output_path: string
+  /** 本次打包的钉钉通知结果；没配 webhook 时为 null / undefined */
+  notify?: NotifyOutcome | null
+}
+
+/** 群搜索结果 */
+export interface DingtalkGroup {
+  id: string
+  name: string
+}
+
+/** 本机 dws（钉钉 CLI）的可用状态 */
+export interface DingtalkStatus {
+  installed: boolean
+  version: string | null
+  authenticated: boolean
+  /** 给用户看的一句话（未安装给安装命令，未登录给登录命令） */
+  message: string
+}
+
+/** 一次钉钉群通知的结果 */
+export interface NotifyOutcome {
+  ok: boolean
+  message: string
 }
 
 export interface PackProgress {

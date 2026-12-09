@@ -416,7 +416,7 @@ fn build_client(update: &Update) -> Result<Client, String> {
 
 /// reqwest 是用 rustls 的 no-provider 特性编译的（和 updater 插件一致），
 /// 构建客户端前必须装好 crypto provider，否则会 panic。
-fn ensure_crypto_provider() {
+pub(crate) fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }

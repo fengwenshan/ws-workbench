@@ -47,3 +47,20 @@ pub use registry::{install_root_candidates, list_apps};
 pub use related::related_files;
 #[cfg(target_os = "windows")]
 pub use uninstall::uninstall;
+
+/// 打开应用的安装目录（列表右键菜单）。
+///
+/// 目录来源与卸载窗口的「程序文件」组一致（`related::install_dirs`）：
+/// 优先 `InstallLocation`，缺失或过期时退回 `DisplayIcon` / 卸载程序所在目录，
+/// 系统目录与公共父目录一律拒绝。前端只传 app id，路径全部在 Rust 侧解析。
+#[cfg(target_os = "windows")]
+pub fn open_install_dir(
+    app_id: &str,
+    hint: Option<&super::models::InstalledApp>,
+) -> Result<(), String> {
+    let dir = related::install_dirs(app_id, hint)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "没有找到可打开的安装目录".to_string())?;
+    crate::commands::open_path(&dir.to_string_lossy())
+}

@@ -50,3 +50,37 @@ export async function safeSet(key: string, value: string): Promise<void> {
     }
   }
 }
+
+/** 删除本地键值（用于一次性标记；不经过加解密） */
+export function safeRemove(key: string): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.removeItem(key)
+  } catch {
+    // 隐私模式下 localStorage 可能抛 SecurityError，忽略
+  }
+}
+
+/**
+ * 读取并立即删除键值，供一次性标记使用。
+ *
+ * 先删除再解密：避免历史明文值在 `safeGet` 里触发的异步回写把键又写回来。
+ */
+export async function safeTake(key: string): Promise<string | null> {
+  if (typeof localStorage === 'undefined') return null
+  let raw: string | null
+  try {
+    raw = localStorage.getItem(key)
+  } catch {
+    return null
+  }
+  if (raw === null) return null
+  safeRemove(key)
+  if (!raw.trimStart().startsWith(ENCRYPTED_PREFIX)) return raw
+  try {
+    return await decryptText(raw)
+  } catch (err) {
+    console.error(`[safeStorage] 解密 ${key} 失败`, err)
+    return null
+  }
+}

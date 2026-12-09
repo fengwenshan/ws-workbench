@@ -21,6 +21,8 @@ import {
   type QuickPanelMode,
 } from '@/api/quick'
 import type { VpnProxyMode } from '@/types/vpn'
+import { isOaVpnServer, listOaAccounts, loginOa, type OaAccount } from '@/api/oa'
+import { oaLoginErrorMessage } from '@/utils/oa'
 import QuickMessages from './QuickMessages.vue'
 
 /**
@@ -180,6 +182,79 @@ async function pickMode(mode: VpnProxyMode) {
   const ok = await vpn.setProxyMode(mode)
   if (!ok) modeError.value = '模式切换失败，请稍后重试'
 }
+
+// ============================== OA 账号 ==============================
+
+/** OA 账号只挂在 Risen OA 那条 VPN 配置下；其它配置不显示，避免点错 */
+const isOaSelected = computed(() =>
+  isOaVpnServer(vpn.selectedProfile?.server),
+)
+
+const oaAccounts = ref<OaAccount[]>([])
+const oaError = ref('')
+const oaLoginId = ref('')
+const oaNote = ref<{ kind: 'ok' | 'warn' | 'error'; text: string } | null>(null)
+let oaSeq = 0
+
+async function loadOaAccounts(): Promise<void> {
+  if (!isOaSelected.value) {
+    oaAccounts.value = []
+    oaError.value = ''
+    return
+  }
+  const seq = ++oaSeq
+  try {
+    const list = await listOaAccounts()
+    if (seq !== oaSeq || !isOaSelected.value) return
+    oaAccounts.value = list
+    oaError.value = ''
+  } catch {
+    if (seq !== oaSeq) return
+    oaAccounts.value = []
+    oaError.value = 'OA 账号读取失败'
+  }
+}
+
+function oaInitial(account: OaAccount): string {
+  return (account.label || account.username).trim().slice(0, 1).toUpperCase()
+}
+
+/** 一键用默认浏览器登录；结果只在这个面板里用一行短提示反馈 */
+async function loginOaAccount(account: OaAccount): Promise<void> {
+  if (oaLoginId.value) return
+  oaLoginId.value = account.id
+  oaNote.value = null
+  try {
+    const result = await loginOa(account.id, 'default')
+    if (!result.opened) {
+      oaNote.value = { kind: 'warn', text: result.open_error || '浏览器没有打开' }
+    } else if (result.mode === 'cookies' && result.synced) {
+      oaNote.value = { kind: 'ok', text: `已登录 ${result.browser.name}` }
+      void loadOaAccounts()
+    } else if (result.mode === 'cookies') {
+      oaNote.value = { kind: 'warn', text: '已打开 OA，登录态未同步' }
+    } else {
+      oaNote.value = { kind: 'warn', text: `已用 ${result.browser.name} 打开 OA` }
+    }
+  } catch (err) {
+    oaNote.value = {
+      kind: 'error',
+      text: oaLoginErrorMessage(err, vpn.isConnected, true),
+    }
+  } finally {
+    oaLoginId.value = ''
+  }
+}
+
+watch(isOaSelected, (on) => {
+  oaNote.value = null
+  if (on) {
+    void loadOaAccounts()
+  } else {
+    oaAccounts.value = []
+    oaError.value = ''
+  }
+}, { immediate: true })
 
 // ============================== 消息 ==============================
 
@@ -375,6 +450,8 @@ function handlePanelFocus(): void {
   keepAwake.wake()
   // 面板可能是在主窗口收消息时隐藏的，重新聚焦补一次消息列表
   if (tab.value === 'messages') void refreshMessages()
+  // 主窗口里可能刚加过 OA 账号，重新弹出时补一次
+  if (isOaSelected.value) void loadOaAccounts()
 }
 
 /** Esc 收起面板：除了点外面/再点托盘，给键盘留一条确定的关闭路径 */
@@ -403,6 +480,8 @@ watch(tab, () => {
   if (tab.value === 'sleep') keepAwake.wake()
   // 消息列表可能在主窗口里已经读过 / 有新消息，切过来重新拉一次
   if (tab.value === 'messages') void refreshMessages()
+  // 切回 VPN 页签时补一次 OA 账号（主窗口可能刚改过）
+  if (tab.value === 'vpn' && isOaSelected.value) void loadOaAccounts()
 })
 
 onUnmounted(() => {
@@ -419,6 +498,7 @@ onUnmounted(() => {
     clearTimeout(messagesTimer)
     messagesTimer = null
   }
+  oaSeq++
 })
 </script>
 
@@ -492,6 +572,35 @@ onUnmounted(() => {
         </p>
 
         <p v-if="vpn.status.error" class="qp-tip warn">{{ vpn.status.error }}</p>
+
+        <!-- OA：当前选中的是 Risen OA 那条 VPN 配置时，把账号直接摊在卡片下面，
+             点一行就用默认浏览器登录，不再回主窗口 -->
+        <div
+          v-if="isOaSelected && (oaAccounts.length > 0 || oaError)"
+          class="oa-quick"
+        >
+          <div class="qp-section">
+            <span>OA 账号</span>
+          </div>
+          <div v-if="oaAccounts.length > 0" class="oa-quick-list">
+            <button
+              v-for="account in oaAccounts"
+              :key="account.id"
+              type="button"
+              class="oa-quick-row"
+              :disabled="!!oaLoginId"
+              @click="loginOaAccount(account)"
+            >
+              <span class="oa-quick-avatar">{{ oaInitial(account) }}</span>
+              <span class="oa-quick-name" :title="account.username">{{ account.username }}</span>
+              <span class="oa-quick-action">
+                {{ oaLoginId === account.id ? '登录中…' : '登录' }}
+              </span>
+            </button>
+          </div>
+          <p v-if="oaError" class="qp-tip warn">{{ oaError }}</p>
+          <p v-if="oaNote" class="qp-tip" :class="oaNote.kind">{{ oaNote.text }}</p>
+        </div>
 
         <div class="qp-section">
           <span>代理模式</span>
@@ -741,6 +850,11 @@ html body,
   color: var(--warning-text);
 }
 
+.qp-tip.error {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
 .qp-section {
   display: flex;
   align-items: center;
@@ -858,6 +972,84 @@ html body,
   color: var(--text-muted);
   font-size: 12px;
   font-weight: 400;
+}
+
+
+/* ============================== OA 账号 ============================== */
+
+.oa-quick {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.oa-quick .qp-section {
+  margin-top: 0;
+}
+
+.oa-quick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.oa-quick-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.oa-quick-row:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.oa-quick-row:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.oa-quick-avatar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.oa-quick-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oa-quick-action {
+  flex-shrink: 0;
+  min-width: 48px;
+  color: var(--primary);
+  font-size: 12px;
+  text-align: right;
+}
+
+.oa-quick-row:disabled .oa-quick-action {
+  color: var(--text-muted);
 }
 
 

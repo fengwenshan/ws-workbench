@@ -302,6 +302,60 @@ pub fn delete_item(conn: &Connection, id: &str) -> Result<Vec<AttachmentRow>, St
     Ok(attachments)
 }
 
+/// 只保留最近的 `keep` 条，更早的连附件行一起删掉。
+///
+/// 返回被删掉的附件，调用方负责清对应的密文文件（store 不碰文件系统）。
+/// 记录按 `created_at DESC, id DESC` 排序，和分页 / 搜索的「新到旧」保持一致。
+pub fn prune(conn: &Connection, keep: usize) -> Result<Vec<AttachmentRow>, String> {
+    let keep = keep.max(1) as i64;
+    let ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM clipboard_items
+                 ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map(params![keep], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        iter.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut removed = Vec::new();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开始事务失败: {e}"))?;
+    for id in &ids {
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, item_id, mime, width, height, orig_size
+                     FROM clipboard_attachments WHERE item_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map(params![id], row_to_attachment)
+                .map_err(|e| e.to_string())?;
+            for row in iter {
+                removed.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+        tx.execute(
+            "DELETE FROM clipboard_attachments WHERE item_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(removed)
+}
+
 pub fn clear(conn: &Connection) -> Result<Vec<AttachmentRow>, String> {
     let attachments = all_attachments(conn)?;
     let tx = conn
@@ -423,6 +477,41 @@ mod tests {
         assert_eq!(removed[0].id, "att1");
         assert!(find_by_hash(&conn, "h1").unwrap().is_none());
         assert!(attachment(&conn, "att1").unwrap().is_none());
+    }
+
+    #[test]
+    fn prune_keeps_newest_and_returns_older_attachments() {
+        let (_dir, conn) = conn();
+        for (id, created) in [("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)] {
+            let mut new = item(id, id, created);
+            let mut atts = Vec::new();
+            if id == "a" {
+                new.image_count = 1;
+                atts.push(att("att1", "a"));
+            }
+            insert_item(&conn, &new, &atts).unwrap();
+        }
+
+        let removed = prune(&conn, 2).unwrap();
+
+        // 只保留最新两条，更早的附件行一起删掉并交还给调用方清文件
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, "att1");
+        assert_eq!(stats(&conn).unwrap().0, 2);
+        let (rows, _) = page(&conn, None, 10).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["e", "d"]
+        );
+        assert!(attachment(&conn, "att1").unwrap().is_none());
+    }
+
+    #[test]
+    fn prune_noop_when_under_keep() {
+        let (_dir, conn) = conn();
+        insert_item(&conn, &item("a", "a", 1), &[]).unwrap();
+        assert!(prune(&conn, 5).unwrap().is_empty());
+        assert_eq!(stats(&conn).unwrap().0, 1);
     }
 
     #[test]

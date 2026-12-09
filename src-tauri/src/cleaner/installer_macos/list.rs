@@ -109,7 +109,7 @@ pub fn list_apps(emit: &(dyn Fn(CleanerProgress) + Sync)) -> Vec<InstalledApp> {
                 .map(|parent| parent.to_string_lossy().to_string())
                 .unwrap_or_default(),
             size_bytes: dir_size_limited(bundle, 64, 200_000),
-            icon: crate::commands::openwith::mac_icon(bundle),
+            icon: crate::software::mac_icon(bundle),
             source: "applications".to_string(),
             can_uninstall: is_uninstallable(bundle),
             uninstall_kind: "app_bundle".to_string(),

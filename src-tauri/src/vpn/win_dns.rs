@@ -208,6 +208,7 @@ fn build_apply_and_list_script(domains: &[String], servers: &[Ipv4Addr]) -> Stri
     let head = head.trim_end_matches("$added");
     format!(
         "{head}\
+         Clear-DnsClientCache -ErrorAction SilentlyContinue; \
          ConvertTo-Json -InputObject ([pscustomobject]@{{ \
            added = $added; \
            rules = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | \
@@ -564,6 +565,19 @@ mod tests {
         assert!(!rules_cover(&[], &wanted));
     }
 
+
+    /// 写规则之后必须清缓存：不清的话旧答案继续生效，等于新规则没装。
+    /// 缓存**读取**已经挪到 Rust 里（`split::windows::dns_cache_lookup`），
+    /// 脚本不再导出整张表（那个 PowerShell 实机 1 秒）。
+    #[test]
+    fn apply_script_clears_cache_after_writing_rules() {
+        let script = build_apply_and_list_script(&["risencn.com".to_string()], &[Ipv4Addr::new(223, 5, 5, 5)]);
+        let apply = script.find("Add-DnsClientNrptRule").expect("脚本要写规则");
+        let clear = script.find("Clear-DnsClientCache").expect("脚本要清缓存");
+        assert!(apply < clear, "清缓存要在写规则之后");
+        assert!(!script.contains("Get-DnsClientCache"), "不再导出整张缓存表");
+        assert!(!script.trim_end().ends_with("$added"), "结尾要输出 JSON");
+    }
     #[test]
     fn apply_script_can_point_at_the_local_forwarder() {
         let script =

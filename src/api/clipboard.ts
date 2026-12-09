@@ -46,6 +46,11 @@ export function copyClipboardImage(attachmentId: string): Promise<void> {
   return invoke<void>('clipboard_copy_image', { attachmentId })
 }
 
+/** 把图片字节写回系统剪贴板（图片预览「复制」用；web 环境没有此命令会抛错，调用方退回 ClipboardItem） */
+export function writeImageBytesToClipboard(bytes: Uint8Array): Promise<void> {
+  return invoke<void>('clipboard_write_image_bytes', { bytes: Array.from(bytes) })
+}
+
 /** 删除单条历史（级联删本地图片附件），返回删掉的图片数 */
 export function deleteClipboardItem(id: string): Promise<number> {
   return invoke<number>('clipboard_delete', { id })

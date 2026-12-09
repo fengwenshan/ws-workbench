@@ -50,6 +50,11 @@ const DTLS_RETRY_AFTER: Duration = Duration::from_secs(2);
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_NO_REQUEST: i32 = 2;
 pub const EXIT_FAILED: i32 = 3;
+/// 这条会话已被新的一次连接请求取代：worker 拆掉自己的隧道后退出，让新 worker 接手。
+///
+/// 单独一个退出码而不是复用 `EXIT_OK`：外层 `run()` 靠它决定「不要回去等下一个请求」，
+/// 以免同一个进程又去接一份已经由别人接走的请求。
+pub const EXIT_SUPERSEDED: i32 = 4;
 
 /// 同一进程内最多自动重连几次。次数留够覆盖抖动，但不至于无限重连。
 const MAX_NETWORK_RESTARTS: u32 = 3;
@@ -63,6 +68,11 @@ enum TunnelRun {
     /// 生产者：`run_tunnel` 里读取 `restart.flag` 的分支（「检查网络」判定要重拨时）；
     /// DTLS 首连接重试会复用同一条路径，见 2026-11-29-vpn-dtls-first-connect-design.md。
     Restart,
+    /// 主进程又发起了一次新的连接（`run.id` 变了）：本趟隧道已经拆掉，进程必须退出。
+    ///
+    /// 不退就会叠成「一个连接请求两条隧道」：旧 worker 抱着自己的 utun 继续跑，
+    /// 新 worker 又建一条，路由表里同一个网段挂在不同 utun 上、谁也别想稳定。
+    Superseded,
 }
 
 /// 判断某个 PID 对应的进程是否还在。
@@ -150,12 +160,29 @@ struct Worker {
     dtls_failed_seen: bool,
     /// 认证完成（`CSTP connected`）的时刻，用来量「等 DTLS 等了多久」
     cstp_at: Option<Instant>,
+    /// DTLS 重试沿用上一趟的网络快照：重连只隔几秒，重查要 2~3 秒且结果不会变。
+    /// 只在「DTLS 拖慢」这条路径上填；换网 / 重拨必须重新采集。
+    reuse_snapshot: Option<NetworkSnapshot>,
+    /// 本会话开始时的 `run.id`：变了就说明主进程又发起了一次新的连接。
+    ///
+    /// 会话文件是**共享**的，不能用「文件还在不在」判断自己是否仍被需要；
+    /// 只有这个当次锁定的值能回答「现在这轮还是不是我负责」。
+    run_id: String,
+    /// 本会话开始时发起连接的那个 GUI 进程。
+    ///
+    /// `main.pid` 会被下一次连接重写：界面重启后新实例写自己的 pid，旧 worker 读到
+    /// 一个活着的 pid 就以为自己还该干活，于是跟着下一个 GUI 一直活到重启系统。
+    /// 锁住「谁下单」比反复读文件可靠。
+    owner_gui_pid: Option<u32>,
 }
 
 impl Worker {
     fn new(session: VpnSession, request: VpnRequest) -> Self {
         let applied_mode = ProxyMode::parse(&request.proxy_mode).unwrap_or(ProxyMode::Rule);
         let stamp = now();
+        // 这两个「我是谁」的值必须在把 session 移进结构体之前读出来，之后不再重读。
+        let session_run_id = session.run_id();
+        let session_owner_pid = session.read_gui_pid();
         let current_rules: Vec<VpnRule> =
             request.rules.iter().filter(|r| r.enabled).cloned().collect();
         let current_default_policy = request.default_policy.clone();
@@ -198,6 +225,11 @@ impl Worker {
             dtls_slow: false,
             dtls_failed_seen: false,
             cstp_at: None,
+            reuse_snapshot: None,
+            // 会话文件在 `Worker::new` 之后不再重读：这两个值定义的是「我是谁、
+            // 我替谁干活」，中途变化就意味着这轮会话已经归别人了。
+            run_id: session_run_id,
+            owner_gui_pid: session_owner_pid,
         }
     }
 
@@ -362,17 +394,21 @@ impl Worker {
                 }
                 "done" => {
                     self.script_done = value.trim() == "connect";
-                    self.log(&format!(
-                        "[脚本] 配置阶段结束：{}（{}）",
-                        value,
-                        if self.script_done {
-                            "接口地址/MTU 已完成，可以装路由"
-                        } else {
-                            "非 connect，不触发接管"
-                        }
-                    ));
                     if self.script_done {
-                        self.mark("隧道配置完成（脚本）");
+                        // 脚本只回报参数就退出，地址 / MTU / 防环主机路由由这里直接
+                        // 用本平台 API 配（见 `vpn::tunnelcfg`）：脚本里那三条命令行
+                        // 各起一个进程，实机 0.8 秒，全在连接路径上。
+                        self.configure_tunnel_interface();
+                        self.log(&format!(
+                            "[脚本] 配置阶段结束：{}（接口地址/MTU 已由 worker 配好，可以装路由）",
+                            value
+                        ));
+                        self.mark("隧道配置完成");
+                    } else {
+                        self.log(&format!(
+                            "[脚本] 配置阶段结束：{}（非 connect，不触发接管）",
+                            value
+                        ));
                     }
                 }
                 "error" => {
@@ -598,6 +634,23 @@ impl Worker {
     /// 光看日志很容易往「密码没传进去」的方向排查，其实是要先确认账号本身。
     fn auth_hint(&self) -> Option<String> {
         let text = self.tail.join("\n").to_lowercase();
+        // 连服务器都没连上时 openconnect 也会打一句 `Failed to complete authentication`，
+        // 但那和账号密码无关。必须先认出来，否则断网 / DNS 挂了会把人误导去查密码
+        // （现场：手动断网后点连接，`getaddrinfo failed`，界面却提示账号被锁）。
+        let unreachable = text.contains("getaddrinfo failed")
+            || text.contains("failed to open https connection")
+            || text.contains("could not resolve")
+            || text.contains("network is unreachable")
+            || text.contains("no route to host")
+            || text.contains("can't assign requested address");
+        if unreachable {
+            return Some(String::from(
+                "连不上 VPN 服务器：本机解析不到或连不到它的地址。\
+                 先确认这台机器的网络是通的（能打开网页），再确认服务器地址没写错、\
+                 本机 DNS 能解析它；如果刚换过网络 / 刚断开网线，等网络恢复后再点连接。\
+                 这条不是账号密码问题，不用改密码。",
+            ));
+        }
         let rejected = text.contains("login failed")
             || text.contains("failed to complete authentication")
             || text.contains("authentication failed")
@@ -626,6 +679,13 @@ impl Worker {
     /// （间隔 ≥1s）都过期，并且把实测的秒数写进日志，下次能一眼分辨是
     /// 「主进程真没了」还是「心跳抖动」。
     fn check_parent_alive(&mut self) {
+        // 下单的界面换了人：新实例已经接管会话，本 worker 必须收尾，否则会跟着
+        // 一个又一个新界面一直活下去（现场攒出 10 条隧道就是这么来的）。
+        if !self.parent_lost && self.owner_gui_replaced() {
+            self.parent_lost = true;
+            self.log("[worker] 下单的界面进程已经换了（新的实例接管了会话），自动收尾并退出");
+            return;
+        }
         // 先看主进程 PID：任务管理器「结束任务」时进程立刻消失，这条路径不用等
         // 心跳过期。心跳是给「PID 文件还没写进来 / 拿不到」的情况兜底的。
         if let Some(pid) = self.session.read_gui_pid() {
@@ -667,6 +727,33 @@ impl Worker {
             "[worker] 主进程心跳已停止（{}s 未刷新），自动收尾并退出",
             age
         ));
+    }
+
+    /// 本会话是否已经被主进程的一次新连接取代。
+    ///
+    /// `run.id` 每次连接都会换（`prepare()` 写新 uuid）。它变了就意味着：
+    /// 主进程已经为新一轮连接写了新的请求，本 worker 手里的隧道与请求都过期了。
+    ///
+    /// 锁定值为空（老版本会话目录 / 测试里没有 run.id）时不判：宁可让心跳与
+    /// 停止请求兜底，也不要因为读不到这个文件就把用户正在用的隧道拆了。
+    fn superseded(&self) -> bool {
+        if self.run_id.is_empty() {
+            return false;
+        }
+        self.session.run_id() != self.run_id
+    }
+
+    /// 下单的 GUI 是否还是原来那个进程。
+    ///
+    /// 界面重启后新实例会写自己的 pid 到 `main.pid`：旧 worker 若只看「这个 pid
+    /// 还活着」就会认领新实例的会话，继续抱着隧道不放（本机现场攒到 10 条）。
+    /// 这里反过来比：pid 变了就是「下单的人已经不在了」。
+    fn owner_gui_replaced(&self) -> bool {
+        let Some(owner) = self.owner_gui_pid else {
+            // 老会话没记下 pid：无法判断，交给心跳兜底。
+            return false;
+        };
+        matches!(self.session.read_gui_pid(), Some(current) if current != owner)
     }
 
     /// 轮询 mode 文件：变化时只改判定开关，已建立的连接不受影响
@@ -1056,6 +1143,7 @@ impl Worker {
 
     /// 回收本程序布下的分流通路（隧道路由、解析器配置、半默认路由与 DNS）
     fn cleanup_routes(&mut self) {
+        let started = std::time::Instant::now();
         if let Some(mut full) = self.full.take() {
             full.teardown();
             self.log("[清理] 全局模式已回收（半默认路由与 DNS 已还原）");
@@ -1073,9 +1161,51 @@ impl Worker {
                 self.log(&format!("[清理] 服务器主机路由 {} 回收失败: {}", ip, e));
             }
         }
+        // 断开的总时长几乎全在这一段（删隧道路由 + 删 NRPT 的那次 PowerShell），
+        // 记一行耗时，下次可以直接从日志看出慢在哪。
+        self.log(&format!(
+            "[清理] 系统配置还原完成（{} 毫秒）",
+            started.elapsed().as_millis()
+        ));
     }
 
     // ======================= 网络快照 =======================
+
+    /// 把隧道接口配上地址和 MTU，并补一条到 VPN 服务器的防环主机路由。
+    ///
+    /// 脚本「只回报、不动手」之后，这一步是连接路径上唯一的位置：早于装路由、
+    /// 早于写 NRPT。失败会退回命令行，最坏等于改动前的行为。
+    fn configure_tunnel_interface(&mut self) {
+        let cfg = super::tunnelcfg::TunnelConfig {
+            if_index: self.status.tun_index,
+            alias: self.status.tun_dev.clone(),
+            ip: self.status.vpn_ip.clone(),
+            mask: self.status.vpn_mask.clone(),
+            mtu: self.status.mtu,
+            server_ip: self.vpn_server_ips.first().cloned().unwrap_or_default(),
+            server_gateway: self.snapshot.default_gateway.clone(),
+            server_if_index: self.snapshot.default_if_index,
+        };
+        if cfg.ip.is_empty() {
+            self.log("[隧道] 服务端没下发隧道地址，跳过接口配置");
+            return;
+        }
+        let started = std::time::Instant::now();
+        match super::tunnelcfg::configure(&cfg) {
+            Ok(()) => self.log(&format!(
+                "[隧道] 接口 {} 已配置：{} / MTU {}（{} 毫秒）",
+                cfg.if_index,
+                cfg.ip,
+                cfg.mtu,
+                started.elapsed().as_millis()
+            )),
+            Err(e) => self.log(&format!(
+                "[隧道] 接口配置原生路径没走通，已退回命令行：{}（{} 毫秒）",
+                e,
+                started.elapsed().as_millis()
+            )),
+        }
+    }
 
     fn take_snapshot(&mut self) {
         // 三张表一次取回：分开在 Windows 上要起三次 PowerShell（实机 4.6 秒，
@@ -1234,8 +1364,18 @@ impl Worker {
         // openconnect 就判「隧道就绪」，拿**已经消失的旧网卡**去装路由和解析器，
         // 结果就是重拨后看着像连上了、内网却全不通。
         self.reset_tunnel_state();
-        self.take_snapshot();
-        self.mark("网络快照完成");
+        // DTLS 重试距上一趟只有几秒，网络没变，重查一遍纯属白花 2~3 秒。
+        match self.reuse_snapshot.take() {
+            Some(snapshot) => {
+                self.log("[快照] 沿用上一趟的网络快照（DTLS 重试，间隔几秒，结果不会变）");
+                self.status.snapshot = Some(snapshot.clone());
+                self.snapshot = snapshot;
+            }
+            None => {
+                self.take_snapshot();
+                self.mark("网络快照完成");
+            }
+        }
         // 连接超时按「这一趟」算，不看 status.started_at：重连时 started_at
         // 还是第一次连接的时间，用它会让第二趟一进循环就判超时。
         let attempt_started = Instant::now();
@@ -1280,6 +1420,26 @@ impl Worker {
             self.poll_rules_change();
             self.check_parent_alive();
 
+            // 主进程又发起了一次新连接：本趟必须让位。这个判定必须排在
+            // 「主进程没了」之前：新 GUI 接管会话时也会重写 `main.pid`，
+            // 旧 worker 会同时满足两个条件，而只有走这条路才不会把新会话的
+            // `request.json` / `mode` / `rules` 删掉。
+            //
+            // 这里不能走下面的「正常停止流程」：那条路会删掉 request.json 与
+            // mode/rules 等控制文件，而新 worker 正要用它们。只拆自己的隧道和路由，
+            // 会话文件留给接手的那个。
+            if self.superseded() {
+                self.log(
+                    "[隧道] 收到新的连接请求（run.id 已变），拆掉本趟隧道让位：\
+                     会话文件留给接手的新 worker",
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                self.drain_output(&rx);
+                self.cleanup_routes();
+                return TunnelRun::Superseded;
+            }
+
             if self.parent_lost || self.session.is_stop_requested() {
                 if !self.parent_lost {
                     self.log("[worker] 收到停止请求");
@@ -1313,11 +1473,24 @@ impl Worker {
                 routes_applied,
                 self.cstp_at.map(|at| at.elapsed()),
             ) {
-                self.log(&format!(
-                    "[隧道] DTLS 握手失败，{} 秒内未配置隧道 → 改用 --no-dtls 重连一次",
-                    DTLS_RETRY_AFTER.as_secs()
-                ));
-                self.mark_dtls_slow("首次 DTLS 握手失败");
+                // 两种现场：openconnect 已经明确报失败（再给 2 秒等重传恢复），
+                // 或者干脆卡在阻塞式 DTLS 握手里、一个字都不吐（实测这台机器
+                // 卡满 12 秒才报 EAGAIN）。后者才是「认证早就完成却一直转圈」的
+                // 主因，所以按等待时间判，不再等它的报错。
+                if self.dtls_failed_seen {
+                    self.log(&format!(
+                        "[隧道] DTLS 握手失败，{} 秒内未配置隧道 → 改用 --no-dtls 重连一次",
+                        DTLS_RETRY_AFTER.as_secs()
+                    ));
+                    self.mark_dtls_slow("首次 DTLS 握手失败");
+                } else {
+                    self.log(&format!(
+                        "[隧道] 认证完成后 {} 秒仍未开始配置隧道（openconnect 卡在 DTLS 握手里，UDP 多半被拦）→ 改用 --no-dtls 重连一次",
+                        DTLS_SLOW_AFTER.as_secs()
+                    ));
+                    self.mark_dtls_slow(&format!("配置隧道前卡了 {} 秒", DTLS_SLOW_AFTER.as_secs()));
+                }
+                self.reuse_snapshot = Some(self.snapshot.clone());
                 let _ = child.kill();
                 let _ = child.wait();
                 self.drain_output(&rx);
@@ -1419,10 +1592,23 @@ impl Worker {
                     if injected {
                         self.mark("就绪（首批内网地址已注入，并探测到隧道真的通了）");
                     } else {
+                        // 分两种现场：地址已经进隧道、只是没探到可用端口（内网服务
+                        // 不在 443/80，或防火墙丢包），和压根没拿到可注入的地址。
+                        // 以前两种情况都报「没有可注入的内网地址」，看日志会误判。
+                        let address_injected = self
+                            .split
+                            .as_ref()
+                            .map(|split| split.is_ready())
+                            .unwrap_or(true);
+                        let reason = if address_injected {
+                            "隧道没探通（内网可能不监听 443/80），地址已注入"
+                        } else {
+                            "仍没有可注入的内网地址（规则域名可能要等第一次解析，见 docs/platform.md）"
+                        };
                         self.log(&format!(
-                            "[就绪] 等了 {} 秒仍没有可注入的内网地址，先按已连接处理\
-                             （规则域名可能要等第一次解析，见 docs/platform.md）",
-                            READY_TIMEOUT.as_secs()
+                            "[就绪] 等了 {} 秒{}，先按已连接处理",
+                            READY_TIMEOUT.as_secs(),
+                            reason
                         ));
                     }
                 }
@@ -1489,8 +1675,11 @@ impl Worker {
         let _ = child.wait();
         self.drain_output(&rx);
         self.cleanup_routes();
-        self.session.remove_control_files();
-        self.session.scrub_request();
+        // 会话已经被新请求接管时，控制文件与请求都不归我删：那会破坏正在建立的新连接。
+        if !self.superseded() {
+            self.session.remove_control_files();
+            self.session.scrub_request();
+        }
         self.set_phase(VpnPhase::Disconnected, "已断开");
         TunnelRun::Exited(EXIT_OK)
     }
@@ -1504,12 +1693,21 @@ impl Worker {
     fn run_openconnect(&mut self) -> i32 {
         let mut attempt = 0u32;
         loop {
+            // 已经来了新请求：先让位，别再拉起一趟。这条要排在「主进程没了」之前，
+            // 否则新 GUI 接管时会走 EXIT_OK，收尾阶段再把新会话的文件删掉。
+            if self.superseded() {
+                self.log("[隧道] 发现已有新的连接请求，不再拉起隧道，直接让位");
+                return EXIT_SUPERSEDED;
+            }
             // 重连间隙里用户可能已经点了断开 / 主进程已经退出：别再拉起一趟
             if self.parent_lost || self.session.is_stop_requested() {
                 return EXIT_OK;
             }
             match self.run_tunnel() {
                 TunnelRun::Exited(code) => return code,
+                // 会话已被新请求取代：隧道已拆，进程退出，不能回去等下一个请求
+                // （那份请求由主进程新拉起的 worker 接手）。
+                TunnelRun::Superseded => return EXIT_SUPERSEDED,
                 TunnelRun::Restart => {
                     attempt += 1;
                     if attempt > MAX_NETWORK_RESTARTS {
@@ -1546,18 +1744,30 @@ impl Worker {
 
 /// 要不要在隧道配好之前放弃这一趟、改用 `--no-dtls` 重连。
 ///
-/// 四个条件缺一不可：见过失败、这一趟还没跳过 DTLS、隧道还没配置完、
-/// 且距认证完成已经超过耐心窗口。
+/// 前提：这一趟还没跳过 DTLS、隧道也还没配置完。之后分两种情况：
+///
+/// - 见过 openconnect 的失败行：再等 [`DTLS_RETRY_AFTER`]，给正常的重传一次机会；
+/// - 没见过（它卡在阻塞式握手里，日志里一个字符都没有）：等满 [`DTLS_SLOW_AFTER`]
+///   就动手。实测这台机器卡 12 秒才吐 `Resource temporarily unavailable`，只认报错
+///   就等于白等 12 秒再加一整趟重连。
 fn should_retry_without_dtls(
     seen_dtls_failure: bool,
     already_skipped: bool,
     tunnel_configured: bool,
     since_cstp: Option<Duration>,
 ) -> bool {
-    seen_dtls_failure
-        && !already_skipped
-        && !tunnel_configured
-        && since_cstp.map(|elapsed| elapsed >= DTLS_RETRY_AFTER).unwrap_or(false)
+    if already_skipped || tunnel_configured {
+        return false;
+    }
+    let Some(elapsed) = since_cstp else {
+        return false;
+    };
+    let patience = if seen_dtls_failure {
+        DTLS_RETRY_AFTER
+    } else {
+        DTLS_SLOW_AFTER
+    };
+    elapsed >= patience
 }
 
 /// 把子进程的 stdout / stderr 变成一串行，通过 channel 交给主循环
@@ -1703,20 +1913,46 @@ pub fn run(session_dir: &Path) -> i32 {
     let mut last_run = session.run_id();
     loop {
         let code = run_session(&session, t0);
+        // 本会话已被新连接取代：新 worker 正在接手，本进程直接退，
+        // 不能回到 wait_for_next_session 去和它抢同一份请求。
+        if code == EXIT_SUPERSEDED {
+            session.clear_idle();
+            remove_own_worker_info(&session);
+            return code;
+        }
         if !reuse {
-            session.remove_worker_info();
+            session.clear_idle();
+            remove_own_worker_info(&session);
             return code;
         }
+        // 进入空闲态之前打标记：主进程据此复用它（macOS 上省一次管理员密码）。
+        // 标记和「真的在等」必须同步：先标记再等，接到请求立刻清掉。
+        session.mark_idle();
         if !wait_for_next_session(&session, &last_run) {
-            session.remove_worker_info();
+            session.clear_idle();
+            remove_own_worker_info(&session);
             return code;
         }
+        session.clear_idle();
         last_run = session.run_id();
+    }
+}
+
+/// 只删「是我自己写的那份」`worker.info`。
+///
+/// 让位退出时新 worker 可能已经把它的 pid 写进去了：无条件删会抹掉接手者的登记，
+/// 下次连接又退化成「重新提权」。
+fn remove_own_worker_info(session: &VpnSession) {
+    if session.read_worker_info().map(|(pid, _, _)| pid) == Some(std::process::id()) {
+        session.remove_worker_info();
     }
 }
 
 /// 跑一趟连接（原来的 worker 主体）。
 fn run_session(session: &VpnSession, t0: Instant) -> i32 {
+    // 一旦开始干活就不再是「空闲」：主进程若在这个窗口里判定复用，
+    // 会以为可以把这个 worker 当成现成的提权进程。
+    session.clear_idle();
     let mut request = match session.read_request() {
         Ok(request) => request,
         Err(e) => {
@@ -1740,7 +1976,11 @@ fn run_session(session: &VpnSession, t0: Instant) -> i32 {
     // 上一轮被 SIGKILL 时留下的解析器配置先清掉：macOS 是 `/etc/resolver` 文件
     // （会把内网域名指向一个没人监听的 127.0.0.1:53），Windows 是 NRPT 规则
     // （会把内网域名指向已经断掉的 VPN DNS）。清不干净就是「内网域名全解析不了」。
-    crate::vpn::split::cleanup_stale(&session);
+    //
+    // 这里还不知道这一趟要不要写 NRPT（分流计划要等隧道参数），所以按「会重写」
+    // 的反面处理：先清干净，后面真要写再说 —— 这一步在 worker 启动阶段，早于
+    // 隧道，不在用户等待的「点连接到能用」关键路径上。
+    crate::vpn::split::cleanup_stale(&session, false, true);
     // 全局模式崩溃现场：macOS 的 DNS 被改到 VPN DNS、标记文件还在；Windows 的
     // 半默认路由还挂在 VPN 网卡上。先还原再连，否则会把残留状态当成「用户自己配的」。
     crate::vpn::fulltunnel::restore_stale(&session);
@@ -1800,6 +2040,12 @@ fn run_session(session: &VpnSession, t0: Instant) -> i32 {
     // 所以这几个条件都要算上，否则异常退出会把 `/etc/resolver` / NRPT 规则留在地上。
     if worker.split.is_some() || worker.full.is_some() || !worker.vpn_server_ips.is_empty() {
         worker.cleanup_routes();
+    }
+    if code == EXIT_SUPERSEDED || worker.superseded() {
+        // 本会话已经归新 worker：`status.json` 和 `request.json` 都不能再动。
+        // 写状态会把新 worker 刚写的「连接中」冲成「已断开」；删请求会让它读不到参数。
+        worker.mark("本会话已让位给新的连接请求，进程退出");
+        return EXIT_SUPERSEDED;
     }
     let _ = worker.session.write_status(&worker.status);
     // 同上：连接请求里有明文密码，无论从哪条分支退出都不要留盘。
@@ -2328,6 +2574,46 @@ mod tests {
     }
 
     #[test]
+    fn dns_failure_is_not_reported_as_a_bad_password() {
+        // 现场：手动断网后点连接，openconnect 打的是
+        // `getaddrinfo failed` + `Failed to complete authentication`。
+        // 后者会让 auth_hint 误判成「账号密码被拒」，把人带偏到改密码上。
+        let dir = crate::test_support::TempDir::new("worker-session-dns");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        let request = VpnRequest {
+            conn_identity: String::new(),
+            proxy_mode: "rule".to_string(),
+            profile_id: "p".into(),
+            profile_name: "n".into(),
+            server: "vpn.risencn.com:1218".into(),
+            username: "u".into(),
+            password: "p".into(),
+            protocol: "anyconnect".into(),
+            connector: crate::vpn::models::ConnectorKind::Auto,
+            connector_path: "x".into(),
+            rules: vec![],
+            default_policy: "DIRECT".into(),
+            extra_args: vec![],
+            script_path: "s".into(),
+            hook_exe: "h".into(),
+            created_at: String::new(),
+        };
+        let mut worker = Worker::new(session, request);
+        worker.tail = vec![
+            "POST https://vpn.risencn.com:1218/".to_string(),
+            "getaddrinfo failed for host 'vpn.risencn.com': nodename nor servname provided".to_string(),
+            "Failed to open HTTPS connection to vpn.risencn.com".to_string(),
+            "Failed to complete authentication".to_string(),
+        ];
+        let hint = worker.auth_hint().expect("断网也要给一条可执行的提示");
+        assert!(hint.contains("连不上 VPN 服务器"), "要说清是网络/解析问题：{hint}");
+        assert!(
+            !hint.contains("账号或密码"),
+            "断网不能提示成账号密码被拒：{hint}"
+        );
+    }
+
+    #[test]
     fn auth_failure_produces_actionable_hint() {
         // 现场日志：Login failed → 再问一次密码 → fgetws(stdin) EOF。
         // 提示必须说清「不是密码没送到」，否则下一个人还会往这个方向查。
@@ -2567,13 +2853,84 @@ mod tests {
         );
     }
 
+    /// 本会话的 `run.id` 变了 = 主进程又发起了一次连接：旧 worker 必须让位。
+    ///
+    /// 现场断言：不让位就会「一个连接请求两条隧道」，路由表里同一网段挂在不同
+    /// utun 上，谁也稳不住（本机攒到 10 条 openconnect）。
+    #[test]
+    fn superseded_when_run_id_changes() {
+        let dir = crate::test_support::TempDir::new("worker-superseded");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        session.prepare().unwrap();
+        let worker = Worker::new(session.clone(), idle_request());
+        assert!(!worker.superseded(), "同一轮会话不能被判成被取代");
+
+        // 主进程发起下一次连接：换 run.id
+        session.prepare().unwrap();
+        assert!(worker.superseded(), "run.id 变了就必须让位");
+    }
+
+    /// 读不到 `run.id` 的老会话目录不能因此拆隧道：宁可交给心跳兜底。
+    #[test]
+    fn superseded_is_false_without_run_id() {
+        let dir = crate::test_support::TempDir::new("worker-no-run-id");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        let worker = Worker::new(session.clone(), idle_request());
+        assert!(
+            !worker.superseded(),
+            "没有 run.id 时不能判定被取代（否则升级瞬间会拆掉用户正在用的隧道）"
+        );
+    }
+
+    /// 界面重启 / 被强杀后换了一个新实例：旧 worker 必须认出来并收尾，
+    /// 不能跟着新界面的 pid 一直活下去。
+    #[test]
+    fn owner_gui_replaced_when_pid_changes() {
+        let dir = crate::test_support::TempDir::new("worker-owner-replaced");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        session.write_gui_pid(4_000_000).unwrap();
+        let worker = Worker::new(session.clone(), idle_request());
+        assert!(!worker.owner_gui_replaced(), "还是同一个下单进程时不能误判");
+
+        // 新实例接管会话：写它自己的 pid
+        session.write_gui_pid(4_000_001).unwrap();
+        assert!(worker.owner_gui_replaced(), "下单的界面换了就必须收尾");
+    }
+
+    /// 连接期间没记下 GUI pid（老会话）时不能瞎判，交给心跳。
+    #[test]
+    fn owner_gui_replaced_is_false_without_recorded_pid() {
+        let dir = crate::test_support::TempDir::new("worker-owner-unknown");
+        let session = VpnSession::new(dir.path().to_path_buf());
+        session.ensure().unwrap();
+        let worker = Worker::new(session.clone(), idle_request());
+        session.write_gui_pid(1).unwrap();
+        assert!(
+            !worker.owner_gui_replaced(),
+            "没记下下单进程时不能凭一个 pid 就拆隧道"
+        );
+    }
+
     #[test]
     fn dtls_retry_needs_failure_patience_and_unconfigured_tunnel() {
         let waited = Some(DTLS_RETRY_AFTER);
         // 条件齐备：见过失败、这一趟没跳过、隧道还没配好、耐心窗口已过
         assert!(should_retry_without_dtls(true, false, false, waited));
-        // 没见过失败：不重连
+        // 没见过失败行：要等满 DTLS_SLOW_AFTER 才动手（它卡在阻塞式握手里）
         assert!(!should_retry_without_dtls(false, false, false, waited));
+        assert!(!should_retry_without_dtls(
+            false,
+            false,
+            false,
+            Some(DTLS_SLOW_AFTER - Duration::from_millis(200))
+        ));
+        assert!(should_retry_without_dtls(false, false, false, Some(DTLS_SLOW_AFTER)));
+        // 已经跳过 DTLS / 隧道已配好：两种情况都不该重连
+        assert!(!should_retry_without_dtls(false, true, false, Some(DTLS_SLOW_AFTER)));
+        assert!(!should_retry_without_dtls(false, false, true, Some(DTLS_SLOW_AFTER)));
         // 这一趟已经跳过 DTLS：再重连就是死循环
         assert!(!should_retry_without_dtls(true, true, false, waited));
         // 隧道已经配置好了：说明 DTLS 只是慢，不该白丢

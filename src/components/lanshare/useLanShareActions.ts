@@ -13,6 +13,7 @@ import {
   type PendingOffer,
 } from '@/api/lanshare'
 import { pickFiles } from '@/utils/dialog'
+import { fileExists } from '@/api/system'
 import type { MergedPeer } from './types'
 
 /**
@@ -198,6 +199,36 @@ export function createLanShareActions(ctx: ChatActionContext) {
     }
   }
 
+  /**
+   * 已发送的文件「重发」：不重新选文件，直接用消息上记的本机路径再发一份。
+   * 按钮只在源文件还在时显示，这里再校验一次——点击前刚被删掉也不会发出空请求。
+   */
+  async function handleResendFile(msg: ChatMessage) {
+    const peerId = msg.peer_id || activePeerId.value
+    const path = msg.file_path
+    if (!peerId || !path) return
+    if (!activePeer.value?.online) {
+      message.warning('设备已离线，无法重发')
+      return
+    }
+    if (sendingFiles.value) return
+    const stillThere = await fileExists(path).catch(() => false)
+    if (!stillThere) {
+      message.warning('本机文件已不存在，无法重发')
+      return
+    }
+    sendingFiles.value = true
+    try {
+      await sendLanShareFiles(peerId, [path])
+      message.success(`已重新发送「${msg.file_name || '文件'}」`)
+      await refreshMessages(peerId)
+    } catch (err) {
+      message.error(`重发失败：${errorText(err)}`)
+    } finally {
+      sendingFiles.value = false
+    }
+  }
+
   async function respondOffer(offer: PendingOffer, accept: boolean) {
     if (offerBusy.value) return
     offerBusy.value = offer.id
@@ -248,6 +279,7 @@ export function createLanShareActions(ctx: ChatActionContext) {
     handleSendPaths,
     handleSendDroppedFiles,
     handleRetry,
+    handleResendFile,
     respondOffer,
     handleSavePeerRemark,
   }

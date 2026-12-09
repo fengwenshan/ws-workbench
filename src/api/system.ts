@@ -12,6 +12,21 @@ export function openFile(path: string): Promise<void> {
   return invoke('open_file', { path })
 }
 
+/**
+ * 在系统文件管理器中定位并选中路径：macOS 是 Finder，Windows 是资源管理器。
+ *
+ * 打包产物的「在 Finder 中显示」和 LANLink 文件卡的「打开文件夹」都走这里；
+ * 目标已不存在时后端退到最近存在的上级目录打开。
+ */
+export function revealPath(path: string): Promise<void> {
+  return invoke('reveal_path', { path })
+}
+
+/** 本机是否还有这个文件：聊天的「重发」按钮只在源文件还在时显示 */
+export function fileExists(path: string): Promise<boolean> {
+  return invoke<boolean>('file_exists', { path })
+}
+
 /** 打开方式菜单里的一项：后端按平台探测到的、真正装了的外部应用 */
 export interface OpenWithApp {
   id: string
@@ -66,6 +81,30 @@ export interface ResourceStatus {
   update_available: boolean
   error: string | null
   note: string | null
+  /** 浏览器插件的托管目录；其它资源为 null */
+  install_path: string | null
+  /** 浏览器插件的包图标（data URL） */
+  icon: string | null
+  /** 已确认加载该扩展的浏览器 id */
+  loaded_in: string[]
+}
+
+/** 本机探测到的浏览器（Chrome / Edge / 360 安全浏览器支持加载插件，其余只用于打开地址） */
+export interface BrowserInfo {
+  id: string
+  name: string
+  icon: string | null
+  /** 能否加载解压扩展（Chromium 内核的 Chrome / Edge / 360 安全浏览器）；Safari / Firefox 只用于登录打开 */
+  supports_extensions: boolean
+  /** 该浏览器的扩展管理页地址（chrome://extensions、se://extensions/、edge://extensions/） */
+  extension_url: string
+}
+
+/** 「安装到浏览器」的结果 */
+export interface BrowserInstallResult {
+  browser: BrowserInfo
+  install_path: string
+  status: ResourceStatus
 }
 
 export function resourceList(force = false): Promise<ResourceStatus[]> {
@@ -78,6 +117,34 @@ export function resourceInstall(id: string): Promise<ResourceStatus> {
 
 export function resourceUninstall(id: string): Promise<ResourceStatus> {
   return invoke<ResourceStatus>('resource_uninstall', { id })
+}
+
+export function listBrowsers(force = false): Promise<BrowserInfo[]> {
+  return invoke<BrowserInfo[]>('list_browsers', { force })
+}
+
+/** 下载 / 更新插件包，并打开该浏览器的扩展页与插件目录 */
+export function browserExtensionInstall(browserId: string): Promise<BrowserInstallResult> {
+  return invoke<BrowserInstallResult>('browser_extension_install', { browserId })
+}
+
+/** 只更新包，不打开浏览器 */
+export function browserExtensionUpdate(): Promise<ResourceStatus> {
+  return invoke<ResourceStatus>('browser_extension_update')
+}
+
+/** 重新读一遍「哪些浏览器已加载」，不联网、不下载 */
+export function browserExtensionStatus(): Promise<ResourceStatus> {
+  return invoke<ResourceStatus>('browser_extension_status')
+}
+
+/** 该浏览器是否已加载托管目录里的插件 */
+export function browserExtensionLoaded(browserId: string): Promise<boolean> {
+  return invoke<boolean>('browser_extension_loaded', { browserId })
+}
+
+export function openBrowserExtensions(browserId: string): Promise<void> {
+  return invoke<void>('open_browser_extensions', { browserId })
 }
 
 /** 点 DeepSeek 时查插件是否有更新（远端检查，失败不阻塞） */

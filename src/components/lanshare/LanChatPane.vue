@@ -28,8 +28,6 @@ const props = defineProps<{
   sendingFiles: boolean
   /** 正在处理中的 offer id */
   offerBusy: string | null
-  /** 正在删除当前会话 */
-  deleting: boolean
   /** 输入框草稿（壳里持有，发送成功才清空） */
   draft: string
 }>()
@@ -40,11 +38,12 @@ const emit = defineEmits<{
   'send-text': [text: string]
   'send-files': []
   retry: [message: ChatMessage]
+  /** 已发送的文件用本机路径再发一次 */
+  resend: [message: ChatMessage]
   /** 右键某条消息：转发给面板打开「删除消息」菜单 */
   'message-menu': [message: ChatMessage, x: number, y: number]
   'accept-offer': [offer: PendingOffer]
   'reject-offer': [offer: PendingOffer]
-  'delete-conversation': []
   /** 保存本机备注（空串 = 删除备注） */
   'save-remark': [peerId: string, remark: string]
   /** 粘贴导入的剪贴板文件路径（父组件走 send_files） */
@@ -130,25 +129,6 @@ const { dragging, onPaste, onDragEnter, onDragOver, onDragLeave, onDrop } = useL
             <span v-if="peerSubtitle" class="head-sub" :class="{ 'is-offline': !peer.online }">{{ peerSubtitle }}</span>
           </div>
         </div>
-        <div class="head-actions">
-          <button
-            class="head-action"
-            type="button"
-            :disabled="!peer.online || sendingFiles"
-            @click="emit('send-files')"
-          >
-            {{ sendingFiles ? '选择文件…' : '发送文件' }}
-          </button>
-          <button
-            v-if="peer.hasConversation"
-            class="head-action is-danger"
-            type="button"
-            :disabled="deleting"
-            @click="emit('delete-conversation')"
-          >
-            {{ deleting ? '删除中…' : '删除会话' }}
-          </button>
-        </div>
       </header>
 
       <LanChatMessageList
@@ -160,6 +140,7 @@ const { dragging, onPaste, onDragEnter, onDragOver, onDragLeave, onDrop } = useL
         :peer-id="peer.id"
         :peer-name="displayName"
         @retry="emit('retry', $event)"
+        @resend="emit('resend', $event)"
         @message-menu="(target, x, y) => emit('message-menu', target, x, y)"
         @accept-offer="emit('accept-offer', $event)"
         @reject-offer="emit('reject-offer', $event)"
@@ -330,38 +311,6 @@ const { dragging, onPaste, onDragEnter, onDragOver, onDragLeave, onDrop } = useL
 .head-sub.is-offline {
   opacity: 0.8;
 }
-.head-actions {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.head-action {
-  padding: 8px 8px;
-  border: none;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.5;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.16s, color 0.16s;
-}
-.head-action:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--primary);
-}
-.head-action.is-danger:hover:not(:disabled) {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-.head-action:disabled {
-  color: var(--text-muted);
-  opacity: 0.6;
-  cursor: not-allowed;
-}
 
 .chat-input {
   flex-shrink: 0;
@@ -478,10 +427,6 @@ const { dragging, onPaste, onDragEnter, onDragOver, onDragLeave, onDrop } = useL
 @media (max-width: 760px) {
   .chat-head {
     padding: 12px 16px 8px;
-    flex-wrap: wrap;
-  }
-  .head-actions {
-    margin-left: auto;
   }
   .chat-input {
     padding: 8px 16px 16px;
@@ -489,7 +434,6 @@ const { dragging, onPaste, onDragEnter, onDragOver, onDragLeave, onDrop } = useL
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .head-action,
   .attach-btn,
   .chat-textarea {
     transition: none;

@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { Input, message } from 'ant-design-vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { Dropdown, Input, Menu, message } from 'ant-design-vue'
 import { SearchOutlined } from '@ant-design/icons-vue'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { CleanerApi } from '@/composables/useCleaner'
 import type { InstalledApp } from '@/types/cleaner'
-import { CLEANER_APPS_CHANGED_EVENT, openUninstallWindow } from '@/api/cleaner'
+import {
+  CLEANER_APPS_CHANGED_EVENT,
+  openInstallDir,
+  openUninstallWindow,
+} from '@/api/cleaner'
 import { errorText } from '@/utils/error'
 import { safeGet, safeSet } from '@/composables/safeStorage'
 import AppIcon from './AppIcon.vue'
@@ -14,9 +18,9 @@ import { formatBytes } from './format'
 /**
  * 软件卸载页签：搜索 / 排序 / 列表。
  *
- * 卸载交互已经拆到独立窗口（`uninstall.html`）：行内「卸载」只负责调用
- * `cleaner_open_uninstall_window(appId)`，由后端创建/聚焦单例窗口并切换目标；
- * 卸载确认、运行中强制退出、关联文件勾选与结果展示都在那个窗口里完成。
+ * 卸载交互拆到独立窗口（`uninstall.html`）：右击表格行弹出「卸载 / 打开安装目录」，
+ * 「卸载」只调用 `cleaner_open_uninstall_window(appId)`，由后端创建/聚焦单例窗口并
+ * 切换目标；卸载确认、运行中强制退出、关联文件勾选与结果展示都在那个窗口里完成。
  *
  * 本面板只保留列表、搜索、排序、扫描进度与错误条；监听 `cleaner-apps-changed`
  * 在卸载/删除成功后静默刷新安装列表。
@@ -43,20 +47,60 @@ const SORT_OPTIONS: Array<{ value: SortBy; label: string }> = [
 const search = ref('')
 const sort = ref<{ by: SortBy; dir: SortDir }>({ by: 'name', dir: 'asc' })
 
-/** 正在打开卸载窗口的应用 id（防止重复点击） */
+/** 正在打开卸载窗口的应用 id（防止重复触发） */
 const openingId = ref('')
 
-/** 滚动容器：表头吸顶 + 首尾列冻结都在同一个横向滚动上下文里 */
+/** 纵向滚动容器：只有内容区滚动，表头在它上面单独一行 */
 const scrollEl = ref<HTMLElement | null>(null)
-/** 横向滚到中间时给冻结列补一条发丝线，滚回两端就撤掉（不滚动时不需要分隔线） */
-const xScrolledStart = ref(false)
-const xScrolledEnd = ref(false)
+/** 表头的横向滚动容器：和内容区同步 scrollLeft，冻结列仍能贴住左边 */
+const headEl = ref<HTMLElement | null>(null)
+/**
+ * 表头右侧要补的滚动条宽度。
+ *
+ * 表头不在纵向滚动区里，内容区出现纵向滚动条时两者可用宽度差一个滚动条宽，
+ * 不补齐的话「大小 / 安装日期」两列会和表头错位。
+ */
+const headGutter = ref(0)
+/** 横向滚到中间时给冻结的「应用」列补一条发丝线，滚回最左就撤掉 */
+const xScrolled = ref(false)
 
-function onScrollX(event: Event): void {
-  const el = event.currentTarget as HTMLElement
-  xScrolledStart.value = el.scrollLeft > 0
-  xScrolledEnd.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+let resizeObserver: ResizeObserver | null = null
+
+function syncHead(left: number): void {
+  const element = headEl.value
+  if (element && element.scrollLeft !== left) element.scrollLeft = left
 }
+
+function updateHeadGutter(): void {
+  const element = scrollEl.value
+  if (!element) return
+  headGutter.value = Math.max(0, element.offsetWidth - element.clientWidth)
+  // 纵向滚动条出现/消失会改变内容区宽度，顺手把表头的横向位置对齐
+  syncHead(element.scrollLeft)
+}
+
+function onBodyScroll(event: Event): void {
+  const element = event.currentTarget as HTMLElement
+  xScrolled.value = element.scrollLeft > 0
+  syncHead(element.scrollLeft)
+}
+
+function onHeadScroll(event: Event): void {
+  const head = event.currentTarget as HTMLElement
+  const body = scrollEl.value
+  if (body && body.scrollLeft !== head.scrollLeft) body.scrollLeft = head.scrollLeft
+}
+
+// 列表在加载完成后才挂载，模板 ref 会晚于 onMounted 出现：跟着 ref 挂观察器
+watch(scrollEl, (element) => {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  if (element && typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => updateHeadGutter())
+    resizeObserver.observe(element)
+  }
+  updateHeadGutter()
+})
 
 const unlisteners: UnlistenFn[] = []
 
@@ -92,6 +136,8 @@ onMounted(async () => {
 onUnmounted(() => {
   unlisteners.forEach((unlisten) => unlisten())
   unlisteners.length = 0
+  resizeObserver?.disconnect()
+  resizeObserver = null
 })
 
 function persistSort() {
@@ -125,10 +171,7 @@ const filteredApps = computed<InstalledApp[]>(() => {
   const keyword = search.value.trim().toLowerCase()
   const list = keyword
     ? cleaner.apps.filter((app) =>
-        [app.name, app.publisher, app.install_location]
-          .join('\n')
-          .toLowerCase()
-          .includes(keyword),
+        [app.name, app.publisher].join('\n').toLowerCase().includes(keyword),
       )
     : [...cleaner.apps]
   const direction = sort.value.dir === 'asc' ? 1 : -1
@@ -157,7 +200,16 @@ const emptyText = computed(() =>
   search.value.trim() ? '没有匹配的应用，换个关键词试试。' : '没有扫描到已安装的应用。',
 )
 
-// ============================ 打开独立卸载窗口 ============================
+// ============================ 行右键菜单 ============================
+
+/** 行右键菜单：卸载 / 打开安装目录（系统应用禁用卸载） */
+function onRowMenu(app: InstalledApp, info: { key: string | number }): void {
+  const key = String(info.key)
+  if (key === 'uninstall') void openUninstall(app)
+  else if (key === 'open-dir') void openInstallDirFor(app)
+}
+
+// ============================ 打开卸载窗口 / 安装目录 ============================
 
 async function openUninstall(app: InstalledApp): Promise<void> {
   if (openingId.value) return
@@ -170,6 +222,14 @@ async function openUninstall(app: InstalledApp): Promise<void> {
     openingId.value = ''
   }
 }
+
+async function openInstallDirFor(app: InstalledApp): Promise<void> {
+  try {
+    await openInstallDir(app.id)
+  } catch (err) {
+    message.error(errorText(err, '打开安装目录失败'))
+  }
+}
 </script>
 
 <template>
@@ -179,7 +239,7 @@ async function openUninstall(app: InstalledApp): Promise<void> {
       <Input
         v-model:value="search"
         class="apps-search"
-        placeholder="搜索名称、发布者或安装位置"
+        placeholder="搜索名称、发布者"
         allow-clear
       >
         <template #prefix>
@@ -254,59 +314,58 @@ async function openUninstall(app: InstalledApp): Promise<void> {
       {{ emptyText }}
     </div>
 
-    <!-- 列表：首列「应用」和末列「操作」横向冻结，中间列左右滚动；表头纵向吸顶 -->
+    <!--
+      列表：表头单独一行、纵向滚动只发生在内容区（滚动条不会压住表头）；
+      两行共用同一套列宽和 scrollLeft，「应用」列横向冻结。右击行弹出操作菜单。
+    -->
     <div v-else class="apps-table">
+      <div class="apps-head" :style="{ paddingRight: `${headGutter}px` }">
+        <div
+          ref="headEl"
+          class="apps-head-scroll"
+          :class="{ 'is-x-scrolled': xScrolled }"
+          @scroll="onHeadScroll"
+        >
+          <div class="apps-row apps-header">
+            <span class="col-app">应用</span>
+            <span class="col-version">版本</span>
+            <span class="col-publisher">发布者</span>
+            <span class="col-size">大小</span>
+            <span class="col-date">安装日期</span>
+          </div>
+        </div>
+      </div>
       <div
         ref="scrollEl"
         class="apps-scroll"
-        :class="{ 'is-x-scrolled-start': xScrolledStart, 'is-x-scrolled-end': xScrolledEnd }"
-        @scroll="onScrollX"
+        :class="{ 'is-x-scrolled': xScrolled }"
+        @scroll="onBodyScroll"
       >
-        <div class="apps-row apps-header">
-          <span class="col-app">应用</span>
-          <span class="col-version">版本</span>
-          <span class="col-publisher">发布者</span>
-          <span class="col-size">大小</span>
-          <span class="col-date">安装日期</span>
-          <span class="col-path">安装位置</span>
-          <span class="col-action">操作</span>
-        </div>
-        <div
+        <Dropdown
           v-for="app in filteredApps"
           :key="app.id"
-          class="apps-row"
-          :title="app.detail || undefined"
+          :trigger="['contextmenu']"
         >
-          <div class="col-app app-cell">
-            <AppIcon :icon="app.icon" :name="app.name" :size="28" />
-            <div class="app-meta">
-              <span class="app-name" :title="app.name">{{ app.name }}</span>
-              <span class="app-source">{{ sourceLabel(app) }}</span>
+          <div class="apps-row" :title="app.detail || undefined">
+            <div class="col-app app-cell">
+              <AppIcon :icon="app.icon" :name="app.name" :size="28" />
+              <div class="app-meta">
+                <span class="app-name" :title="app.name">{{ app.name }}</span>
+                <span class="app-source">{{ sourceLabel(app) }}</span>
+              </div>
             </div>
+            <span class="col-version" :title="app.version">{{ app.version || '—' }}</span>
+            <span class="col-publisher" :title="app.publisher">{{ app.publisher || '—' }}</span>
+            <span class="col-size">{{ formatBytes(app.size_bytes) }}</span>
+            <span class="col-date">{{ app.install_date || '—' }}</span>
           </div>
-          <span class="col-version" :title="app.version">{{ app.version || '—' }}</span>
-          <span class="col-publisher" :title="app.publisher">{{ app.publisher || '—' }}</span>
-          <span class="col-size">{{ formatBytes(app.size_bytes) }}</span>
-          <span class="col-date">{{ app.install_date || '—' }}</span>
-          <span class="col-path mono" :title="app.install_location">{{
-            app.install_location || '—'
-          }}</span>
-          <div class="col-action">
-            <span v-if="!app.can_uninstall" class="tag tag-muted" title="系统应用，不能卸载">
-              系统应用
-            </span>
-            <button
-              v-else
-              type="button"
-              class="row-btn"
-              :disabled="!!openingId"
-              title="打开独立卸载窗口"
-              @click="openUninstall(app)"
-            >
-              {{ openingId === app.id ? '打开中…' : '卸载' }}
-            </button>
-          </div>
-        </div>
+          <template #overlay>
+            <Menu @click="(info) => onRowMenu(app, info)">
+              <Menu.Item key="uninstall" :disabled="!app.can_uninstall">卸载</Menu.Item>
+              <Menu.Item key="open-dir">打开安装目录</Menu.Item>
+            </Menu>
+          </template>
+        </Dropdown>
       </div>
     </div>
   </div>
@@ -319,7 +378,8 @@ async function openUninstall(app: InstalledApp): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 20px 16px;
+  /* 列表铺满内容区：左右下不留边，底部圆角交给外层卡片裁切 */
+  padding: 12px 0 0;
   overflow: hidden;
 }
 
@@ -329,6 +389,7 @@ async function openUninstall(app: InstalledApp): Promise<void> {
   display: flex;
   align-items: center;
   gap: 12px;
+  padding: 0 20px;
 }
 .apps-search {
   width: 300px;
@@ -396,6 +457,7 @@ async function openUninstall(app: InstalledApp): Promise<void> {
   display: flex;
   align-items: center;
   gap: 12px;
+  margin: 0 20px;
   padding: 8px 12px;
   border: 1px solid var(--border-color);
   border-radius: 6px;
@@ -447,6 +509,7 @@ async function openUninstall(app: InstalledApp): Promise<void> {
   display: flex;
   align-items: center;
   gap: 12px;
+  margin: 0 20px;
   padding: 8px 12px;
   border: 1px solid rgba(239, 68, 68, 0.28);
   border-radius: 6px;
@@ -472,46 +535,57 @@ async function openUninstall(app: InstalledApp): Promise<void> {
   text-align: center;
 }
 
-/* 列表：外层框固定；表头吸顶、首列和末列横向冻结，中间列左右滚动 */
+/* 列表：外层不画边框，表头在纵向滚动区之外，内容区自己滚；
+   底部左右圆角由 .cleaner-main 的圆角裁切 */
 .apps-table {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
   background: var(--bg-primary);
+}
+.apps-head {
+  flex-shrink: 0;
+  background: var(--bg-secondary);
+}
+/* 表头横向滚动容器：滚动条隐藏，位置由内容区同步过来 */
+.apps-head-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.apps-head-scroll::-webkit-scrollbar {
+  display: none;
 }
 .apps-scroll {
   flex: 1;
   min-height: 0;
-  position: relative;
   overflow: auto;
 }
 .apps-row {
   display: grid;
-  grid-template-columns:
-    200px 72px minmax(140px, 1fr) 78px 96px minmax(160px, 1.2fr) 76px;
+  grid-template-columns: 200px 72px minmax(140px, 1fr) 78px 96px;
   align-items: center;
   gap: 8px;
   height: 44px;
+  padding-right: 20px;
   border-bottom: 1px solid var(--border-color);
   font-size: 12px;
   color: var(--text-secondary);
   /* 窄窗口（加了左栏后只剩 ~720px）时整行保持这个宽度，中间列横向滚动 */
-  min-width: 876px;
+  min-width: 640px;
 }
-.apps-row:last-child {
+.apps-head-scroll .apps-row {
   border-bottom: none;
 }
-.apps-row:not(.apps-header):hover {
+.apps-scroll .apps-row:last-child {
+  border-bottom: none;
+}
+.apps-scroll .apps-row:hover {
   background: var(--bg-hover);
 }
 .apps-header {
-  position: sticky;
-  top: 0;
-  z-index: 3;
   height: 32px;
   background: var(--bg-secondary);
   color: var(--text-muted);
@@ -519,39 +593,26 @@ async function openUninstall(app: InstalledApp): Promise<void> {
   font-weight: 600;
   letter-spacing: 0.2px;
 }
-/* 冻结列：左「应用」、右「操作」，滚动时保持贴边 */
-.col-app,
-.col-action {
+/* 冻结列：左侧「应用」，横向滚动时保持贴边 */
+.col-app {
   position: sticky;
+  left: 0;
   z-index: 1;
   display: flex;
   align-items: center;
   background: var(--bg-primary);
+  padding-left: 20px;
 }
-.col-app {
-  left: 0;
-  padding-left: 12px;
-}
-.col-action {
-  right: 0;
-  justify-content: flex-end;
-  padding-right: 12px;
-}
-.apps-header .col-app,
-.apps-header .col-action {
-  z-index: 4;
+.apps-header .col-app {
+  z-index: 2;
   background: var(--bg-secondary);
 }
-.apps-row:not(.apps-header):hover .col-app,
-.apps-row:not(.apps-header):hover .col-action {
+.apps-scroll .apps-row:hover .col-app {
   background: var(--bg-hover);
 }
-/* 只在横向滚动到中间时给冻结列补分隔线，两端贴合时不留多余线条 */
-.apps-scroll.is-x-scrolled-start .col-app {
+/* 只在横向滚动离开最左端时给冻结列补分隔线，贴合时不留多余线条 */
+.is-x-scrolled .col-app {
   border-right: 1px solid var(--border-color);
-}
-.apps-scroll.is-x-scrolled-end .col-action {
-  border-left: 1px solid var(--border-color);
 }
 .app-cell {
   display: flex;
@@ -578,8 +639,7 @@ async function openUninstall(app: InstalledApp): Promise<void> {
   color: var(--text-muted);
 }
 .col-version,
-.col-publisher,
-.col-path {
+.col-publisher {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -590,45 +650,5 @@ async function openUninstall(app: InstalledApp): Promise<void> {
 }
 .col-date {
   font-variant-numeric: tabular-nums;
-}
-.col-action {
-  display: flex;
-  justify-content: flex-end;
-}
-.row-btn {
-  height: 24px;
-  padding: 0 12px;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-sm);
-  background: var(--bg-input);
-  color: var(--text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-}
-.row-btn:hover:not(:disabled) {
-  border-color: var(--primary);
-  color: var(--primary);
-}
-.row-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-.tag {
-  display: inline-block;
-  font-size: 12px;
-  border-radius: var(--radius-md);
-  padding: 1px 8px;
-  white-space: nowrap;
-}
-.tag-muted {
-  color: var(--text-secondary);
-  background: var(--bg-tag);
-}
-.mono {
-  font-family: var(--font-mono);
-}
-.btn-xs {
-  padding: 4px 12px;
-  font-size: 12px;
 }
 </style>

@@ -73,6 +73,10 @@ pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_IMAGES_PER_ITEM: usize = 50;
 /// 单条记录（文本 + HTML + 图片）总量上限
 pub const MAX_ITEM_BYTES: usize = 24 * 1024 * 1024;
+/// 历史条数上限（触发阈值）：超过这个数量就触发一次清理
+pub const MAX_ITEMS: i64 = 300;
+/// 触发清理后保留的条数：只留最新的这些，更早的全部删掉
+pub const KEEP_ITEMS: usize = 100;
 /// 缩略图最长边
 pub const THUMB_MAX_EDGE: u32 = 320;
 /// 面板 / 管理页分页大小
@@ -295,6 +299,8 @@ pub fn start_poller(app: AppHandle) {
             .spawn(move || {
                 // 启动时把当前剪贴板内容也收进来：它通常就是用户最近一次复制的东西
                 let _ = capture_once(&app, true);
+                // 升级前攒下的历史：超过上限时一次删到上限以内
+                prune_history_on_start(&app);
 
                 loop {
                     std::thread::sleep(POLL_INTERVAL);
@@ -595,8 +601,58 @@ fn read_and_store(app: &AppHandle) -> bool {
         cleanup_blobs(&dir, &attachments);
         return false;
     }
+    // 超过阈值就先瘦身，再推刷新：面板看到的永远是裁剪后的列表
+    prune_history_if_needed(&conn, &dir);
     let _ = app.emit(EVENT_CHANGED, ());
     true
+}
+
+/// 超过阈值就清理一次：只保留最新的 [`KEEP_ITEMS`] 条，
+/// 更早的记录连附件密文文件一起删掉（图片留在磁盘上会一直占空间）。
+/// 注意 300 是「触发条件」而不是硬上限：条数只在触发那一刻掉到 100，之后继续增长。
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn prune_history_if_needed(conn: &rusqlite::Connection, dir: &Path) {
+    let count = match store::stats(conn) {
+        Ok((count, _, _)) => count,
+        Err(err) => {
+            log_capture_err("stats", &err);
+            return;
+        }
+    };
+    if count <= MAX_ITEMS {
+        return;
+    }
+    let removed = match store::prune(conn, KEEP_ITEMS) {
+        Ok(removed) => removed,
+        Err(err) => {
+            log_capture_err("prune", &err);
+            return;
+        }
+    };
+    for att in &removed {
+        let _ = std::fs::remove_file(store::blob_path(dir, &att.id));
+        let _ = std::fs::remove_file(store::thumb_path(dir, &att.id));
+    }
+}
+
+/// 自己开库和附件目录清一次：启动时用，升级前攒下的历史也一次收到上限以内
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn prune_history_on_start(app: &AppHandle) {
+    let dir = match store::attachments_dir(app) {
+        Ok(dir) => dir,
+        Err(err) => {
+            log_capture_err("attachments-dir", &err);
+            return;
+        }
+    };
+    let conn = match db_conn(app) {
+        Ok(conn) => conn,
+        Err(err) => {
+            log_capture_err("db", &err);
+            return;
+        }
+    };
+    prune_history_if_needed(&conn, &dir);
 }
 
 /// 自己写回剪贴板后调用：把已见序列号同步到当前值，避免把自己写的内容再收一遍。
@@ -1008,5 +1064,72 @@ mod tests {
     fn panel_handles_screen_smaller_than_panel() {
         let (x, y) = panel_origin_at((50, 50), (800, 600), (0, 0, 400, 300));
         assert_eq!((x, y), (8, 8));
+    }
+
+    /// 300 是触发阈值：正好 300 条不动，301 条触发清理后只留最新 100 条
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn prunes_to_keep_items_only_after_exceeding_trigger() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open(&dir.path().join("t.db")).unwrap();
+        let blob_dir = dir.path().join(store::ATTACHMENTS_DIR);
+        std::fs::create_dir_all(&blob_dir).unwrap();
+
+        let add = |i: i64| {
+            let id = format!("item-{i:03}");
+            // 最老的一条带一张图，用来看附件密文文件有没有跟着删
+            let with_image = i == 0;
+            let attachments = if with_image {
+                vec![store::NewAttachment {
+                    id: "att-000".into(),
+                    item_id: id.clone(),
+                    seq: 0,
+                    mime: "image/png".into(),
+                    width: 2,
+                    height: 3,
+                    orig_size: 4,
+                    thumb_size: 5,
+                }]
+            } else {
+                Vec::new()
+            };
+            if with_image {
+                std::fs::write(store::blob_path(&blob_dir, "att-000"), b"blob").unwrap();
+                std::fs::write(store::thumb_path(&blob_dir, "att-000"), b"thumb").unwrap();
+            }
+            let item = store::NewItem {
+                id: id.clone(),
+                kind: "text".into(),
+                created_at: i + 1,
+                content_hash: id.clone(),
+                text_enc: "v1.x".into(),
+                html_enc: String::new(),
+                image_count: if with_image { 1 } else { 0 },
+                byte_size: 3,
+                extra_enc: String::new(),
+            };
+            store::insert_item(&conn, &item, &attachments).unwrap();
+        };
+
+        for i in 0..MAX_ITEMS {
+            add(i);
+        }
+        // 正好到阈值：还没「超过」，一条都不动
+        prune_history_if_needed(&conn, &blob_dir);
+        assert_eq!(store::stats(&conn).unwrap().0, MAX_ITEMS);
+        assert!(store::find_by_id(&conn, "item-000").unwrap().is_some());
+
+        // 再来 1 条 → 301，触发清理：只留最新 100 条，其余全删
+        add(MAX_ITEMS);
+        prune_history_if_needed(&conn, &blob_dir);
+        assert_eq!(store::stats(&conn).unwrap().0, KEEP_ITEMS as i64);
+        // 被留下的正好是 item-201 .. item-300
+        assert!(store::find_by_id(&conn, "item-200").unwrap().is_none());
+        assert!(store::find_by_id(&conn, "item-201").unwrap().is_some());
+        let newest = format!("item-{MAX_ITEMS:03}");
+        assert!(store::find_by_id(&conn, &newest).unwrap().is_some());
+        // 被删记录（最老那条带图）的图片密文文件一并清掉
+        assert!(!store::blob_path(&blob_dir, "att-000").exists());
+        assert!(!store::thumb_path(&blob_dir, "att-000").exists());
     }
 }

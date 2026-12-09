@@ -127,6 +127,16 @@ jobs:
             echo "本次发布版本：${VERSION}"
           fi
 
+      # 日志在 beta 上生成、随合并进入 main；缺了就别浪费三个平台的构建时间。
+      - name: 校验正式版更新日志
+        if: steps.check.outputs.should_release == 'true'
+        run: |
+          VERSION="${{ steps.check.outputs.version }}"
+          if ! grep -Fq "## v${VERSION} — " CHANGELOG.md; then
+            echo "::error::CHANGELOG.md 缺少 v${VERSION} 的更新日志；先在 beta 上运行 pnpm release:notes 并提交/推送"
+            exit 1
+          fi
+
   macos:
     needs: preflight
     if: needs.preflight.outputs.should_release == 'true'

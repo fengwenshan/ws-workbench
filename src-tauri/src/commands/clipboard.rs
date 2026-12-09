@@ -119,10 +119,30 @@ pub async fn clipboard_copy(app: AppHandle, id: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// 把前端传来的图片字节写回系统剪贴板（图片预览的「复制」用）。
+///
+/// 字节是前端 `fetch(src)` 拿到的原始图片（png / jpeg / webp 均可，
+/// `write_image_bytes` 内部统一转 PNG + TIFF 表示）。web 环境没有这个命令，
+/// 前端会退回 `navigator.clipboard` 的 ClipboardItem 路径。
+#[tauri::command]
+pub async fn clipboard_write_image_bytes(app: AppHandle, bytes: Vec<u8>) -> Result<(), String> {
+    // 前端一次传整个 base64 会显著膨胀，直接走 binary body 不合适（tauri command
+    // 参数是 JSON），图片预览单张通常 < 10MB，JSON 数组可接受
+    tauri::async_runtime::spawn_blocking(move || {
+        if bytes.is_empty() {
+            return Err("图片内容为空".to_string());
+        }
+        write_image_bytes(&app, &bytes, &[])?;
+        clipboard::note_self_write(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 只把某张图片附件写回剪贴板
 #[tauri::command]
-pub async fn clipboard_copy_image(app: AppHandle, attachment_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+pub async fn clipboard_copy_image(app: AppHandle, attachment_id: String) -> Result<(), String> {    tauri::async_runtime::spawn_blocking(move || {
         let dir = store::attachments_dir(&app)?;
         let conn = open_conn(&app)?;
         let att =

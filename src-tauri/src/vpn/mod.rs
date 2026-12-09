@@ -65,6 +65,7 @@ pub mod script;
 pub mod session;
 pub mod shutdown;
 pub mod split;
+pub mod tunnelcfg;
 pub mod worker;
 #[cfg(target_os = "windows")]
 pub mod win_dns;

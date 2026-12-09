@@ -14,16 +14,27 @@ use crate::netinfo::NetworkInterface;
 /// 虚拟 / 隧道 / 容器网卡名字前缀或片段：这些网卡的 MAC 不是物理网卡地址，
 /// 而且会随 VPN、虚拟机、Docker 启停变化，不能用来认机器。
 const VIRTUAL_PREFIXES: &[&str] = &[
-    "utun", "tun", "tap", "awdl", "llw", "bridge", "vmnet", "veth", "docker", "br-", "tailscale",
-    "zerotier", "wsl", "vethernet", "hyper-v", "virtualbox", "loopback", "lo0", "lo",
+    "utun", "tun", "tap", "awdl", "llw", "bridge", "vmnet", "vmenet", "veth", "docker", "br-",
+    "tailscale", "zerotier", "wsl", "vethernet", "hyper-v", "virtualbox", "loopback", "lo0", "lo",
+    // Apple Silicon 的内部口与访达热点口：有 MAC，但不是「这台机器」的网卡
+    "anpi", "nan", "ap",
 ];
 
 /// 常见物理网卡名（越靠前越优先）：macOS `en0`、Windows「以太网 / WLAN」、Linux `eth0` / `wlan0`。
 const PHYSICAL_PREFIXES: &[&str] = &["en", "eth", "wlan", "wl", "enp", "eno", "ens", "em"];
 
 /// 当前机器的主物理网卡 MAC（大写冒号分隔）。读不到网卡 / 全是虚拟网卡时返回 None。
+///
+/// 先按「有地址的网卡」挑；挑不到（典型场景：应用启动早于 Wi-Fi 拿到 IPv4）再用
+/// [`crate::netinfo::NetworkInfo::current_including_addressless`] 兜底，让 en0 在没有
+/// IP 的瞬间也能贡献 MAC —— 否则身份会一直停在历史占位值上。
 pub(crate) fn primary_mac() -> Option<String> {
-    let info = crate::netinfo::NetworkInfo::current().ok()?;
+    if let Ok(info) = crate::netinfo::NetworkInfo::current() {
+        if let Some(mac) = pick_primary_mac(&info.interfaces) {
+            return Some(mac);
+        }
+    }
+    let info = crate::netinfo::NetworkInfo::current_including_addressless().ok()?;
     pick_primary_mac(&info.interfaces)
 }
 
@@ -64,11 +75,32 @@ pub(crate) fn normalize_mac(raw: &str) -> Option<String> {
         return None;
     }
     let compact = compact.to_ascii_uppercase();
-    if compact == "000000000000" {
+    let bytes: Vec<&str> = (0..6).map(|index| &compact[index * 2..index * 2 + 2]).collect();
+    // `02:00:00:00:00:00`（以及全 0）是驱动还没拿到地址时的占位 MAC，不是一块真实网卡：
+    // 拿它当身份会让同镜像的机器互相撞 ID。
+    //
+    // 只认这个精确形态，不能按「后 5 字节全 0」一刀切 —— Parallels 的第一块虚拟网卡
+    // 正好是 `00:1C:42:00:00:00`，那是真实（且需要保留）的地址。
+    let tail_zero = bytes[1..].iter().all(|byte| *byte == "00");
+    if tail_zero && (bytes[0] == "00" || bytes[0] == "02") {
         return None;
     }
-    let bytes: Vec<&str> = (0..6).map(|index| &compact[index * 2..index * 2 + 2]).collect();
     Some(bytes.join(":"))
+}
+
+/// 形如 MAC、但后 5 字节全 0 的占位值（如历史遗留的 `02:00:00:00:00:00`）。
+///
+/// 用来判断已持久化的指纹还能不能当身份：能解析成 MAC 却被 [`normalize_mac`] 拒绝，
+/// 就是占位值。
+pub(crate) fn is_placeholder_mac(value: &str) -> bool {
+    let trimmed = value.trim();
+    let compact: String = trimmed
+        .chars()
+        .filter(|ch| *ch != ':' && *ch != '-' && *ch != '.')
+        .collect();
+    compact.len() == 12
+        && compact.chars().all(|ch| ch.is_ascii_hexdigit())
+        && normalize_mac(trimmed).is_none()
 }
 
 fn is_virtual_interface(name: &str) -> bool {
@@ -116,6 +148,64 @@ mod tests {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    /// 真机冒烟：这台机器上取到的身份应该是一块真实网卡的 MAC（不是占位值）。
+    /// `cargo test --lib identity -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn smoke_primary_mac() {
+        let mac = primary_mac();
+        println!("primary_mac = {mac:?}");
+        let mac = mac.expect("实机应该能取到物理网卡 MAC");
+        assert!(!is_placeholder_mac(&mac));
+    }
+
+    /// 占位 MAC（后 5 字节全 0）不能当身份：两台同镜像的机器会撞 ID。
+    #[test]
+    fn placeholder_macs_are_rejected() {
+        assert_eq!(normalize_mac("02:00:00:00:00:00"), None);
+        assert_eq!(normalize_mac("00:00:00:00:00:00"), None);
+        // Parallels 的第一块虚拟网卡就是这个地址，必须保留
+        assert_eq!(
+            normalize_mac("00-1C-42-00-00-00").as_deref(),
+            Some("00:1C:42:00:00:00")
+        );
+        assert!(!is_placeholder_mac("00:1C:42:00:00:00"));
+        // 只有最后几个字节是 0、但不是整段占位：仍然是正常 MAC
+        assert_eq!(
+            normalize_mac("a4:83:e7:00:00:01").as_deref(),
+            Some("A4:83:E7:00:00:01")
+        );
+        assert!(is_placeholder_mac("02:00:00:00:00:00"));
+        assert!(is_placeholder_mac("020000000000"));
+        // UUID / 正常 MAC 都不是占位值
+        assert!(!is_placeholder_mac("b5028534-0a4c-4014-892d-88174f8b3437"));
+        assert!(!is_placeholder_mac("62:AA:26:D2:4C:99"));
+    }
+
+    /// 启动早于 Wi-Fi 拿到 IPv4 时，en0 没有地址也必须能选出 MAC，
+    /// 否则身份会一直停在旧值（现场：`02:00:00:00:00:00`）。
+    #[test]
+    fn picks_en0_even_without_ipv4() {
+        let interfaces = vec![
+            iface("en0", Some("BA:FF:88:5E:3A:A2"), None),
+            iface("en4", Some("02:12:5D:7D:D1:A2"), None),
+            iface("bridge100", Some("C2:C7:DB:80:96:64"), Some("10.211.55.2")),
+        ];
+        assert_eq!(pick_primary_mac(&interfaces).as_deref(), Some("BA:FF:88:5E:3A:A2"));
+    }
+
+    /// Parallels 的 `vmenet` / Apple 内部口不能被当成物理网卡。
+    #[test]
+    fn virtual_vmenet_and_internal_ports_are_ignored() {
+        let interfaces = vec![
+            iface("vmenet0", Some("5E:6C:1E:60:FA:D9"), Some("10.211.55.2")),
+            iface("anpi0", Some("02:12:5D:7D:D1:C2"), Some("192.168.1.9")),
+            iface("ap1", Some("0E:E7:C3:8C:DC:38"), Some("192.168.1.8")),
+            iface("en0", Some("BA:FF:88:5E:3A:A2"), Some("192.168.1.116")),
+        ];
+        assert_eq!(pick_primary_mac(&interfaces).as_deref(), Some("BA:FF:88:5E:3A:A2"));
     }
 
     #[test]

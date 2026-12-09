@@ -2,25 +2,24 @@
 import { computed, ref } from 'vue'
 import { Menu } from 'ant-design-vue'
 import PaneResizer from '@/components/PaneResizer.vue'
-import { platform } from '@/platform'
 import { useCleaner } from '@/composables/useCleaner'
 import InstalledAppsPanel from './InstalledAppsPanel.vue'
-import PopupPanel from './PopupPanel.vue'
 import SleepPanel from './SleepPanel.vue'
 import HostsEditor from '@/components/hosts/HostsEditor.vue'
 import ClipboardManager from '@/components/clipboard/ClipboardManager.vue'
+import GithubPanel from '@/components/github/GithubPanel.vue'
 
 /**
  * 「系统」工具页：页头 + 页签。
  *
- * 页签顺序：弹窗拦截（仅 Windows）/ 屏幕休眠 / Hosts 在线编辑 / 剪贴板 / 软件卸载（放最后）。
+ * 页签顺序：屏幕休眠 / Hosts 在线编辑 / 剪贴板 / 软件卸载（放最后）。
  *
  * 页签用 antd Tabs：每个页签下面是独立组件，默认只有首次切到该页签时才渲染挂载
  * （之后保留在 DOM 里，切回来不丢状态）。因此「软件卸载」的安装列表扫描放在
  * InstalledAppsPanel 自己的 onMounted 里，打开「系统」页不会提前扫。
  *
  * 轮询类页签（屏幕休眠 / Hosts / 剪贴板）仍靠 `active` prop 控制：
- * 整个工具页不可见或切到别的页签就停（垃圾弹窗检测线程由用户手动开关，不随页签切换停止）。
+ * 整个工具页不可见或切到别的页签就停。
  */
 const props = defineProps<{
   /** 当前工具页是否激活（App.vue 的 view === 'cleaner'） */
@@ -29,9 +28,7 @@ const props = defineProps<{
   menuCollapsed?: boolean
 }>()
 
-type TabKey = 'apps' | 'popup' | 'sleep' | 'hosts' | 'clipboard'
-
-const isWindows = computed(() => platform.is_windows)
+type TabKey = 'apps' | 'sleep' | 'hosts' | 'clipboard' | 'github'
 
 const cleaner = useCleaner()
 const tab = ref<TabKey>('sleep')
@@ -39,23 +36,19 @@ const tab = ref<TabKey>('sleep')
 /** 已经打开过的分区：首次点开才挂载，之后保留在 DOM 里（不丢状态、不重复扫描） */
 const visited = ref<Set<TabKey>>(new Set<TabKey>(['sleep']))
 
-const navItems = computed(() => {
-  const items = [
-    { key: 'sleep', label: '屏幕休眠' },
-    { key: 'hosts', label: 'Hosts' },
-    { key: 'clipboard', label: '剪贴板' },
-    { key: 'apps', label: '软件卸载' },
-  ]
-  if (isWindows.value) items.unshift({ key: 'popup', label: '弹窗拦截' })
-  return items
-})
+const navItems: { key: TabKey; label: string }[] = [
+  { key: 'sleep', label: '屏幕休眠' },
+  { key: 'hosts', label: 'Hosts' },
+  { key: 'github', label: 'GitHub 加速' },
+  { key: 'clipboard', label: '剪贴板' },
+  { key: 'apps', label: '软件卸载' },
+]
 
 function onSelect(key: string): void {
   tab.value = key as TabKey
   visited.value = new Set(visited.value).add(key as TabKey)
 }
 
-const popupTabActive = computed(() => props.active && tab.value === 'popup')
 const sleepTabActive = computed(() => props.active && tab.value === 'sleep')
 const hostsTabActive = computed(() => props.active && tab.value === 'hosts')
 const clipboardTabActive = computed(() => props.active && tab.value === 'clipboard')
@@ -89,14 +82,14 @@ const clipboardTabActive = computed(() => props.active && tab.value === 'clipboa
 
     <!-- 右栏：内容不套框，直接铺在工作区背景上 -->
     <section class="cleaner-main">
-      <div v-show="tab === 'popup'" class="cleaner-pane">
-        <PopupPanel v-if="isWindows && visited.has('popup')" :active="popupTabActive" />
-      </div>
       <div v-show="tab === 'sleep'" class="cleaner-pane">
         <SleepPanel v-if="visited.has('sleep')" :active="sleepTabActive" />
       </div>
       <div v-show="tab === 'hosts'" class="cleaner-pane">
         <HostsEditor v-if="visited.has('hosts')" :active="hostsTabActive" />
+      </div>
+      <div v-show="tab === 'github'" class="cleaner-pane">
+        <GithubPanel v-if="visited.has('github')" />
       </div>
       <div v-show="tab === 'clipboard'" class="cleaner-pane">
         <ClipboardManager v-if="visited.has('clipboard')" :active="clipboardTabActive" />

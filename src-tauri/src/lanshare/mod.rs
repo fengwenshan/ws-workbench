@@ -21,6 +21,7 @@ pub(crate) mod outbox;
 pub(crate) mod protocol;
 pub(crate) mod server;
 pub(crate) mod settings;
+pub(crate) mod subnet;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -44,12 +45,15 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// 设备类型（本应用只有桌面端）
 pub const DEVICE_TYPE: &str = "desktop";
 
-/// 组播组与发现端口（LocalSend 同款地址，仅借思路不做官方互通）
+/// 组播组沿用 LocalSend 同款地址（仅借思路，不做官方互通）；
+/// 端口刻意避开 LocalSend 的 53317：同机跑 LocalSend 时两边抢同一 UDP 端口会互相干扰。
 pub const MULTICAST_GROUP: [u8; 4] = [224, 0, 0, 167];
-pub const DISCOVERY_PORT: u16 = 53317;
-/// HTTP 服务端口：默认 53317，被占用时依次试到 53326
-pub const PORT_BASE: u16 = 53317;
-pub const PORT_COUNT: u16 = 10;
+pub const DISCOVERY_PORT: u16 = 53417;
+/// HTTP 服务端口：固定 53417，与发现端口一致。
+/// 刻意不做端口回退：换端口会让局域网里其它机器按 announce 里的旧地址回连失败，
+/// 同一版本在不同机器上占用情况不同还会导致端口各异、互相发现不了。
+/// 端口被占用时宁可启动失败并给出明确提示，也不悄悄换端口。
+pub const HTTP_PORT: u16 = 53417;
 
 /// announce 间隔与 peer 过期时间
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
@@ -132,9 +136,11 @@ impl LanShareSettings {
         }
     }
 
-    /// 兼容老配置：指纹为空时补一个（调用方负责回写）
+    /// 兼容老配置：指纹为空、或者是占位 MAC（如 `02:00:00:00:00:00`）时补一个
+    /// （调用方负责回写）。占位值当身份会让同镜像的机器互相撞 ID，必须换掉。
     pub fn ensure_fingerprint(&mut self) -> bool {
-        if self.fingerprint.trim().is_empty() {
+        if self.fingerprint.trim().is_empty() || identity::is_placeholder_mac(&self.fingerprint)
+        {
             self.fingerprint = uuid::Uuid::new_v4().to_string();
             true
         } else {
@@ -333,6 +339,9 @@ pub(crate) struct Inner {
     pub chat: Option<ChatStore>,
     /// 测试用：app 为 None 时把进度事件记在这里，测试断言事件内容
     pub recorded_progress: Vec<SendProgress>,
+    /// 已经为「读不到物理网卡」记过一条 warn：定期重试时不再重复刷日志，
+    /// 等真的读到 MAC 了再复位
+    pub identity_warned: bool,
     pub offer_timeout: Duration,
     pub session_ttl: Duration,
 }
@@ -370,6 +379,7 @@ impl Inner {
             sessions: HashMap::new(),
             chat: None,
             recorded_progress: Vec::new(),
+            identity_warned: false,
             offer_timeout: OFFER_TIMEOUT,
             session_ttl: SESSION_TTL,
         }
@@ -842,6 +852,51 @@ impl LanShareState {
         Ok(message)
     }
 
+    /// 重新读取主物理网卡 MAC 并刷新设备身份，返回身份是否发生变化。
+    ///
+    /// 启动瞬间 Wi-Fi 可能还没拿到地址，这时读不到 MAC；不重算的话旧指纹（包括历史遗留的
+    /// 占位值）会一直用到下次冷启动。发现线程检测到本机地址集合变化时会再调一次。
+    pub fn refresh_identity(&self, app: &AppHandle) -> bool {
+        let Some(mac) = identity::primary_mac() else {
+            // 只在第一次失败时记一条：发现线程会把这里当兜底定期重试，每 30 秒刷一行日志没有意义
+            let (warned, current) = {
+                let mut inner = lock_inner(&self.inner);
+                let warned = inner.identity_warned;
+                inner.identity_warned = true;
+                (warned, inner.settings.fingerprint.clone())
+            };
+            if !warned {
+                // 分开两种失败：读不到网卡列表（系统调用 / 权限）vs 枚举到了但挑不出合格网卡
+                let detail = match crate::netinfo::NetworkInfo::current() {
+                    Ok(info) => format!("枚举到 {} 块网卡但没有可用 MAC", info.interfaces.len()),
+                    Err(err) => format!("读取网卡列表失败：{err}"),
+                };
+                logs::warn(format!(
+                    "未读取到物理网卡 MAC（{detail}），设备 ID 暂用 {current}；网络就绪后会自动重试"
+                ));
+            }
+            return false;
+        };
+        let (previous, settings) = {
+            let mut inner = lock_inner(&self.inner);
+            inner.identity_warned = false;
+            if inner.settings.fingerprint == mac {
+                return false;
+            }
+            let previous = inner.settings.fingerprint.clone();
+            inner.settings.fingerprint = mac.clone();
+            (previous, inner.settings.clone())
+        };
+        match settings::save(app, &settings) {
+            Ok(()) => logs::info(format!("设备 ID 已更新为 {mac}（原 {previous}）")),
+            // 存不住不影响本次运行，下次冷启动会再读一次网卡
+            Err(err) => logs::warn(format!(
+                "设备 ID 已更新为 {mac}（原 {previous}），但写入设置失败：{err}"
+            )),
+        }
+        true
+    }
+
     /// 冷启动恢复：端口常开，应用启动即监听；失败只记录原因并等下次冷启动重试，
     /// 不阻断应用启动（也没有「关闭功能」入口）。
     pub fn restore_on_startup(&self, app: &AppHandle) {
@@ -865,18 +920,30 @@ impl LanShareState {
         if let Ok(dir) = app.path().app_data_dir() {
             logs::init(&dir);
         }
+        // 启动时再算一遍身份：`from_app` 那一刻网络可能还没就绪
+        self.refresh_identity(app);
+        {
+            // 注意：一次取锁拿两个值，别在同一句里连续 lock_inner（会自锁）
+            let inner = lock_inner(&self.inner);
+            logs::info(format!(
+                "设备 ID：{}（{}）",
+                inner.settings.fingerprint,
+                inner.effective_alias()
+            ));
+        }
+        // 一次性把「应用看到的网卡」落日志：现场排查最缺的就是这个视角
+        // （有没有 en0、MAC 是多少、有哪些 IPv4），比事后要用户跑 ifconfig 快得多
+        match crate::netinfo::NetworkInfo::current_including_addressless() {
+            Ok(info) => logs::info(format!("网卡：{}", info.summary())),
+            Err(err) => logs::warn(format!("读取网卡列表失败：{err}")),
+        }
         {
             let inner = lock_inner(&self.inner);
             // 启动前把目录准备好：失败不阻断启动，接收时还会再建一次
             let _ = std::fs::create_dir_all(&inner.download_dir);
         }
 
-        let http = server::HttpServer::start(
-            self.inner.clone(),
-            Some(app.clone()),
-            PORT_BASE,
-            PORT_COUNT,
-        )?;
+        let http = server::HttpServer::start(self.inner.clone(), Some(app.clone()), HTTP_PORT)?;
         let port = http.port;
         let discovery =
             match discovery::DiscoveryHandle::start(self.inner.clone(), port, Some(app.clone())) {
@@ -1329,6 +1396,10 @@ fn emit_chat_with_direction_opt(
     // 任何会话变化（新消息 / 已读 / 删除）后刷新 Dock 角标、托盘红点与前端未读订阅
     refresh_dock_badge(inner, app);
     emit_unread(inner, app);
+    // 对方发来消息且主窗口不在前台：点亮任务栏红点；窗口回到前台时清掉
+    if kind == "message" && direction == Some("in") {
+        crate::attention::notify_message(app);
+    }
 }
 
 /// 未读总数唯一出口：DB 是事实源，前端与托盘都订阅这一次推送。
@@ -1465,7 +1536,7 @@ fn hostname() -> Option<String> {
     }
 }
 
-/// 本机可用 IPv4 地址（去重、过滤回环）；给面板展示与组播加入用。
+/// 本机可用 IPv4 地址（去重、过滤回环）；给面板展示用。
 pub fn local_ipv4_addresses() -> Vec<String> {
     let Ok(info) = crate::netinfo::NetworkInfo::current() else {
         return Vec::new();
@@ -1483,6 +1554,31 @@ pub fn local_ipv4_addresses() -> Vec<String> {
         }
     }
     addresses
+}
+
+/// 组播发现专用的本机 IPv4：在 [`local_ipv4_addresses`] 上剔除链路本地地址。
+///
+/// `169.254.0.0/16` 常挂在 utun / VPN 隧道虚拟网卡上（现场：Parallels 虚拟机的
+/// `utun19 169.254.1.199`）。把它用作 `IP_ADD_MEMBERSHIP` 的接口或
+/// `IP_MULTICAST_IF` 的出口会把 macOS 的组播收发整体带偏：announce 报
+/// `No route to host (os error 65)`，接收 socket 连自己发的回环包都收不到
+/// （现场日志连续几小时「收到 0 个 / 自己 0」）。
+/// 面板展示仍走 `local_ipv4_addresses`，这里只影响发现的收发与地址抖动判断。
+pub fn discovery_ipv4_addresses() -> Vec<String> {
+    local_ipv4_addresses()
+        .into_iter()
+        .filter(|ip| {
+            ip.parse::<std::net::Ipv4Addr>()
+                .map(|v4| !is_ipv4_link_local(v4))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// `169.254.0.0/16`：IPv4 链路本地地址，不适合做局域网发现的组播出口。
+pub(crate) fn is_ipv4_link_local(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 169 && octets[1] == 254
 }
 
 /// 对端地址候选：announce 的来源地址排第一，其余用对方自报的 IPv4（去重、只留合法 v4）。
@@ -1525,7 +1621,7 @@ mod tests {
     }
 
     fn addr() -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 8)), 53317)
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 8)), 53417)
     }
 
     fn state_with_temp_dir() -> (tempfile::TempDir, LanShareState) {
@@ -1713,12 +1809,12 @@ mod tests {
         {
             let mut inner = lock_inner(&state.inner);
             inner.running = true;
-            inner.port = Some(53317);
+            inner.port = Some(53417);
             inner.warning = Some("保存设置失败：拒绝访问。(os error 5)".to_string());
         }
         let snapshot = state.snapshot();
         assert!(snapshot.running, "服务还在跑");
-        assert_eq!(snapshot.port, Some(53317));
+        assert_eq!(snapshot.port, Some(53417));
         assert!(snapshot.last_error.is_none(), "保存失败不能算启动失败");
         assert!(snapshot.warning.is_some(), "要让用户看到「设置没存住」");
     }
@@ -1770,18 +1866,18 @@ mod tests {
         let (_dir, state) = state_with_temp_dir();
         let now = Instant::now();
         let mut inner = lock_inner(&state.inner);
-        let update = inner.upsert_peer(&announce("A", "fp-a", 53317), addr(), now, 1000);
+        let update = inner.upsert_peer(&announce("A", "fp-a", 53417), addr(), now, 1000);
         assert!(update.changed && update.seen);
         // 心跳续期：展示信息没变（changed=false），但 seen 必须为真，
         // 否则快照不刷新、前端 10 秒后把在线设备画成灰点。
-        let update = inner.upsert_peer(&announce("A", "fp-a", 53317), addr(), now, 1000);
+        let update = inner.upsert_peer(&announce("A", "fp-a", 53417), addr(), now, 1000);
         assert!(!update.changed);
         assert!(update.seen);
         assert_eq!(inner.peers.len(), 1);
         assert_eq!(inner.peer_by_fingerprint("fp-a").unwrap().alias, "A");
 
         // 改名算变化
-        let update = inner.upsert_peer(&announce("B", "fp-a", 53317), addr(), now, 2000);
+        let update = inner.upsert_peer(&announce("B", "fp-a", 53417), addr(), now, 2000);
         assert!(update.changed && update.seen);
         assert_eq!(inner.peer_by_fingerprint("fp-a").unwrap().alias, "B");
 
@@ -1800,10 +1896,10 @@ mod tests {
         let (_dir, state) = state_with_temp_dir();
         let now = Instant::now();
         let mut inner = lock_inner(&state.inner);
-        inner.upsert_peer(&announce("Mac", "fp-mac", 53317), addr(), now, 1_000);
+        inner.upsert_peer(&announce("Mac", "fp-mac", 53417), addr(), now, 1_000);
         assert_eq!(snapshot_of(&inner).peers[0].last_seen_ms, 1_000);
 
-        let update = inner.upsert_peer(&announce("Mac", "fp-mac", 53317), addr(), now, 4_000);
+        let update = inner.upsert_peer(&announce("Mac", "fp-mac", 53417), addr(), now, 4_000);
         assert!(!update.changed);
         assert!(update.seen);
         assert_eq!(
@@ -1825,8 +1921,8 @@ mod tests {
     fn peer_addresses_keep_probed_one() {
         let (_dir, state) = state_with_temp_dir();
         let now = Instant::now();
-        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 3, 11)), 53317);
-        let mut announce = announce("Mac", "fp-mac", 53317);
+        let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 3, 11)), 53417);
+        let mut announce = announce("Mac", "fp-mac", 53417);
         announce.addresses = vec!["192.168.3.11".to_string(), "192.168.136.98".to_string()];
 
         let mut inner = lock_inner(&state.inner);
@@ -1905,6 +2001,34 @@ mod tests {
         assert!(empty.peer_remarks.is_empty());
     }
 
+    /// 历史遗留的占位身份（`02:00:00:00:00:00`）必须换掉，不能继续当设备 ID；
+    /// 正常 MAC 和 UUID 要保持原样（重启前后身份不变）。
+    #[test]
+    fn ensure_fingerprint_replaces_placeholder_mac() {
+        let mut settings = LanShareSettings::default();
+        settings.fingerprint = "02:00:00:00:00:00".to_string();
+        assert!(settings.ensure_fingerprint());
+        assert_ne!(settings.fingerprint, "02:00:00:00:00:00");
+        assert!(!settings.fingerprint.contains("00:00:00:00:00"));
+
+        // 已经是 UUID / 正常 MAC：不动
+        let mut stable = LanShareSettings::default();
+        stable.fingerprint = "62:AA:26:D2:4C:99".to_string();
+        assert!(!stable.ensure_fingerprint());
+        assert_eq!(stable.fingerprint, "62:AA:26:D2:4C:99");
+
+        let mut uuid_like = LanShareSettings::default();
+        uuid_like.fingerprint = "b5028534-0a4c-4014-892d-88174f8b3437".to_string();
+        assert!(!uuid_like.ensure_fingerprint());
+        assert_eq!(uuid_like.fingerprint, "b5028534-0a4c-4014-892d-88174f8b3437");
+
+        // 空串仍然补一个
+        let mut empty = LanShareSettings::default();
+        empty.fingerprint = String::new();
+        assert!(empty.ensure_fingerprint());
+        assert!(!empty.fingerprint.is_empty());
+    }
+
     #[test]
     fn peer_remark_trim_truncates_and_clears() {
         let mut settings = LanShareSettings::default();
@@ -1978,7 +2102,7 @@ mod tests {
         let (dir_a, state_a) = state_with_temp_dir();
         lock_inner(&state_a.inner).settings.require_accept = true;
         let store_a = attach_chat(&state_a, &dir_a.path().join("chat-a.db"));
-        let server = server::HttpServer::start(state_a.inner.clone(), None, 0, 1).unwrap();
+        let server = server::HttpServer::start(state_a.inner.clone(), None, 0).unwrap();
         {
             let mut guard = lock_inner(&state_a.inner);
             guard.running = true;
@@ -2105,7 +2229,7 @@ mod tests {
     fn end_to_end_chat_between_two_instances() {
         let (dir_a, state_a) = state_with_temp_dir();
         let store_a = attach_chat(&state_a, &dir_a.path().join("chat-a.db"));
-        let server = server::HttpServer::start(state_a.inner.clone(), None, 0, 1).unwrap();
+        let server = server::HttpServer::start(state_a.inner.clone(), None, 0).unwrap();
         {
             let mut guard = lock_inner(&state_a.inner);
             guard.running = true;
@@ -2162,7 +2286,7 @@ mod tests {
             fingerprint: "peer-1".to_string(),
             alias: "对端".to_string(),
             ip: "127.0.0.1".to_string(),
-            port: 53317,
+            port: 53417,
             addresses: vec!["127.0.0.1".to_string()],
         };
         let message_id = "file-msg-x".to_string();

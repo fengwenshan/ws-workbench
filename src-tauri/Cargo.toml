@@ -47,11 +47,20 @@ libc = "0.2"
 nix = { version = "0.29", features = ["net", "ioctl", "socket", "fs"] }
 tauri-plugin-updater = "2.11.0"
 tauri-plugin-process = "2.3.1"
+# GitHub 加速：测速阶段的并发限流（信号量）
+tokio = { version = "1", default-features = false, features = ["sync"] }
 # 更新包断点续传：自己发 Range 请求，所以直接用插件同一套 reqwest / rustls。
 # updater 插件关掉了 reqwest 的默认特性，改用 rustls 的 no-provider，
 # 运行时必须由我们自己装 ring provider（见 updates::ensure_crypto_provider），
 # 否则构建 HTTP 客户端会 panic；版本和特性都跟插件保持一致，避免拉第二份实现。
-reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+cookie_store = "0.22"
+cookie = "0.18"
+sha2 = "0.10"
+dunce = "1"
+url = "2"
+reqwest = { version = "0.13", default-features = false, features = ["stream", "cookies", "form", "query"] }
+# Risen OA 登录：CAS 表单里的账号密码是 AES-ECB/PKCS7 加密的（与 OA 现有客户端一致）
+aes = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # 更新包签名校验（minisign），和插件用的是同一个库
 minisign-verify = "0.2"
@@ -74,13 +83,12 @@ trash = "5.3"
 # 读 macOS 应用的 Info.plist
 plist = "1"
 # 局域网分享：UDP 发现端口要开 SO_REUSEADDR，同机开发版 + 安装版（或测试脚本）
-# 才能同时监听 53317；std 的 UdpSocket 没有暴露这个选项。它本来就在 tauri 的依赖树里。
+# 才能同时监听 53417；std 的 UdpSocket 没有暴露这个选项。它本来就在 tauri 的依赖树里。
 socket2 = "0.6"
 
 [dev-dependencies]
 # updates 模块的测试要直接 await 断点续传的下载函数（本机 mock HTTP 服务）
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
@@ -117,6 +125,7 @@ arboard = "3.7"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_JobObjects",
     "Win32_System_Memory",

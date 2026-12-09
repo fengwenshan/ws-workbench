@@ -75,6 +75,15 @@ pub const WORKER_INFO_FILE: &str = "worker.info";
 /// 不能靠 pid 直接杀：worker 是 root，主进程没有权限。写个标记，空闲循环自己看到就走。
 pub const WORKER_RETIRE_FILE: &str = "worker.retire";
 
+/// 「这个提权 worker 正闲着，等下一份连接请求」。
+///
+/// 主进程靠它决定「复用现有 worker」还是「重新提权」：复用能省掉 macOS 上一次
+/// 管理员密码。之所以不能只看 `status.json` 里的 worker pid —— 新连接开始前
+/// `prepare()` 会先删掉 `status.json`，那份文件在判定时几乎必然不存在，
+/// 于是复用永远失败、每次连接都另起一个 root worker，和本来就空闲的那个抢同一份
+/// 请求（现场因此叠出了多条隧道）。空闲态必须自己有一个明确的标记。
+pub const WORKER_IDLE_FILE: &str = "worker.idle";
+
 /// 见过的内网子域名（跨连接复用，见 [`VpnSession::known_subs`]）。
 pub const SUBS_FILE: &str = "dns-subs.txt";
 /// 记多少个。一个人常用的内网服务远到不了这个数；连接时每多一个就是一次 DNS 查询。
@@ -504,6 +513,7 @@ impl VpnSession {
             self.rules_path(),
             self.dir.join(RESTART_FILE),
             self.dir.join(WORKER_RETIRE_FILE),
+            self.dir.join(WORKER_IDLE_FILE),
             self.alive_path(),
             self.owner_path(),
         ] {
@@ -632,6 +642,22 @@ impl VpnSession {
 
     pub fn clear_worker_retire(&self) {
         let _ = fs::remove_file(self.dir.join(WORKER_RETIRE_FILE));
+    }
+
+    /// 进入空闲态：写着「我在等下一份请求」，主进程读到才会复用它而不是重新提权。
+    pub fn mark_idle(&self) {
+        let _ = self.ensure();
+        let _ = fs::write(self.dir.join(WORKER_IDLE_FILE), b"idle");
+    }
+
+    /// 离开空闲态：接到请求、被要求退休、或者进程要走了都必须清掉，
+    /// 否则主进程会把一个正在干活的 worker 当成可复用。
+    pub fn clear_idle(&self) {
+        let _ = fs::remove_file(self.dir.join(WORKER_IDLE_FILE));
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.dir.join(WORKER_IDLE_FILE).exists()
     }
 
     /// 请求 worker 在同一个提权进程里重新拨号（不需要重新输密码）。
@@ -1116,6 +1142,29 @@ mod tests {
         assert!(session.worker_retire_requested());
         session.prepare().unwrap();
         assert!(!session.worker_retire_requested(), "新会话不该继承退休标记");
+    }
+
+    /// 空闲标记：主进程据此决定「复用 worker 还是重新提权」。
+    ///
+    /// 关键约束是 `prepare()` **不能**清掉它：主进程正是在 prepare 之后读它，
+    /// 一清就退化成「每次都重新提权」，与本来空闲的 worker 抢同一份请求。
+    #[test]
+    fn idle_flag_survives_prepare_but_is_cleared_by_control_cleanup() {
+        let session = temp_session("idle");
+        assert!(!session.is_idle());
+        session.mark_idle();
+        assert!(session.is_idle());
+        session.prepare().unwrap();
+        assert!(
+            session.is_idle(),
+            "prepare 之后主进程还要读它，不能清掉"
+        );
+        session.clear_idle();
+        assert!(!session.is_idle());
+
+        session.mark_idle();
+        session.remove_control_files();
+        assert!(!session.is_idle(), "会话收尾必须清掉空闲标记");
     }
 
     /// 重新拨号请求是「一次性」的：worker 读到即删，同一请求不能触发两趟重连。

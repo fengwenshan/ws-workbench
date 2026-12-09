@@ -23,6 +23,8 @@
   /* 背景与容器 */
   --bg-primary: #ffffff;
   --bg-secondary: #f9fafb;
+  /* 浮层（悬浮面板 / 选中气泡 / 浮动按钮）专用的抬升底色 */
+  --bg-elevated: #ffffff;
   --bg-surface: #ffffff;
   --bg-hover: #f3f4f6;
   --bg-active: #eff6ff;
@@ -43,8 +45,15 @@
   --warning-text: #b45309;
   --success-text: #047857;
   --danger-text: #dc2626;
-  --code-bg: #1f2329;
-  --code-fg: #f8fafc;
+  /* 代码块：跟随应用主题，浅色主题浅底深字（GitHub Light 配色） */
+  --code-bg: #f6f8fa;
+  --code-fg: #24292f;
+  --code-comment: #6e7781;
+  --code-keyword: #cf222e;
+  --code-string: #0a3069;
+  --code-number: #0550ae;
+  --code-title: #8250df;
+  --code-attr: #953800;
   --mask: rgba(0, 0, 0, 0.45);
 
   /* 线条 */
@@ -87,6 +96,7 @@ html[data-theme='dark'] {
 
   --bg-primary: #1e293b;
   --bg-secondary: #0f172a;
+  --bg-elevated: #24334a;
   --bg-surface: #1e293b;
   --bg-hover: #334155;
   --bg-active: rgba(59, 130, 246, 0.16);
@@ -104,8 +114,15 @@ html[data-theme='dark'] {
   --warning-text: #fbbf24;
   --success-text: #34d399;
   --danger-text: #f87171;
+  /* 代码块：深色主题深底浅字（GitHub Dark 配色） */
   --code-bg: #0b1220;
   --code-fg: #e2e8f0;
+  --code-comment: #8b949e;
+  --code-keyword: #ff7b72;
+  --code-string: #a5d6ff;
+  --code-number: #79c0ff;
+  --code-title: #d2a8ff;
+  --code-attr: #ffa657;
   --mask: rgba(0, 0, 0, 0.6);
 
   --border-color: #334155;

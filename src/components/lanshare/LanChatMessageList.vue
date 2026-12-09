@@ -33,6 +33,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   retry: [message: ChatMessage]
+  resend: [message: ChatMessage]
   'accept-offer': [offer: PendingOffer]
   'reject-offer': [offer: PendingOffer]
   /** 右键消息：只抛给上层，菜单与删除逻辑在 useLanShareMessageMenu */
@@ -128,6 +129,7 @@ watch(
             :message="row.message"
             :progress="row.progress"
             @retry="emit('retry', $event)"
+            @resend="emit('resend', $event)"
           />
 
           <!-- 文本消息失败：气泡下方红字原因 + 重试（文件卡自己有一份） -->

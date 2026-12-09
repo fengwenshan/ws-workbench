@@ -6,12 +6,14 @@
  * - 字数：中文按字、英文/数字按词计数，忽略 Markdown 标记、URL、HTML 标签
  */
 
+import { isNoteHtml, noteHtmlToText, parseNoteHtml } from './note-format'
+
 export interface NoteHeading {
   /** 1-6 */
   level: number
   /** 去掉行内标记后的标题文字 */
   text: string
-  /** 在 markdown 中的行号（0 起） */
+  /** 在 markdown 中的行号（0 起）；HTML 正文没有行概念，等于 index */
   line: number
   /** 在标题列表中的序号，用于和编辑器 DOM 里的 h1-h6 顺序对齐 */
   index: number
@@ -31,7 +33,26 @@ function stripInlineMarkup(text: string): string {
 }
 
 /** 解析正文标题，供「大纲」页签使用 */
-export function parseNoteHeadings(markdown: string): NoteHeading[] {
+export function parseNoteHeadings(content: string): NoteHeading[] {
+  if (isNoteHtml(content)) return parseHtmlHeadings(content)
+  return parseMarkdownHeadings(content)
+}
+
+/** HTML 正文：按文档顺序取 h1-h6，和编辑器里的标题节点一一对应 */
+function parseHtmlHeadings(content: string): NoteHeading[] {
+  const body = parseNoteHtml(content)
+  if (!body) return []
+  const headings: NoteHeading[] = []
+  body.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((node) => {
+    const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim()
+    if (!text) return
+    const level = Number(node.tagName.slice(1)) || 1
+    headings.push({ level, text, line: headings.length, index: headings.length })
+  })
+  return headings
+}
+
+function parseMarkdownHeadings(markdown: string): NoteHeading[] {
   const headings: NoteHeading[] = []
   const lines = markdown.split(/\r?\n/)
   let inFence = false
@@ -87,9 +108,9 @@ export function parseNoteHeadings(markdown: string): NoteHeading[] {
   return headings
 }
 
-/** 粗略字数：中文按字、连续英文/数字按词 */
-export function countNoteWords(markdown: string): number {
-  const plain = markdown
+/** 去掉 Markdown 标记、链接地址与 HTML 标签，得到参与统计的纯文本 */
+function stripMarkdownSyntax(markdown: string): string {
+  return markdown
     .replace(/```[\s\S]*?```/g, (block) => {
       // 代码块里的注释/字符串也算内容，但去掉围栏本身
       return block.replace(/^\s*```.*$/gm, '')
@@ -100,6 +121,11 @@ export function countNoteWords(markdown: string): number {
     .replace(/<[^>]+>/g, '')
     .replace(/https?:\/\/\S+/g, '')
     .replace(/wst-img:\/\/\S+|http:\/\/wst-img\.localhost\/\S+/g, '')
+}
+
+/** 粗略字数：中文按字、连续英文/数字按词 */
+export function countNoteWords(content: string): number {
+  const plain = isNoteHtml(content) ? noteHtmlToText(content) : stripMarkdownSyntax(content)
 
   let count = 0
   const cjk =

@@ -3,8 +3,14 @@ import type { InjectionKey } from 'vue'
 import { safeGet, safeSet } from './safeStorage'
 import { platform } from '@/platform'
 
-/** 工具页标识 */
-export type AppView = 'home' | 'proxy' | 'cleaner' | 'lanshare' | 'settings'
+/** 工具页标识；`whats-new` 只在更新重启后临时出现，不对应 rail 按钮 */
+export type AppView =
+  | 'home'
+  | 'proxy'
+  | 'cleaner'
+  | 'lanshare'
+  | 'settings'
+  | 'whats-new'
 
 const PANE_WIDTH_KEY = 'ws-workbench:layout:tree-width'
 const TREE_COLLAPSED_KEY = 'ws-workbench:layout:tree-collapsed'
@@ -102,6 +108,15 @@ export function useWorkbenchLayout() {
   function openHome() {
     view.value = 'home'
     if (treeCollapsed.value) setTreeCollapsed(false)
+  }
+
+  /**
+   * 程序化切到 LANLink：只切视图、展开左侧列表，不带走 `selectTool` 的
+   * 「再点一次就收起」副作用（已停在 LANLink 时被提醒唤醒，不该把菜单收起来）。
+   */
+  function openLanShare() {
+    view.value = 'lanshare'
+    if (lanMenuCollapsed.value) lanMenuCollapsed.value = false
   }
 
   function shortcutTitle(label: string, key: string) {
@@ -218,6 +233,7 @@ export function useWorkbenchLayout() {
     shortcutTitle,
     selectTool,
     openHome,
+    openLanShare,
     paneWidth,
     treeCollapsed,
     vpnMenuCollapsed,

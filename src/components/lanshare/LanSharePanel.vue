@@ -86,6 +86,7 @@ const {
   handleSendPaths,
   handleSendDroppedFiles,
   handleRetry,
+  handleResendFile,
   respondOffer,
   handleSavePeerRemark,
   peerMenu,
@@ -149,7 +150,6 @@ function toggleSettings() {
         :sending="sendingText"
         :sending-files="sendingFiles"
         :offer-busy="offerBusy"
-        :deleting="deleteChatBusy"
         :draft="draft"
         @update:draft="draft = $event"
         @send-text="handleSendText"
@@ -157,9 +157,9 @@ function toggleSettings() {
         @send-paths="handleSendPaths"
         @send-dropped-files="handleSendDroppedFiles"
         @retry="handleRetry"
+        @resend="handleResendFile"
         @accept-offer="respondOffer($event, true)"
         @reject-offer="respondOffer($event, false)"
-        @delete-conversation="requestDeleteChat()"
         @message-menu="openMessageMenu"
         @save-remark="handleSavePeerRemark"
       />
@@ -180,12 +180,13 @@ function toggleSettings() {
       @close="closePeerMenu"
     />
 
-    <!-- 消息右键菜单：只有「删除消息」（危险色） -->
+    <!-- 消息右键菜单：文件消息多一项「重发」，末尾是「删除消息」（危险色） -->
     <LanMessageContextMenu
       v-if="messageMenu"
       :message="messageMenu.message"
       :x="messageMenu.x"
       :y="messageMenu.y"
+      @resend="handleResendFile"
       @delete="requestDeleteMessage"
       @close="closeMessageMenu"
     />

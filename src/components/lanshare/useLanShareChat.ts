@@ -74,6 +74,8 @@ export function useLanShareChat(isActive: () => boolean) {
   let conversationsSeq = 0
   let messagesSeq = 0
   const recentlyReadAt = new Map<string, number>()
+  /** 设备首次被发现的时间：心跳只刷新 last_seen_ms，不能拿它排「附近设备」 */
+  const discoveredAtMs = new Map<string, number>()
 
   /** 在线判定：last_seen_ms 在窗口内即绿点（与改造前 isPeerOnline 一致） */
   function isPeerOnline(peer: LanPeer): boolean {
@@ -95,6 +97,19 @@ export function useLanShareChat(isActive: () => boolean) {
   function applySnapshot(next: LanShareSnapshot) {
     snapshot.value = next
     loadError.value = ''
+    // 发现时间只在第一次看到时记下：快照每 3 秒推一次心跳，若用 last_seen_ms 排
+    // 「附近设备」，设备会跟着心跳不停换位。设备从快照消失（掉线被后端 prune）
+    // 后再次出现，算一次新的发现，排到新设备区末尾。
+    const present = new Set<string>()
+    for (const peer of next.peers) {
+      present.add(peer.fingerprint)
+      if (!discoveredAtMs.has(peer.fingerprint)) {
+        discoveredAtMs.set(peer.fingerprint, peer.last_seen_ms)
+      }
+    }
+    for (const id of discoveredAtMs.keys()) {
+      if (!present.has(id)) discoveredAtMs.delete(id)
+    }
   }
 
   function handleSnapshot(next: LanShareSnapshot) {
@@ -110,8 +125,9 @@ export function useLanShareChat(isActive: () => boolean) {
 
   /**
    * 左栏列表 = 会话 ∪ 在线 peer（按 id 去重，在线 peer 的最新别名优先）。
-   * 排序：online 在前；组内按最近活动时间降序（会话用 last_activity_ms，
-   * 仅在线无会话的 peer 用 last_seen_ms 参与排序）。
+   * 分三段：① 聊过且在线 → 按最近聊天时间倒序；② 只发现、没聊过 → 按发现时间
+   * 正序（早发现的在上）；③ 聊过但离线 → 按最近聊天时间倒序，沉在最下面。
+   * 心跳只改 last_seen_ms，不参与这三段的排序，设备不会因为快照刷新而跳动。
    */
   const mergedPeers = computed<MergedPeer[]>(() => {
     const byId = new Map<string, MergedPeer>()
@@ -144,13 +160,15 @@ export function useLanShareChat(isActive: () => boolean) {
       }
       // 离线且没有会话的设备不显示
       if (!online) continue
+      // 新发现的设备用首次发现时间排序 + 展示；last_seen_ms 只用于在线点判定
+      const discoveredAt = discoveredAtMs.get(peer.fingerprint) ?? peer.last_seen_ms
       byId.set(peer.fingerprint, {
         id: peer.fingerprint,
         alias: peer.alias?.trim() || '未知设备',
         remark: remarkFor(peer.fingerprint),
         online: true,
         hasConversation: false,
-        sortTimeMs: peer.last_seen_ms,
+        sortTimeMs: discoveredAt,
         preview: '在线 · 发消息或文件',
         unread: 0,
         offerCount: 0,
@@ -171,9 +189,20 @@ export function useLanShareChat(isActive: () => boolean) {
       }
     }
 
+    // ① 聊过且在线 ② 只发现没聊过 ③ 聊过但离线
+    const groupOf = (item: MergedPeer): number => {
+      if (!item.hasConversation) return 1
+      return item.online ? 0 : 2
+    }
     return [...byId.values()].sort((a, b) => {
-      if (a.online !== b.online) return a.online ? -1 : 1
-      return b.sortTimeMs - a.sortTimeMs
+      const groupDelta = groupOf(a) - groupOf(b)
+      if (groupDelta !== 0) return groupDelta
+      // 新发现的设备按发现时间正序（早的在上）；会话按最近聊天时间倒序
+      const timeDelta = groupOf(a) === 1
+        ? a.sortTimeMs - b.sortTimeMs
+        : b.sortTimeMs - a.sortTimeMs
+      // 同组同时间时按 id 兜底，避免快照顺序抖动
+      return timeDelta || a.id.localeCompare(b.id)
     })
   })
 
@@ -300,6 +329,7 @@ export function useLanShareChat(isActive: () => boolean) {
     handleSendPaths,
     handleSendDroppedFiles,
     handleRetry,
+    handleResendFile,
     respondOffer,
     handleSavePeerRemark,
   } = createLanShareActions({
@@ -458,6 +488,7 @@ export function useLanShareChat(isActive: () => boolean) {
     handleSendPaths,
     handleSendDroppedFiles,
     handleRetry,
+    handleResendFile,
     respondOffer,
     handleSavePeerRemark,
     // 左栏右键菜单 + 删除聊天记录 / 删除附件

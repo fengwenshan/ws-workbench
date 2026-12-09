@@ -27,6 +27,15 @@ export function listInstalledApps(refresh = false): Promise<InstalledApp[]> {
   return invoke<InstalledApp[]>('cleaner_list_apps', { refresh })
 }
 
+/**
+ * 打开应用的安装目录（列表右键菜单）。
+ * 路径由后端按 app id 解析（注册表 / 列表缓存 / macOS bundle 父目录），
+ * 前端不能传任意路径；找不到时后端返回错误文案。
+ */
+export function openInstallDir(appId: string): Promise<void> {
+  return invoke<void>('cleaner_open_install_dir', { appId })
+}
+
 /** 检测应用是否仍在运行（只读） */
 export function appRunning(appId: string): Promise<RunningState> {
   return invoke<RunningState>('cleaner_app_running', { appId })

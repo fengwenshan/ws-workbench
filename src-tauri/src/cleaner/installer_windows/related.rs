@@ -26,7 +26,7 @@ use super::registry::{
 // System32\msiexec.exe / 卸载程序在 System32 的条目，安装位置缺失时「程序文件」组
 // 为空，不会把 C:\Windows\System32 或 Program Files 根目录列进去；由
 // `windows_smoke::windows_msi_entry_never_offers_system_dirs` 覆盖。
-fn install_dirs(app_id: &str, hint: Option<&InstalledApp>) -> Vec<PathBuf> {
+pub(super) fn install_dirs(app_id: &str, hint: Option<&InstalledApp>) -> Vec<PathBuf> {
     let mut locations: Vec<PathBuf> = Vec::new();
     let mut extras: Vec<PathBuf> = Vec::new();
     let mut fallback: Vec<PathBuf> = Vec::new();

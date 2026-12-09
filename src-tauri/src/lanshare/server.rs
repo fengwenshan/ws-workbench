@@ -31,7 +31,7 @@ use super::{
     emit_chat, emit_chat_with_direction, emit_snapshot, lock_inner, unix_millis, ChatMessage, InnerRef,
     OfferFile,
     PendingEntry, PendingOffer, Session, SessionFile, MAX_CHAT_BODY, MAX_CHAT_CHARS, MAX_FILES,
-    MAX_FILE_SIZE, MAX_PREPARE_BODY, PORT_BASE, PROTOCOL_VERSION,
+    HTTP_PORT, MAX_FILE_SIZE, MAX_PREPARE_BODY, PROTOCOL_VERSION,
 };
 
 const INFO_PATH: &str = "/api/lanshare/v1/info";
@@ -54,14 +54,13 @@ pub(crate) struct HttpServer {
 }
 
 impl HttpServer {
-    /// 从 `base` 开始依次尝试 `count` 个端口（`base=0` 时绑定随机端口，测试用）。
+    /// 绑定固定 `port`（`port=0` 时绑定随机端口，测试用）。
     pub(crate) fn start(
         inner: InnerRef,
         app: Option<AppHandle>,
-        base: u16,
-        count: u16,
+        port: u16,
     ) -> Result<Self, String> {
-        let (listener, port) = bind_listener(base, count)?;
+        let (listener, port) = bind_listener(port)?;
         listener
             .set_nonblocking(true)
             .map_err(|err| format!("设置局域网分享服务端口非阻塞失败：{err}"))?;
@@ -113,43 +112,17 @@ impl Drop for HttpServer {
     }
 }
 
-/// 在端口段里找可监听的 TCP 端口。
-pub(crate) fn bind_listener(base: u16, count: u16) -> Result<(TcpListener, u16), String> {
-    if base == 0 {
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
-            .map_err(|err| format!("局域网分享服务启动失败：{err}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|err| format!("读取监听端口失败：{err}"))?
-            .port();
-        return Ok((listener, port));
-    }
-    bind_in_range(base, count, |port| {
-        TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
-    })
-}
-
-/// 端口回退逻辑本体：从 `base` 起逐个试，交给 `bind` 决定能否用（方便测试注入）。
-fn bind_in_range(
-    base: u16,
-    count: u16,
-    mut bind: impl FnMut(u16) -> std::io::Result<TcpListener>,
-) -> Result<(TcpListener, u16), String> {
-    let count = count.max(1);
-    let mut last_error = String::new();
-    for offset in 0..count {
-        let port = base.saturating_add(offset);
-        match bind(port) {
-            Ok(listener) => return Ok((listener, port)),
-            Err(err) => last_error = err.to_string(),
-        }
-    }
-    Err(format!(
-        "端口 {}..{} 都被占用，无法启动局域网分享服务：{}",
-        base,
-        base.saturating_add(count - 1),
-        last_error
-    ))
+/// 绑定固定 TCP 端口（`port=0` 时由系统分配，仅供测试）。
+/// 端口被占用时直接报错，不做回退：端口必须全平台一致，否则对端按 announce
+/// 里的端口回连会失败，同版本在不同机器上还会出现端口各异、互相发现不了。
+pub(crate) fn bind_listener(port: u16) -> Result<(TcpListener, u16), String> {
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+        .map_err(|err| format!("局域网分享服务启动失败（端口 {port}）：{err}"))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|err| format!("读取监听端口失败：{err}"))?
+        .port();
+    Ok((listener, bound))
 }
 
 fn handle_connection(
@@ -217,7 +190,7 @@ fn handle_info(inner: &InnerRef, reader: &mut BufReader<TcpStream>) -> Result<()
         (
             guard.effective_alias(),
             guard.settings.fingerprint.clone(),
-            guard.port.unwrap_or(PORT_BASE),
+            guard.port.unwrap_or(HTTP_PORT),
         )
     };
     let response = InfoResponse {
@@ -796,7 +769,7 @@ mod tests {
         // 本文件里的用例大多覆盖「待接收」流程，显式打开确认；
         // 免确认自动接收由 auto_accept_* 用例覆盖。
         state.inner.lock().unwrap().settings.require_accept = true;
-        let server = HttpServer::start(state.inner.clone(), None, 0, 1).unwrap();
+        let server = HttpServer::start(state.inner.clone(), None, 0).unwrap();
         {
             let mut guard = state.inner.lock().unwrap();
             guard.running = true;
@@ -814,7 +787,7 @@ mod tests {
     /// 免确认（默认设置）测试状态：文件请求直接接收，不产生 pending。
     fn start_state_auto() -> (tempfile::TempDir, LanShareState, HttpServer) {
         let (dir, state) = base_state();
-        let server = HttpServer::start(state.inner.clone(), None, 0, 1).unwrap();
+        let server = HttpServer::start(state.inner.clone(), None, 0).unwrap();
         {
             let mut guard = state.inner.lock().unwrap();
             guard.running = true;
@@ -1192,31 +1165,21 @@ mod tests {
     }
 
     #[test]
-    fn port_fallback_tries_next_when_occupied() {
-        // 第一个端口固定失败，第二个成功：应返回 base+1 而不是报错
-        let (listener, port) = bind_in_range(40000, 3, |port| {
-            if port == 40000 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    "occupied in test",
-                ))
-            } else {
-                // 测试只看「选了哪个端口」，实际监听地址用随机端口即可
-                TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
-            }
-        })
-        .unwrap();
-        assert_eq!(port, 40001);
+    fn bind_listener_uses_fixed_port_and_fails_when_occupied() {
+        // 指定端口时原样绑定，绝不换端口
+        let (listener, port) = bind_listener(0).unwrap();
+        let bound = listener.local_addr().unwrap().port();
+        assert_eq!(port, bound);
         drop(listener);
 
-        // 全被占用时给出带端口段的错误
-        let error = bind_in_range(41000, 2, |_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                "occupied in test",
-            ))
-        })
-        .unwrap_err();
-        assert!(error.contains("41000..41001"), "错误信息：{error}");
+        // 端口被占用时直接报错，不悄悄换到别的端口
+        let held = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let occupied = held.local_addr().unwrap().port();
+        let error = bind_listener(occupied).unwrap_err();
+        assert!(
+            error.contains(&format!("端口 {occupied}")),
+            "错误信息：{error}"
+        );
+        drop(held);
     }
 }

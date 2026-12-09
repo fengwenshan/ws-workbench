@@ -9,15 +9,26 @@ mod crypto;
 mod filecrypto;
 mod util;
 mod commands;
+mod browser_ext;
+mod oa;
+mod software;
 mod cleaner;
+/// GitHub 加速：DoH 解析 + 钉 IP 实测 + hosts 加速块维护
+mod github;
 /// 剪贴板历史（macOS / Windows）
 mod clipboard;
 /// Hosts 在线编辑（macOS + Windows）
 mod hosts;
 /// 局域网分享：UDP 组播发现 + 明文 HTTP 文件收发
 mod lanshare;
+/// 「有消息没看」的任务栏红点提醒（Windows）
+mod attention;
 mod netwatch;
 mod packer;
+/// 钉钉群通知（打包完成后推送）
+mod dingtalk;
+/// 在系统文件管理器中显示并选中（打包产物）
+mod reveal;
 pub mod apps;
 mod platform;
 mod netinfo;
@@ -571,9 +582,11 @@ fn report_tray_startup(icon: Option<&tauri::image::Image<'static>>) {
     );
     // 低完整性（沙箱）是「开发环境没有托盘图标」最常见也最不直观的原因：代码全对，
     // 但 Shell_NotifyIconW 跨完整性被 UIPI 挡掉。这里直接把结论写出来。
+    // 同一个原因还会让 Tauri 的窗口消息发不出去：标题栏拖动、最大化/最小化、关闭都会报
+    // 「failed to send message to the webview」，所以一并写进提示，省得当成界面 bug 查。
     if matches!(process_integrity_level(), Some(0x1000)) {
         eprintln!(
-            "[tray] 自检: 进程跑在低完整性（沙箱）下 —— UIPI 不允许它注册托盘图标，图标不会出现，写 %APPDATA% 也会被拒；把开发版放到沙箱外的目录再跑"
+            "[tray] 自检: 进程跑在低完整性（沙箱）下 —— UIPI 不允许它注册托盘图标，图标不会出现，写 %APPDATA% 也会被拒；标题栏拖动 / 最大化 / 关闭也会失败（报 failed to send message to the webview）。把开发版放到沙箱外的目录再跑，例如在普通终端执行 scripts\\dev-restart.ps1"
         );
     }
 }
@@ -791,7 +804,14 @@ fn create_main_window(app: &mut tauri::App) -> tauri::Result<()> {
         .cloned()
         .expect("tauri.conf.json 里缺少 main 窗口配置");
 
-    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?;
+    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+        // 状态刷新不应该受窗口可见性影响：macOS（WKWebView）默认会对不在前台的
+        // webview 做定时器节流/挂起，VPN 状态推送会被压后处理，表现为「系统通知
+        // 已经弹了，按钮还停在处理中」。这里显式关掉节流（需要 macOS 14+）。
+        //
+        // 注意：现场还有一段 2~4 秒的界面延迟与这个开关无关（关掉后仍然存在），
+        // 详见 docs/superpowers/specs/2026-12-09-vpn-ui-status-latency.md。
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
     // Windows 上隐藏系统标题栏，改由前端画标题栏和最小化/最大化/关闭按钮；
     // macOS 继续用 Overlay 的原生红绿灯，Linux 也保留系统边框。
     #[cfg(target_os = "windows")]
@@ -1420,12 +1440,17 @@ pub fn run() {
             commands::get_default_exclude_rules,
             commands::pack_project,
             commands::pack_to_zip,
+            commands::dingtalk_status,
+            commands::dingtalk_test_send,
+            commands::dingtalk_search_groups,
             commands::validate_project,
             commands::detect_project_type,
             commands::detect_vcs,
             commands::detect_vcs_many,
             commands::open_dir,
             commands::open_file,
+            commands::reveal_path,
+            commands::file_exists,
             commands::list_open_with_apps,
             commands::refresh_open_with_apps,
             commands::open_with,
@@ -1436,6 +1461,16 @@ pub fn run() {
             commands::resource_list,
             commands::resource_install,
             commands::resource_uninstall,
+            commands::list_browsers,
+            commands::browser_extension_install,
+            commands::browser_extension_update,
+            commands::browser_extension_status,
+            commands::browser_extension_loaded,
+            commands::open_browser_extensions,
+            commands::oa_accounts,
+            commands::oa_account_save,
+            commands::oa_account_delete,
+            commands::oa_login,
             commands::check_dir,
             commands::app_name,
             commands::dev_build,
@@ -1484,7 +1519,9 @@ pub fn run() {
             commands::cleaner_related_files,
             commands::cleaner_force_quit,
             commands::cleaner_delete_related,
-            // 「系统」页新增页签：屏幕休眠 / 弹窗拦截（仅 Windows）
+            // 列表右键菜单：打开安装目录（后端按 app id 解析路径）
+            commands::cleaner_open_install_dir,
+            // 「系统」页新增页签：屏幕休眠
             commands::keepawake_status,
             commands::keepawake_start,
             commands::keepawake_stop,
@@ -1493,24 +1530,6 @@ pub fn run() {
             commands::sleep_triggers_add,
             commands::sleep_triggers_remove,
             commands::sleep_triggers_set_enabled,
-            commands::popup_status,
-            commands::popup_settings_get,
-            commands::popup_settings_set,
-            commands::popup_start,
-            commands::popup_stop,
-            commands::popup_recent,
-            commands::popup_clear,
-            commands::popup_dismiss,
-            commands::popup_ignore,
-            commands::popup_ignored,
-            commands::popup_rules,
-            commands::popup_rule_add,
-            commands::popup_rule_remove,
-            commands::popup_rule_toggle,
-            commands::popup_app_toggle,
-            commands::popup_rule_apply,
-            commands::popup_windows,
-            commands::popup_app_meta,
             // 托盘快捷面板：隐藏 / 随页签内容调整高度 / 底部「显示主界面」「退出」
             commands::quick_panel_hide,
             commands::quick_panel_resize,
@@ -1525,6 +1544,7 @@ pub fn run() {
             commands::clipboard_stats,
             commands::clipboard_copy,
             commands::clipboard_copy_image,
+            commands::clipboard_write_image_bytes,
             commands::clipboard_delete,
             commands::clipboard_clear,
             commands::clipboard_export_image,
@@ -1538,6 +1558,10 @@ pub fn run() {
             commands::hosts_backups,
             commands::hosts_restore,
             commands::hosts_open_file_dir,
+            commands::github_accel_status,
+            commands::github_accel_test,
+            commands::github_accel_apply,
+            commands::github_accel_remove,
             // 局域网分享（2026-11-13 设计）：快照 / 设置 / 发送 / 清空记录（端口常开，无启停）
             commands::lan_share_snapshot,
             commands::lan_share_unread_total,
@@ -1556,9 +1580,10 @@ pub fn run() {
             commands::lan_share_delete_attachments,
             commands::lan_share_import_clipboard_files,
             commands::lan_share_send_dropped_files,
-            // 局域网分享（2026-11-16 视觉升级）：本机备注 / 打开文件所在目录
+            // 局域网分享：聊天图片的本机预览（data URL）
+            commands::lan_share_image_preview,
+            // 局域网分享（2026-11-16 视觉升级）：本机备注
             commands::lan_share_set_peer_remark,
-            commands::lan_share_open_file_dir,
             commands::lan_share_logs,
             commands::lan_share_clear_logs,
             // 更新检查：按通道（stable / beta）选清单，供前端替换插件 check()
@@ -1627,18 +1652,6 @@ pub fn run() {
 
             // 系统清理的列表缓存与扫描标记（设计 3.3）：只有进程内状态，无需落盘
             app.manage(cleaner::CleanerState::new());
-
-            // 弹窗拦截：上次退出时开着就自动恢复，规则立即生效（火绒式的常驻开关）。
-            // 启动线程里做，别让磁盘读取和 EnumWindows 占住 setup 主线程。
-            #[cfg(target_os = "windows")]
-            if cleaner::popup::settings_get().enabled {
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    if let Err(err) = cleaner::popup::start(handle) {
-                        eprintln!("弹窗拦截自动开启失败: {err}");
-                    }
-                });
-            }
 
             // 剪贴板历史：运行时状态（变化序列号 / 采集锁 / 当前快捷键）；
             // 采集线程与全局快捷键在 macOS / Windows 启用
@@ -1791,6 +1804,18 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // 主窗口回到前台（点任务栏按钮 / Alt+Tab / 托盘打开主界面）：
+            // 清掉 Windows 任务栏红点；之前在提醒状态的话，让前端切到 LANLink 页。
+            // 只切页面，不定位到某条消息——用户要的是「进去看看」。
+            if let WindowEvent::Focused(true) = event {
+                if window.label() == "main"
+                    && crate::attention::clear_on_foreground(window.app_handle())
+                {
+                    let _ = window
+                        .app_handle()
+                        .emit(crate::attention::EVENT_ATTENTION, ());
+                }
+            }
             // 快捷面板失焦就收起：点桌面/别的应用/主窗口都算「点外面」
             if let WindowEvent::Focused(false) = event {
                 if window.label() == QUICK_PANEL_LABEL {
@@ -1856,6 +1881,10 @@ pub fn run() {
             // 先摘掉网络变更回调：退出过程中系统事件不该再往主循环里塞判定
             netwatch::stop();
             vpn::commands::shutdown(app_handle);
+            // 退出时主动收掉「保持唤醒」：应用都退了，还压着电源断言不放
+            // 会让用户以为屏幕休眠坏了（正常退出时系统也会在进程结束时回收，
+            // 这里显式停一次，语义清楚，也不依赖系统回收时机）
+            let _ = cleaner::sleep::stop();
         }
 
         // macOS 的关机 / 注销不会走 ExitRequested —— AppKit 的 terminate 会直接到
@@ -1865,6 +1894,8 @@ pub fn run() {
         // WM_QUERYENDSESSION 里（vpn/shutdown.rs），不在这里重复。
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Exit = event {
+            // 关机 / 注销不走 ExitRequested，这条路径也要释放电源断言
+            let _ = cleaner::sleep::stop();
             vpn::shutdown::before_exit(app_handle);
         }
 

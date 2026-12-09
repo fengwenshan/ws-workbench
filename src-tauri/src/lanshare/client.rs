@@ -688,7 +688,7 @@ mod tests {
                 let (status, payload) = match head.path.as_str() {
                     "/api/lanshare/v1/info" => (
                         200,
-                        r#"{"alias":"mock-peer","fingerprint":"mock-fp","port":53317,"version":1}"#
+                        r#"{"alias":"mock-peer","fingerprint":"mock-fp","port":53417,"version":1}"#
                             .to_string(),
                     ),
                     "/api/lanshare/v1/prepare-upload" => {
@@ -882,7 +882,7 @@ mod tests {
         let result = run_send(
             &state.inner,
             None,
-            &peer(53317),
+            &peer(53417),
             &["/definitely/not/here.txt".to_string()],
             "transfer-4",
             &[],

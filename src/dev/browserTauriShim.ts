@@ -59,8 +59,8 @@ function fixtures() {
       vpn_profiles: [
         {
           id: 'vpn-preview',
-          name: '公司内网',
-          server: 'vpn.example.com:443',
+          name: 'OA VPN',
+          server: 'vpn.risencn.com:1218',
           username: 'you',
           password: '',
           password_encrypted: true,
@@ -102,7 +102,7 @@ function fixtures() {
       running: true,
       alias: 'fengwenshandeMacBook-Pro.local',
       fingerprint: 'EA:80:73:3B:CB:AE',
-      port: 53317,
+      port: 53417,
       download_dir: '/Users/you/Downloads',
       download_dir_custom: false,
       local_addresses: ['192.168.1.110'],
@@ -111,7 +111,7 @@ function fixtures() {
           fingerprint: PEER_ID,
           alias: '预览设备',
           ip: '192.168.1.120',
-          port: 53317,
+          port: 53417,
           device_type: 'windows',
           addresses: ['192.168.1.120'],
           last_seen_ms: now - 60_000,
@@ -163,6 +163,41 @@ export function installBrowserTauriShim(): void {
   const data = fixtures()
   let nextId = 1
 
+  // 「设置 → 资源」预览：安装后点一下轮询就变成已加载，方便看完整流程
+  let extensionInstalled = false
+  let extensionLoaded = false
+  let extensionPolls = 0
+  const extensionPath =
+    '/Users/you/Library/Application Support/com.ws.workbench/browser-extensions/risen-oa-chrome'
+  const chromeResource = () => ({
+    id: 'risen-oa-chrome',
+    name: 'Risen OA 浏览器插件',
+    kind: 'chrome-extension',
+    description: '用于 Risen OA，在浏览器扩展页加载后生效',
+    available: true,
+    installed: extensionInstalled,
+    installed_version: extensionInstalled ? '0.0.1' : null,
+    latest_version: '0.0.1',
+    update_available: false,
+    error: null,
+    note: null,
+    install_path: extensionPath,
+    icon: null,
+    loaded_in: extensionLoaded ? ['chrome'] : [],
+  })
+  const browsers = [
+    { id: 'chrome', name: 'Google Chrome', icon: null, supports_extensions: true, extension_url: 'chrome://extensions' },
+    { id: '360se', name: '360安全浏览器', icon: null, supports_extensions: true, extension_url: 'se://extensions/' },
+  ]
+  let oaAccounts = [
+    {
+      id: 'oa-preview',
+      username: 'preview-user',
+      label: '',
+      last_login_at: null,
+    },
+  ]
+
   const handlers: Record<string, () => unknown> = {
     get_config: () => data.config,
     app_name: () => 'ws-workbench',
@@ -200,6 +235,66 @@ export function installBrowserTauriShim(): void {
     clipboard_stats: () => ({ items: 0, images: 0, bytes: 0 }),
     list_open_with_apps: () => [],
     refresh_open_with_apps: () => [],
+    list_browsers: () => browsers,
+    oa_accounts: () => oaAccounts,
+    oa_account_save: () => oaAccounts,
+    oa_account_delete: () => {
+      oaAccounts = []
+      return oaAccounts
+    },
+    oa_login: () => ({
+      browser: browsers[0],
+      opened: true,
+      open_error: null,
+      mode: 'cookies',
+      synced: true,
+      sync_error: null,
+    }),
+    resource_list: () => [
+      {
+        id: 'dsh-open-workspace',
+        name: 'DeepSeek 工作区插件',
+        kind: 'dsh-plugin',
+        description: '让「打开方式 → DeepSeek」把当前目录作为工作区打开（本地小插件，离线运行）',
+        available: true,
+        installed: false,
+        installed_version: null,
+        latest_version: '0.2.0',
+        update_available: false,
+        error: null,
+        note: null,
+        install_path: null,
+        icon: null,
+        loaded_in: [],
+      },
+      chromeResource(),
+    ],
+    browser_extension_install: () => {
+      extensionInstalled = true
+      extensionLoaded = false
+      extensionPolls = 0
+      return {
+        browser: browsers[0],
+        install_path: extensionPath,
+        opened: true,
+        open_error: null,
+        status: chromeResource(),
+      }
+    },
+    browser_extension_update: () => chromeResource(),
+    browser_extension_status: () => chromeResource(),
+    browser_extension_loaded: () => {
+      extensionPolls += 1
+      if (extensionPolls >= 2) extensionLoaded = true
+      return extensionLoaded
+    },
+    open_browser_extensions: () => null,
+    open_dir: () => '',
+    resource_uninstall: () => {
+      extensionInstalled = false
+      extensionLoaded = false
+      return chromeResource()
+    },
     vpn_detect_connectors: () => [
       {
         kind: 'openconnect',

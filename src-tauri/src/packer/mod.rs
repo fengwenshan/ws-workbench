@@ -183,7 +183,7 @@ fn read_u16(bytes: &[u8], at: usize) -> usize {
 // 缺标志位时它会按 CP437 转码，中文就成乱码（macOS 自带 unzip 是 Apple 定制版，
 // 对缺标志位的名字原样落盘，所以在 macOS 上复现不出来）。
 
-/// 打包项目：提取文件到输出目录（执行"开始打包"）
+/// 打包项目：提取文件到输出目录（执行「打包」）
 pub fn pack_project(
     app: &AppHandle,
     project: &ProjectConfig,
@@ -192,7 +192,7 @@ pub fn pack_project(
     pack_project_inner(Some(app), project, default_exclude)
 }
 
-/// "开始打包"的核心逻辑：遍历源目录 → 过滤排除规则 → 清空输出目录 → 复制文件
+/// 「打包」的核心逻辑：遍历源目录 → 过滤排除规则 → 清空输出目录 → 复制文件
 fn pack_project_inner(
     app: Option<&AppHandle>,
     project: &ProjectConfig,
@@ -240,6 +240,8 @@ fn pack_project_inner(
             skipped_files: 0,
             elapsed_ms: start.elapsed().as_millis() as u64,
             errors: vec!["未找到可复制的文件".to_string()],
+            output_path: output_path.to_string_lossy().to_string(),
+            notify: None,
         });
     }
 
@@ -269,6 +271,8 @@ fn pack_project_inner(
         skipped_files: skipped,
         elapsed_ms: start.elapsed().as_millis() as u64,
         errors,
+        output_path: output_path.to_string_lossy().to_string(),
+        notify: None,
     };
 
     emit_progress(app, PackProgress {
@@ -346,6 +350,8 @@ fn pack_to_zip_inner(
             skipped_files: 0,
             elapsed_ms: start.elapsed().as_millis() as u64,
             errors: vec!["未找到可打包的文件".to_string()],
+            output_path: zip_path.to_string_lossy().to_string(),
+            notify: None,
         });
     }
 
@@ -442,6 +448,8 @@ fn pack_to_zip_inner(
         skipped_files: skipped,
         elapsed_ms: start.elapsed().as_millis() as u64,
         errors,
+        output_path: zip_path.to_string_lossy().to_string(),
+        notify: None,
     })
 }
 
@@ -1064,6 +1072,11 @@ mod tests {
             pack_exclude: None,
             pack_skip_spaced_dirs: true,
             pack_skip_spaced_files: true,
+            pack_as_zip: true,
+            pack_reveal_output: true,
+            dingtalk_chat_id: None,
+            dingtalk_chat_name: None,
+            dingtalk_ai_tag: true,
         }
     }
 
@@ -1244,7 +1257,7 @@ mod tests {
         }
     }
 
-    /// "开始打包"仍然落地到输出目录
+    /// 「打包」仍然落地到输出目录
     #[test]
     fn pack_project_extracts_to_output_dir() {
         let src = tempfile::tempdir().unwrap();
@@ -1260,6 +1273,11 @@ mod tests {
         assert!(output_dir.join("a.html").exists());
         assert!(output_dir.join("sub/b.js").exists());
         assert_eq!(result.copied_files, 2);
+        assert_eq!(
+            result.output_path,
+            output_dir.to_string_lossy().to_string(),
+            "普通打包的产物路径应是输出目录"
+        );
     }
 
     /// 输出目录位于源目录内部时，不应把它自己（含旧内容）扫进包里
@@ -1276,7 +1294,13 @@ mod tests {
         let result = pack_to_zip_inner(None, &project, &[]).unwrap();
         assert!(result.success, "{:?}", result.errors);
 
-        let entries = zip_entries(&output_dir.with_extension("zip"));
+        let zip_path = output_dir.with_extension("zip");
+        assert_eq!(
+            result.output_path,
+            zip_path.to_string_lossy().to_string(),
+            "ZIP 打包的产物路径应是 zip 文件"
+        );
+        let entries = zip_entries(&zip_path);
         assert!(
             entries.contains(&"dist/a.html".to_string()),
             "条目: {:?}",

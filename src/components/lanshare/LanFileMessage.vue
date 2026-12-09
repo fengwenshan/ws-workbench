@@ -1,21 +1,22 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { message as antMessage } from 'ant-design-vue'
-import {
-  openLanShareFileDir,
-  type ChatMessage,
-  type SendProgress,
-} from '@/api/lanshare'
-import { openFile } from '@/api/system'
+import { type ChatMessage, type SendProgress } from '@/api/lanshare'
+import { openFile, revealPath, fileExists } from '@/api/system'
 import { formatBytes } from '@/components/cleaner/format'
+import ImageViewer from '@/components/common/ImageViewer.vue'
+import { loadLanShareImagePreview } from './imagePreviewCache'
 
 /**
- * 聊天里的文件消息卡片（设计 §2.2，钉钉观感）。
+ * 聊天里的文件消息（设计 §2.2）。
  *
- * 头部是大图标 + 文件名 + 大小；底部分隔线左边是状态（发送中 / 已发送 / 已保存 /
- * 发送失败 / 已删除），右边是胶囊按钮（打开 / 打开文件夹 / 重试）。
- * 局域网直传没有服务器，所以这里没有「查收 / 下载」这类云端语义：
- * 文件要么还在传（发送中），要么已经落盘（已发送 / 已保存）。
+ * 两种展示，按「本机还有没有这个文件」分流：
+ * - 图片且本机还有原图 → 微信式纯图气泡（不套卡片、不显示文件名大小），点开全窗口大图；
+ * - 其余情况 → 文件卡：图标 + 文件名 + 大小，分隔线下方左侧状态、右侧胶囊按钮。
+ *
+ * 文件不在本机时（删除附件 / 手动删了）状态写「已删除」，只留「打开文件夹」——
+ * 后端 `reveal_path` 定位不到文件会退到最近存在的上级目录，所以这条仍有意义。
+ * 局域网直传没有服务器，所以没有「查收 / 下载」这类云端语义。
  *
  * 进度用 `transfer_id + file_index` 从父组件的 map 里取，
  * 消息状态（sending / sent / failed / received）仍以落库消息为准。
@@ -28,6 +29,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   retry: [message: ChatMessage]
+  /** 已经发过的文件再发一次：父组件直接用本机路径走 send_files */
+  resend: [message: ChatMessage]
 }>()
 
 function errText(err: unknown): string {
@@ -40,12 +43,89 @@ const isSending = computed(
   () => props.message.direction === 'out' && props.message.status === 'sending',
 )
 const isFailed = computed(() => props.message.status === 'failed')
-/** 本机收到的文件被「删除附件」清掉：文件卡只显示「已删除」，不给任何打开动作 */
+/** 本机收到的文件被「删除附件」清掉：文件卡只显示「已删除」 */
 const isDeleted = computed(() => props.message.status === 'deleted')
-/** 已落盘的文件才给打开动作：发出成功的是本机源文件，接收成功的是保存结果 */
 const hasPath = computed(() => !!props.message.file_path)
-const canOpen = computed(
-  () => hasPath.value && (props.message.status === 'sent' || props.message.status === 'received'),
+/** 已落盘（发出成功 / 接收成功）：文件本来该在本机，要查一次真实存在性 */
+const shouldBeOnDisk = computed(
+  () => props.message.status === 'sent' || props.message.status === 'received',
+)
+
+/** 本机文件状态：checking 还没查出来 / present 在 / missing 已经没了 */
+type LocalPresence = 'checking' | 'present' | 'missing'
+const localPresence = ref<LocalPresence>('checking')
+const previewSrc = ref<string | null>(null)
+const viewerOpen = ref(false)
+
+/** 图片扩展名白名单：后端预览命令也只认这几类，认不出就当普通文件 */
+const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i
+const isImage = computed(() => IMAGE_FILE_RE.test(props.message.file_name || ''))
+
+/**
+ * 查一次本机文件还在不在（消息落盘 / 路径变了才重查）。
+ * 图片顺手把预览读出来：读到了就说明文件在，省一次 stat；
+ * 读不到再补一次存在性判断——超过 20MB 的图只是不预览，文件本身还在。
+ */
+let presenceSeq = 0
+watch(
+  () => (hasPath.value && shouldBeOnDisk.value ? props.message.file_path : ''),
+  async (path) => {
+    const seq = ++presenceSeq
+    previewSrc.value = null
+    viewerOpen.value = false
+    if (!path) {
+      localPresence.value = 'missing'
+      return
+    }
+    localPresence.value = 'checking'
+    if (isImage.value) {
+      const url = await loadLanShareImagePreview(path)
+      if (seq !== presenceSeq) return
+      previewSrc.value = url
+      if (url) {
+        localPresence.value = 'present'
+        return
+      }
+    }
+    const exists = await fileExists(path).catch(() => false)
+    if (seq !== presenceSeq) return
+    localPresence.value = exists ? 'present' : 'missing'
+  },
+  { immediate: true },
+)
+
+/**
+ * 本机已经没有这个文件了：
+ * 删除附件写的是 status=deleted；手动删掉文件时 status 仍是 sent / received，
+ * 靠上面的存在性检查兜住，两种情况都按「已删除」展示。
+ */
+const fileGone = computed(
+  () =>
+    hasPath.value &&
+    (isDeleted.value || (shouldBeOnDisk.value && localPresence.value === 'missing')),
+)
+/** 打开文件：只有文件真的还在才给，避免点了弹「文件不存在」 */
+const canOpen = computed(() => hasPath.value && shouldBeOnDisk.value && !fileGone.value)
+/** 打开文件夹：文件没了也保留（退到上级目录），所以和 canOpen 分开判断 */
+const canReveal = computed(() => hasPath.value && (canOpen.value || fileGone.value))
+/** 已发送且本机源文件还在：直接再发一份，不用重新选文件 */
+const canResend = computed(
+  () =>
+    props.message.direction === 'out' &&
+    props.message.status === 'sent' &&
+    localPresence.value === 'present',
+)
+/** 图片纯气泡：本机有原图且预览读出来了 */
+const showImageBubble = computed(
+  () => isImage.value && !fileGone.value && !!previewSrc.value,
+)
+/** 还没查完：先占个位，避免先闪一下文件卡再变成图片 */
+const showImageSkeleton = computed(
+  () =>
+    isImage.value &&
+    hasPath.value &&
+    shouldBeOnDisk.value &&
+    localPresence.value === 'checking',
 )
 
 const percent = computed(() => {
@@ -56,6 +136,7 @@ const percent = computed(() => {
 })
 
 const stateText = computed(() => {
+  if (fileGone.value) return '已删除'
   switch (props.message.status) {
     case 'deleted':
       return '已删除'
@@ -82,11 +163,16 @@ async function openFileAction() {
   }
 }
 
+/**
+ * 「打开文件夹」= 在文件管理器里定位并选中这个文件（不是只打开目录），
+ * 和打包产物的「在 Finder / 资源管理器中显示」共用后端 `reveal_path` 一份实现。
+ * 文件已被删除时后端退到最近存在的上级目录打开。
+ */
 async function openFolderAction() {
   const path = props.message.file_path
   if (!path) return
   try {
-    await openLanShareFileDir(path)
+    await revealPath(path)
   } catch (err) {
     antMessage.error(`打开文件夹失败：${errText(err)}`)
   }
@@ -94,7 +180,23 @@ async function openFolderAction() {
 </script>
 
 <template>
-  <div class="file-card" :class="{ 'is-failed': isFailed, 'is-deleted': isDeleted }">
+  <!-- 图片且本机还有原图：微信式纯图气泡，点开大图 -->
+  <button
+    v-if="showImageBubble"
+    class="image-bubble"
+    type="button"
+    :title="`查看大图：${message.file_name || '图片'}`"
+    @click="viewerOpen = true"
+  >
+    <img
+      :src="previewSrc || ''"
+      :alt="message.file_name || '图片预览'"
+      @error="previewSrc = null"
+    />
+  </button>
+  <div v-else-if="showImageSkeleton" class="image-bubble is-loading" aria-hidden="true"></div>
+
+  <div v-else class="file-card" :class="{ 'is-failed': isFailed, 'is-deleted': fileGone }">
     <div class="file-card-main">
       <span class="file-icon">
         <!-- 蓝色文档图标（大号） -->
@@ -129,7 +231,7 @@ async function openFolderAction() {
       <div class="file-state">
         <span
           class="state-text"
-          :class="{ 'is-primary': isSending, 'is-danger': isFailed, 'is-muted': isDeleted }"
+          :class="{ 'is-primary': isSending, 'is-danger': isFailed, 'is-muted': fileGone }"
         >
           {{ stateText }}
         </span>
@@ -142,10 +244,21 @@ async function openFolderAction() {
         </span>
       </div>
       <div class="file-actions">
-        <template v-if="canOpen">
-          <button class="pill-btn" type="button" @click="openFileAction">打开</button>
-          <button class="pill-btn" type="button" @click="openFolderAction">打开文件夹</button>
-        </template>
+        <button v-if="canOpen" class="pill-btn" type="button" @click="openFileAction">打开</button>
+        <!-- 文件已不在本机时只剩这一项：定位不到就退到上级目录 -->
+        <button v-if="canReveal" class="pill-btn" type="button" @click="openFolderAction">
+          打开文件夹
+        </button>
+        <!-- 已发送 + 本机源文件还在：直接再发一份，不用重新选文件 -->
+        <button
+          v-if="canResend"
+          class="pill-btn"
+          type="button"
+          title="用本机文件再发一次"
+          @click="emit('resend', message)"
+        >
+          重发
+        </button>
         <!-- 接收失败没有可重试的本地源文件；只有 out 失败才给重试 -->
         <button
           v-if="isFailed && message.direction === 'out'"
@@ -159,6 +272,14 @@ async function openFolderAction() {
       </div>
     </div>
   </div>
+
+  <!-- 大图预览:通用查看器(缩放/旋转/复制/下载),Esc / 遮罩 / × 关闭;
+       LanShare 没有全局日志出口,失败只在 toast 里提示 -->
+  <ImageViewer
+    v-model:open="viewerOpen"
+    :images="previewSrc ? [previewSrc] : []"
+    :title="message.file_name || '图片预览'"
+  />
 </template>
 
 <style scoped>
@@ -181,6 +302,33 @@ async function openFolderAction() {
 .file-card.is-deleted .file-icon {
   background: var(--bg-tag);
   color: var(--text-muted);
+}
+
+/* 图片消息：微信式纯图气泡，不套卡片外壳；长截图压高度，宽图压宽度 */
+.image-bubble {
+  display: block;
+  max-width: min(280px, 100%);
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  overflow: hidden;
+  line-height: 0;
+  cursor: zoom-in;
+}
+.image-bubble img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 360px;
+  border-radius: var(--radius-md);
+}
+/* 存在性还没查完：占位块，避免先闪一下文件卡再变成图片 */
+.image-bubble.is-loading {
+  width: 160px;
+  height: 110px;
+  cursor: default;
 }
 
 .file-card-main {

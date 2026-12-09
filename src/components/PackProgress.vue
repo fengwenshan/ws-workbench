@@ -45,7 +45,7 @@ let hideTimer: ReturnType<typeof setTimeout> | null = null
 
 watch(() => props.packing, (isPacking, wasPacking) => {
   if (isPacking) {
-    // 开始打包，立即显示
+    // 打包开始，立即显示
     if (hideTimer) {
       clearTimeout(hideTimer)
       hideTimer = null

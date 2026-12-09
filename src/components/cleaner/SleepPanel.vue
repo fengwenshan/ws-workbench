@@ -460,6 +460,10 @@ async function handleStop(): Promise<void> {
           </button>
         </div>
       </div>
+
+      <p class="foot-note">
+        保持唤醒只在应用运行期间有效：退出应用（含更新后自动重启）会一并停止，系统照常进入睡眠。
+      </p>
     </section>
 
     <!-- 自动保持规则 -->
@@ -668,6 +672,13 @@ async function handleStop(): Promise<void> {
   background: rgba(245, 158, 11, 0.08);
   color: var(--warning);
   font-size: 12px;
+}
+
+.foot-note {
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
 }
 
 .error-bar {

@@ -1,4 +1,4 @@
-//! 安装包卸载程序使用的路径清单。
+﻿//! 安装包卸载程序使用的路径清单。
 //!
 //! 只写本地路径，不含密钥/配置内容；卸载脚本按行读取，不做 `eval`。
 //! 目的是让卸载程序能准确显示用户自定义的附件目录，而不是猜默认路径。
@@ -150,7 +150,7 @@ fn collect(app: &AppHandle, settings: &AppSettings) -> UninstallInfo {
             push_unique(&mut data_dirs, dir);
         }
     }
-    // cleaner 模块自己的数据目录（popup / sleep 规则等）
+    // cleaner 模块自己的数据目录（sleep 规则等）
     if let Ok(dir) = crate::cleaner::app_data_dir() {
         if is_owned_path(&dir, home.as_deref()) {
             push_unique(&mut data_dirs, dir);

@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { ref, reactive, watch, computed, nextTick, onUnmounted } from 'vue'
-import { Checkbox } from 'ant-design-vue'
-import type { LogLevel, ProjectConfig, ProjectType, VcsInfo } from '@/types'
+import { ref, reactive, watch, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { Checkbox, Select, message } from 'ant-design-vue'
+import type { DingtalkGroup, DingtalkStatus, LogLevel, ProjectConfig, ProjectType, VcsInfo } from '@/types'
 import {
   detectProjectType as detectProjectTypeCommand,
   detectVcs as detectVcsCommand,
 } from '@/api/project'
+import { dingtalkTestSend, getDingtalkStatus, searchDingtalkGroups } from '@/api/dingtalk'
 import { checkDir } from '@/api/system'
 import { pickDirectory } from '@/utils/dialog'
 import { basename, joinPath } from '@/utils/path'
+import { platform } from '@/platform'
 import RulesEditor from '@/components/RulesEditor.vue'
 
 const sourceTextarea = ref<HTMLTextAreaElement | null>(null)
@@ -310,6 +312,136 @@ const skipSpacedFiles = computed({
     debouncedSave()
   },
 })
+/** 点「打包」时生成 ZIP 压缩包；老项目没有字段时默认生成 */
+const packAsZip = computed({
+  get: () => localProject.value?.pack_as_zip ?? true,
+  set: (value: boolean) => {
+    if (!localProject.value) return
+    localProject.value.pack_as_zip = value
+    debouncedSave()
+  },
+})
+/** 打包成功后打开产物所在目录并选中产物；老项目没有字段时默认打开 */
+const revealOutput = computed({
+  get: () => localProject.value?.pack_reveal_output ?? true,
+  set: (value: boolean) => {
+    if (!localProject.value) return
+    localProject.value.pack_reveal_output = value
+    debouncedSave()
+  },
+})
+/** 系统文件管理器的说法不同：Finder / 资源管理器 */
+const revealLabel = computed(() => {
+  if (platform.is_windows) return '打包后在文件资源管理器中显示'
+  if (platform.is_macos) return '打包后在 Finder 中显示'
+  return '打包后在文件管理器中显示'
+})
+
+// ============================ 钉钉通知 ============================
+
+/** 打包结束后把 zip 发到哪个群（openConversationId）；空 = 不发 */
+const dingtalkChatId = computed({
+  get: () => localProject.value?.dingtalk_chat_id ?? '',
+  set: (value: string) => {
+    if (!localProject.value) return
+    localProject.value.dingtalk_chat_id = value === '' ? null : value
+    debouncedSave()
+  },
+})
+
+/** 本机 dws 的安装 / 登录状态。异步状态必须显示，否则发送失败时用户不知道原因 */
+const dingtalkStatus = ref<DingtalkStatus | null>(null)
+const testingNotify = ref(false)
+
+async function refreshDingtalkStatus() {
+  try {
+    dingtalkStatus.value = await getDingtalkStatus()
+  } catch (err) {
+    dingtalkStatus.value = {
+      installed: false,
+      version: null,
+      authenticated: false,
+      message: `检测 dws 失败：${err}`,
+    }
+  }
+}
+
+onMounted(refreshDingtalkStatus)
+
+/** 状态行文案：未安装给安装命令，未登录给登录命令，已登录给版本 */
+const dingtalkStatusText = computed(() => {
+  const status = dingtalkStatus.value
+  if (!status) return '检测中…'
+  if (!status.installed || !status.authenticated) return status.message
+  return status.version ? `dws ${status.version} 已登录` : 'dws 已登录'
+})
+
+const dingtalkStatusBroken = computed(() => {
+  const status = dingtalkStatus.value
+  return !!status && (!status.installed || !status.authenticated)
+})
+
+/** 消息是否带「AI 发送」角标；钉钉默认带，默认勾选 */
+const dingtalkAiTag = computed({
+  get: () => localProject.value?.dingtalk_ai_tag ?? true,
+  set: (value: boolean) => {
+    if (!localProject.value) return
+    localProject.value.dingtalk_ai_tag = value
+    debouncedSave()
+  },
+})
+
+/** 按群名搜索，选中的群回填 ID 与群名 */
+const groupQuery = ref('')
+const searchingGroups = ref(false)
+const groupOptions = ref<{ label: string; value: string }[]>([])
+
+async function searchGroups() {
+  const query = groupQuery.value.trim()
+  if (!query) {
+    message.warning('请先输入群名关键词')
+    return
+  }
+  searchingGroups.value = true
+  try {
+    const groups: DingtalkGroup[] = await searchDingtalkGroups(query)
+    groupOptions.value = groups.map((group) => ({ label: group.name, value: group.id }))
+    if (!groups.length) message.info('没有搜到匹配的群')
+  } catch (err) {
+    message.error(`搜索群失败：${err}`)
+  } finally {
+    searchingGroups.value = false
+    await refreshDingtalkStatus()
+  }
+}
+
+function selectGroup(value: unknown) {
+  const id = String(value ?? '')
+  const picked = groupOptions.value.find((option) => option.value === id)
+  if (!localProject.value || !picked) return
+  localProject.value.dingtalk_chat_id = picked.value
+  localProject.value.dingtalk_chat_name = picked.label
+  debouncedSave()
+}
+
+/** 发一条测试消息：验证群 ID 与登录态，不用真打一次包 */
+async function sendTestNotification() {
+  const chatId = dingtalkChatId.value.trim()
+  if (!chatId) {
+    message.warning('请先填写群 ID')
+    return
+  }
+  testingNotify.value = true
+  try {
+    await dingtalkTestSend(chatId)
+    message.success('测试消息已发送，请到群里确认')
+  } catch (err) {
+    message.error(`钉钉发送失败：${err}`)
+  } finally {
+    testingNotify.value = false
+    await refreshDingtalkStatus()
+  }
+}
 
 /** 恢复默认 = 取消项目自己的规则，重新继承全局默认 */
 function resetPackRules() {
@@ -327,6 +459,11 @@ function saveProjectNow() {
     pack_exclude: localProject.value.pack_exclude ?? null,
     pack_skip_spaced_dirs: localProject.value.pack_skip_spaced_dirs ?? true,
     pack_skip_spaced_files: localProject.value.pack_skip_spaced_files ?? true,
+    pack_as_zip: localProject.value.pack_as_zip ?? true,
+    pack_reveal_output: localProject.value.pack_reveal_output ?? true,
+    dingtalk_chat_id: localProject.value.dingtalk_chat_id ?? null,
+    dingtalk_chat_name: localProject.value.dingtalk_chat_name ?? null,
+    dingtalk_ai_tag: localProject.value.dingtalk_ai_tag ?? true,
   })
 }
 
@@ -372,11 +509,7 @@ async function selectOutputDir() {
 }
 
 function packFiles() {
-  if (selectedProject.value) emit('pack', selectedProject.value!, false)
-}
-
-function packZip() {
-  if (selectedProject.value) emit('pack', selectedProject.value!, true)
+  if (selectedProject.value) emit('pack', selectedProject.value!, packAsZip.value)
 }
 
 // 暴露头部操作区所需的状态与方法，供父组件在 Tabs 右侧渲染
@@ -394,7 +527,6 @@ const headerState = reactive({
 defineExpose({
   headerState,
   refreshProjectType,
-  packZip,
   packFiles,
 })
 </script>
@@ -482,9 +614,66 @@ defineExpose({
           v-model="packRules"
           placeholder="输入 .gitignore 规则后回车，如 *.md、.*、node_modules/、!README.md"
         />
-        <div class="pack-spaces">
+        <div class="pack-options">
           <Checkbox v-model:checked="skipSpacedDirs">文件夹含空格始终跳过</Checkbox>
           <Checkbox v-model:checked="skipSpacedFiles">文件含空格始终跳过</Checkbox>
+          <Checkbox v-model:checked="packAsZip">打包 ZIP 压缩包</Checkbox>
+          <Checkbox v-model:checked="revealOutput">{{ revealLabel }}</Checkbox>
+        </div>
+      </div>
+
+      <!-- 钉钉通知：打包 ZIP 结束后把产物文件发到这个群；留空就不发 -->
+      <div v-if="showPackRules" class="form-row dingtalk-notify">
+        <div class="form-row-head">
+          <div class="pack-rules-title">
+            <label>钉钉通知</label>
+          </div>
+          <button
+            class="btn btn-secondary btn-xs"
+            :disabled="testingNotify"
+            @click="sendTestNotification"
+          >
+            {{ testingNotify ? '发送中…' : '发送测试' }}
+          </button>
+        </div>
+        <div class="dingtalk-fields">
+          <div class="dingtalk-search">
+            <input
+              v-model="groupQuery"
+              class="form-input"
+              placeholder="输入群名关键词搜索"
+              @keyup.enter="searchGroups"
+            />
+            <button
+              class="btn btn-secondary btn-xs"
+              :disabled="searchingGroups"
+              @click="searchGroups"
+            >
+              {{ searchingGroups ? '搜索中…' : '搜索' }}
+            </button>
+          </div>
+          <Select
+            v-if="groupOptions.length"
+            :value="dingtalkChatId || undefined"
+            :options="groupOptions"
+            placeholder="选择群"
+            size="middle"
+            class="dingtalk-select"
+            @change="selectGroup"
+          />
+          <input
+            v-model="dingtalkChatId"
+            class="form-input mono"
+            placeholder="群 ID（openConversationId）"
+            title="也可以直接粘贴群 ID；搜索到群后会自动填这里"
+          />
+          <Checkbox v-model:checked="dingtalkAiTag">消息带「AI 发送」角标</Checkbox>
+          <div
+            class="dingtalk-status"
+            :class="{ 'dingtalk-status-error': dingtalkStatusBroken }"
+          >
+            {{ dingtalkStatusText }}
+          </div>
         </div>
       </div>
 
@@ -551,12 +740,38 @@ defineExpose({
   align-items: center;
   gap: 8px;
 }
-.pack-spaces {
+.pack-options {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
   margin-top: 8px;
+}
+/* 钉钉通知：群 ID 和状态行上下排，和打包选项同一档间距 */
+.dingtalk-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dingtalk-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.dingtalk-search .form-input {
+  flex: 1;
+  min-width: 0;
+}
+.dingtalk-select {
+  width: 100%;
+}
+.dingtalk-status {
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.dingtalk-status-error {
+  color: var(--danger-text);
 }
 .form-input {
   width: 100%;

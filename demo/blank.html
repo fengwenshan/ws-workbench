@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>白纸写作</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #fff !important; }
+    /* main.css 的 body 浅灰底对白纸版不生效 */
+    body { background: #fff !important; }
+    #app { height: 100vh; box-sizing: border-box; }
+    /* 纯白版：整个视口就是一张白纸，编辑区居中一行舒适宽度 */
+    .blank-shell {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 96px 0 120px;
+      height: 100vh;
+      box-sizing: border-box;
+      background: #fff;
+    }
+    .blank-shell .note-editor { height: 100%; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/dev/demoBlank.ts"></script>
+</body>
+</html>
+EOF

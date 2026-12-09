@@ -15,6 +15,8 @@ defineProps<{
 }>()
 
 const configRef = ref<InstanceType<typeof ProjectConfigPanel> | null>(null)
+/** 当前页签：配置页要把滚动条放到卡片右边界，标题栏同时保持 20px 对齐 */
+const activeTab = ref<'note' | 'config' | 'upload'>('note')
 
 const emit = defineEmits<{
   update: [id: string, data: Partial<ProjectConfig>]
@@ -30,8 +32,8 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div class="detail-panel">
-    <Tabs class="detail-tabs">
+  <div class="detail-panel" :class="{ 'detail-panel-config': activeTab === 'config' }">
+    <Tabs v-model:active-key="activeTab" class="detail-tabs">
       <template #rightExtra>
         <div v-if="configRef" class="header-actions">
           <span
@@ -50,8 +52,7 @@ const emit = defineEmits<{
             @click="configRef.refreshProjectType()"
           >{{ configRef.headerState.detecting ? '识别中…' : configRef.headerState.typeLabel }}</button>
           <template v-if="configRef.headerState.canPack">
-            <button class="btn btn-secondary" @click="configRef.packZip()">打包 ZIP</button>
-            <button class="btn btn-primary" @click="configRef.packFiles()">开始打包</button>
+            <button class="btn btn-primary" @click="configRef.packFiles()">打包</button>
           </template>
           <!-- 源目录的「打开方式」放在标题栏：打包前先开项目目录，配置页那两行不再各放一个 -->
           <OpenWithButton
@@ -109,6 +110,22 @@ const emit = defineEmits<{
   height: 100%;
   min-height: 0;
   padding: 0 20px;
+}
+/* 配置页把滚动条放到卡片最右边：去掉右内边距让滚动容器贴边，
+   再把 20px 还给内容，表单和标题栏仍对齐其它页签。 */
+.detail-panel-config {
+  padding-right: 0;
+}
+.detail-panel-config :deep(.config-body) {
+  padding-right: 20px;
+}
+.detail-panel-config .detail-tabs :deep(.ant-tabs-extra-content) {
+  margin-right: 20px;
+}
+/* 页签下面那条 1px 基线跟着 nav 铺满后也会贴到卡片边框，
+   配置页把它收回到原来的 20px，只让滚动条贴边。 */
+.detail-panel-config .detail-tabs :deep(.ant-tabs-nav::before) {
+  right: 20px;
 }
 .detail-tabs {
   flex: 1;

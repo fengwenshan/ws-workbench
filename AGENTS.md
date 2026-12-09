@@ -1,4 +1,4 @@
-# 项目规则（ws-workbench）
+﻿# 项目规则（ws-workbench）
 
 本文件是**硬规则**，`README.md` 只做项目简介与上手入口，功能与实现细节在 `docs/`（见 README「文档索引」）。
 规则与文档冲突时，按「安全 > 加密 > 平台隔离 > 本文件 > docs」处理，并在同一次提交里把两边改一致。
@@ -112,7 +112,7 @@
 - 只改一个平台的文件时不应触碰另一个平台文件；改共享层必须同时跑两个平台的测试。
 - 跨平台行为差异写在注释或设计文档里，不要在代码里用「如果是 Windows 再……」打补丁。
 - 已拆完的范本：`cleaner/installer_macos/`、`cleaner/installer_windows/`、`cleaner/running/`、`cleaner/trash_guard/`、`cleaner/sleep/`、`hosts/file/`、`clipboard/`、`storage/`、`crypto/`、`packer/svn_platform/`、`vpn/local_dns/`、`vpn/proxy/`。
-- 存量未拆清单见 [docs/development.md](docs/development.md)「平台代码分离」（`vpn/split/mod.rs`（`windows.rs` 已拆出，macOS 分支还在）、`vpn/route.rs`、`vpn/fulltunnel.rs`、`vpn/elevate.rs`、`vpn/worker.rs`、`vpn/credential.rs`、`vpn/script.rs`、`commands/openwith.rs`、`apps/finder.rs`、`process.rs` / `winps.rs`、`lib.rs` 的窗口/托盘/菜单、`cleaner/popup.rs`）。**下一次修改这些模块时必须按本规范拆分**，禁止在共享文件里继续新增平台分支。
+- 存量未拆清单见 [docs/development.md](docs/development.md)「平台代码分离」（`vpn/split/mod.rs`（`windows.rs` 已拆出，macOS 分支还在）、`vpn/route.rs`、`vpn/fulltunnel.rs`、`vpn/elevate.rs`、`vpn/worker.rs`、`vpn/credential.rs`、`vpn/script.rs`、`apps/finder.rs`、`process.rs` / `winps.rs`、`lib.rs` 的窗口/托盘/菜单）。**下一次修改这些模块时必须按本规范拆分**，禁止在共享文件里继续新增平台分支。
 
 ### 当前平台验证不了的代码：TODO 标记
 
@@ -238,12 +238,21 @@
 - **beta 流程**：功能合到 `beta`；发布顺序固定「先推远程 `beta` → 再本地/各平台构建 → 最后上传 Gitee」。
   每次推到 beta 的代码都必须对应一个可安装的 beta 发行版，不允许「只有代码没有包」；构建失败补发用同一个 `--version`，不能重新分配 N。
   每发完一个正式版，beta 的 base 版本要抬到正式版之上。
+- **更新日志**：beta 发布由 `pnpm release:beta` 按上一个 tag 自动生成 `CHANGELOG.md`，提交并推送 `beta` 后再构建；
+  正式版合并 `main` 前必须在 `beta` 上跑 `pnpm release:notes`，按上一个正式版 tag 到 HEAD 汇总，提交并推送 `beta`。
+  缺正式版日志时 `release.mjs` 直接失败；不要手改已生成段落，也不要把日志提交留到 `main` 上补。
 - beta 包只发 Gitee 同名发行版与 `updates/beta/latest.json`，不发 GitHub、不触发 GitHub 构建。
-- **产物必须齐**：macOS 出两个 dmg（`aarch64` + `x86_64`，更新载荷是 `.app.tar.gz`）；Windows 出 NSIS `.exe`（更新载荷）+ `.msi`（手工安装）。
+- **构建环境必须匹配目标平台，本机只出本平台的包**：macOS 的包在 macOS 上构建，Windows 的包在 Windows 主机构建。
+  代理不可用导致 GitHub 推不上时，等代理恢复再推，不在本机交叉编译顶包。
+  脚本的 `--target` 交叉编译只是应急能力，不是 beta / 正式版的常规流程：交叉编出的 Windows 包
+  没有 MSI、没有安装包签名（beta.16 在 Mac 上 cargo-xwin 交叉编，走了三次弯路）。
+  补平台 / 补发时在对应环境 checkout 同一个提交，用同一个 `--version` 重跑（CI 的 release.yml 就是这个分工）。
+  macOS 不再出 Intel 版：正式通道与 beta 通道都只构建 `aarch64`。
+- **产物必须齐**：macOS 出 `aarch64` 一个 dmg（更新载荷是 `.app.tar.gz`，Intel 版已停建）；Windows 出 NSIS `.exe`（更新载荷）+ `.msi`（手工安装）。
 - MSI 依赖 WiX，**必须在 Windows 主机构建**，不能交叉编译；WiX 不接受预发布版本号，脚本会单独注入纯数字 ProductVersion。
 - 更新签名密钥所有平台共用一把；`TAURI_SIGNING_PRIVATE_KEY` / `_PASSWORD` 走 CI secrets 或 `env.local`，见第 6 节。
 - Gitee 镜像：公开仓库（默认 `feng_wenshan/ws-workbench`），清单分支名必须和客户端端点一致（`GITEE_REPO` / `GITEE_BRANCH` 只能成对改）。
-  正式版镜像三个平台的更新载荷（Windows `setup.exe` + macOS 两个 `.app.tar.gz`）和手工安装包（dmg / msi）：
+  正式版镜像三个平台的更新载荷（Windows `setup.exe` + macOS `.app.tar.gz`）和手工安装包（dmg / msi）：
   GitHub 的 `releases/download` 在国内经常连不上，清单里只要留一条 GitHub 地址，该平台的客户端就会卡在下载更新，
   所以 darwin 两条不许改回 GitHub 地址。beta 通道同样三个平台全传。Gitee 失败不影响 GitHub 发版，清单里该平台保留 GitHub 地址。
 - 清单提交带 `[skip ci]`；两个构建 job 并行写清单靠「快进合并 + 推送被拒撤销重试」，不要改成直接覆盖。
@@ -266,6 +275,7 @@
 - [ ] README / docs / 本文件已同步；引用的文件路径与命名仍然成立
 - [ ] 提交信息符合 `type(scope): 中文描述`
 - [ ] 发版相关：版本号只改 `src-tauri/tauri.conf.json`，tag 与清单交给脚本
+- [ ] 发版相关：beta 已自动写 `CHANGELOG.md`；正式版合并前已跑 `pnpm release:notes` 并提交/推送 `beta`
 - [ ] 高风险路径（提权 / 删除 / 卸载 / 安装包）没有带着未验证 TODO 准备发版
 
 ## 16. 现状缺口（待决，不是规则）

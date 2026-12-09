@@ -4,6 +4,7 @@
  *
  * 用法：
  *   node scripts/release.mjs                 # 构建当前平台 + 发布
+ *   node scripts/release.mjs --notes         # 正式版合并前：按上个正式版 tag 汇总日志并提交到 beta
  *   node scripts/release.mjs --no-publish    # 只构建，产物落在 release/
  *   node scripts/release.mjs --no-publish --no-sign   # 没有签名私钥时：只出一个能装的包，
  *                                            # 不生成 .sig、不写 updates/latest.json（仅本机试装）
@@ -11,8 +12,12 @@
  *   node scripts/release.mjs --target x86_64-apple-darwin     # 在 Apple Silicon 上交叉编 Intel 版
  *   node scripts/release.mjs --target aarch64-apple-darwin    # Apple Silicon 版
  *   node scripts/release.mjs --beta           # beta 通道：只发 Gitee（需要 GITEE_TOKEN）
- *   node scripts/release.mjs --beta --no-publish   # 只构建 beta 包，不发布；
+ *                                            # 发布前自动写 CHANGELOG.md、提交并推送 beta
+ *   node scripts/release.mjs --beta --no-publish   # 只构建 beta 包，不发布、不写日志；
  *                                            # 版本解析仍可能访问 Gitee，完全离线请加 --version
+ *   node scripts/release.mjs --beta --clean   # 这次发布成功就删 release/ 的 dmg、app.tar.gz
+ *                                            # 并删 target 下所有目录（不等本机其它架构）
+ *   node scripts/release.mjs --beta --no-clean     # 发布成功后保留上面这些产物
  *
  * Windows 的安装包（NSIS 的 exe + MSI）必须在 Windows 主机上构建：Tauri 打 MSI
  * 依赖 WiX，跨平台交叉编译拿不到；脚本会自动把 exe 作为更新载荷、MSI 作为
@@ -43,6 +48,12 @@
  * Gitee 上的 updates/beta/latest.json。发布需要 GITEE_TOKEN；加 --no-publish
  * 只跳过发布（不带 --version 时版本解析仍可能访问 Gitee；要完全离线请同时传
  * --version），也不做回滚预检。
+ *
+ * 发布成功后清本地产物：删 release/ 的 dmg、app.tar.gz（含 .sig），删掉
+ * src-tauri/target 下的所有顶层目录（debug / release / 目标三元组目录 / test-tmp）。默认等本机能出的
+ * 平台都发完再清（macOS 是 aarch64 + x86_64 两个架构都传完），`--clean` 本次就清，
+ * `--no-clean` 不清。
+ * 上传失败时脚本直接退出，不会删还没传上去的包。
  */
 // 先加载 env / env.local（GITEE_TOKEN 等），再读下面的环境变量
 import './load-env.mjs'
@@ -65,6 +76,13 @@ import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { request as httpsRequest } from 'node:https'
+import { cleanAfterPublish } from './clean-artifacts.mjs'
+import {
+  CHANGELOG_FILE,
+  buildChangelog,
+  hasChangelogEntry,
+  upsertChangelog,
+} from './changelog.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const TAURI_DIR = join(ROOT, 'src-tauri')
@@ -100,11 +118,20 @@ const GITEE_WEB = process.env.GITEE_WEB_BASE || 'https://gitee.com'
 const GITEE_BRANCH_ENV = process.env.GITEE_BRANCH || ''
 /** beta 通道：构建当前平台 → 写 Gitee beta 清单；完全不碰 GitHub */
 const BETA = process.argv.includes('--beta')
+/** 只写正式版更新日志并提交到 beta，不构建、不发布 */
+const NOTES = process.argv.includes('--notes')
 /**
  * gitee-sync.mjs 的 PLATFORMS 只认这三个更新平台键。beta 构建前先校验，
  * 免得平台键写错还白跑一次完整构建（两个文件的清单要保持一致）。
  */
 const BETA_PLATFORM_KEYS = ['windows-x86_64', 'darwin-aarch64', 'darwin-x86_64']
+/**
+ * beta 发布成功后的本地清理：默认等本机能出的平台都发完再清（见 cleanLocalArtifacts），
+ * `--no-clean` 关掉，`--clean` 不等其它平台、本次发布成功就清。
+ * 只影响 beta 通道；正式通道的产物由 CI 收集，不在本机清。
+ */
+const CLEAN = !process.argv.includes('--no-clean')
+const CLEAN_NOW = process.argv.includes('--clean')
 
 const require = createRequire(import.meta.url)
 /**
@@ -509,26 +536,108 @@ function git(args, opts = {}) {
   return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', ...opts })
 }
 
-/** 生成更新说明：上一个 tag 到当前 HEAD 之间的提交 */
-function buildChangelog(tag) {
-  // 注意区间终点必须用 HEAD：本函数是在发行版创建「之前」调用的，
-  // 此刻 tag 还不存在于本地，写成 ${prev}..${tag} 会因未知版本号而报错。
-  let prev = ''
+function currentBranch() {
+  return git(['rev-parse', '--abbrev-ref', 'HEAD']).trim()
+}
+
+/**
+ * 把 CHANGELOG.md 提交到当前分支。
+ * 调用前必须已经确认过工作区干净，否则会把用户没提交的改动一起带进去。
+ */
+function commitChangelog(version, kind) {
+  git(['add', '--', CHANGELOG_FILE])
+  const staged = git(['diff', '--cached', '--name-only', '--', CHANGELOG_FILE]).trim()
+  if (!staged) return false
+  git([
+    'commit',
+    '-m',
+    `docs(release): 更新 v${version} ${kind}更新日志`,
+    '--',
+    CHANGELOG_FILE,
+  ])
+  return true
+}
+
+function pushChangelogToBeta() {
+  log('推送更新日志到 origin beta …')
   try {
-    const tags = git(['tag', '--sort=-creatordate']).trim().split('\n').filter(Boolean)
-    prev = tags.find((t) => t !== tag) || ''
-  } catch {
-    // 没有 tag 时忽略
+    git(['push', 'origin', 'HEAD:beta'], { stdio: 'inherit' })
+  } catch (err) {
+    fail(
+      `更新日志已提交，但推送 origin beta 失败：${String(err.message).split('\n')[0]}\n` +
+        '解决后手动 git push origin beta；beta 发布请用同一个 --version 重跑，不要重新分配 N。'
+    )
   }
-  const range = prev ? `${prev}..HEAD` : 'HEAD'
-  let lines = ''
-  try {
-    lines = git(['log', '--no-merges', '--pretty=format:* %s (%h)', range]).trim()
-  } catch {
-    lines = git(['log', '--no-merges', '-10', '--pretty=format:* %s (%h)']).trim()
+}
+
+/**
+ * beta 发布前生成并提交日志。
+ *
+ * 必须在构建之前提交：beta 分支的代码和 Gitee 上的包要对应同一个提交，
+ * 而日志又是这个提交的一部分。补另一个平台时（detached HEAD + --version）
+ * 条目已经存在，不重复提交。
+ */
+function prepareBetaChangelog(version) {
+  const branch = currentBranch()
+  if (branch !== 'beta') {
+    // 补平台时是 detached HEAD + --version，必须已经带上第一次发布生成的日志，
+    // 不能在这个提交上再写一版（否则远程 beta 会多出一个只改文档的提交）。
+    if (!hasChangelogEntry(version)) {
+      fail(
+        `当前不在 beta 分支（${branch}），且缺少 v${version} 的更新日志。\n` +
+          '请先在 beta 分支上发布这个 beta（生成并推送日志），再补平台。'
+      )
+    }
+    log(`更新日志已存在: v${version}（补平台不重复提交）`)
+    return
   }
-  const head = prev ? `自 ${prev} 以来的变更：` : '首次发布，包含以下提交：'
-  return `${head}\n\n${lines || '（无提交记录）'}`
+
+  const { changed } = upsertChangelog(version, buildChangelog(`v${version}`))
+  if (!changed) {
+    log(`更新日志已是最新: v${version}`)
+    return
+  }
+  commitChangelog(version, '内测')
+  pushChangelogToBeta()
+  log(`已提交并推送 v${version} 更新日志`)
+}
+
+/** 正式版合并前：在 beta 上按上一个正式版 tag 汇总，提交并推送 */
+function prepareStableChangelog() {
+  if (BETA) fail('--notes 不能和 --beta 同时用：beta 发布时会自动写日志')
+  const branch = currentBranch()
+  if (branch !== 'beta') {
+    fail(`--notes 必须在 beta 分支上执行（当前: ${branch}）`)
+  }
+  if (git(['status', '--porcelain']).trim()) {
+    fail('工作区有未提交改动：先提交，再生成正式版更新日志')
+  }
+
+  const version = readVersion()
+  if (!/^\d+\.\d+\.\d+$/.test(version)) {
+    fail(`正式版版本号必须是 X.Y.Z: ${version}`)
+  }
+
+  const content = buildChangelog(`v${version}`, { stable: true })
+  const { changed } = upsertChangelog(version, content)
+  if (changed) {
+    commitChangelog(version, '正式')
+    pushChangelogToBeta()
+    log(`已提交并推送 v${version} 正式版更新日志`)
+  } else {
+    log(`更新日志已是最新: v${version}`)
+  }
+
+  log('下一步：git switch main && git merge --no-ff beta && git push origin main')
+}
+
+/** 正式版发布前校验日志存在；缺了就不允许继续构建 */
+function assertStableChangelog(version) {
+  if (hasChangelogEntry(version)) return
+  fail(
+    `CHANGELOG.md 缺少 v${version} 的更新日志，不能发正式版。\n` +
+      '先在 beta 上运行 pnpm release:notes，按上一个正式版 tag 汇总、提交并推送，再合并到 main。'
+  )
 }
 
 /** 本次要上传到发行版的附件 */
@@ -668,7 +777,7 @@ async function ensureGithubRelease(tag) {
       body: JSON.stringify({
         tag_name: tag,
         name: tag,
-        body: buildChangelog(tag),
+        body: buildChangelog(tag, { stable: true }),
         // CI 由 push main 触发，显式挂到当前提交：默认分支上并发提交时，
         // 不写这个字段可能把 tag 挂到别的提交。本地发布没有 GITHUB_SHA，退回 BRANCH。
         target_commitish: process.env.GITHUB_SHA || BRANCH,
@@ -736,7 +845,7 @@ function stageManifest(version, platform, entry) {
   const base = readManifestAt(`origin/${BRANCH}`) || { platforms: {} }
   const manifest = {
     version,
-    notes: `ws-workbench v${version}`,
+    notes: buildChangelog(`v${version}`, { stable: true }),
     pub_date: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
     platforms: { ...(base.platforms || {}), [platform.key]: entry },
   }
@@ -1092,6 +1201,27 @@ async function missingBetaPlatforms(currentKey) {
   return BETA_PLATFORM_KEYS.filter((key) => !keys.includes(key))
 }
 
+/**
+ * 发布成功后的本地清理：删 release/ 的 dmg、app.tar.gz，删 target 下的所有顶层目录
+ * （debug、release、aarch64-apple-darwin / x86_64-apple-darwin 这类三元组目录、test-tmp）。
+ *
+ * 默认等「本机能出的平台都发完了」再清：macOS 上先把 Apple Silicon 和 Intel 两个架构
+ * （共两个 dmg + 两个 .app.tar.gz）都传上 Gitee，第二次跑完才统一删；否则清掉 target
+ * 会让下一个架构从头重编一遍。`--clean` 强制本次就清，`--no-clean` 完全不清。
+ * 判断和执行在 scripts/clean-artifacts.mjs，这里只负责传路径和开关。
+ */
+function cleanLocalArtifacts(platform, missing) {
+  cleanAfterPublish({
+    platformKey: platform.key,
+    missing,
+    releaseDir: OUT_DIR,
+    targetDir: join(TAURI_DIR, 'target'),
+    clean: CLEAN,
+    cleanNow: CLEAN_NOW,
+    log,
+  })
+}
+
 /** beta 发布主流程：构建当前平台 → 写本地 beta 清单 → 调 gitee-sync --beta */
 async function releaseBeta() {
   ensureBetaGuards()
@@ -1116,6 +1246,9 @@ async function releaseBeta() {
   // --no-publish 只跳过发布；不带 --version 时解析版本仍会访问 Gitee。
   if (CLI_VERSION && !SKIP_PUBLISH) await assertBetaNotRollback(CLI_VERSION)
 
+  // 先写日志并提交/推送 beta，再构建：保证远程 beta HEAD 与这次构建的提交一致。
+  if (!SKIP_PUBLISH) prepareBetaChangelog(version)
+
   const buildStartedAt = Date.now()
   build()
 
@@ -1139,7 +1272,7 @@ async function releaseBeta() {
   }
   const manifest = {
     version,
-    notes: `ws-workbench ${tag} (beta)`,
+    notes: buildChangelog(tag),
     pub_date: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
     platforms: { [platform.key]: entry },
   }
@@ -1187,17 +1320,25 @@ async function releaseBeta() {
   const missing = await missingBetaPlatforms(platform.key)
   if (missing.length === 0) {
     log('三个平台都已发布，无需补齐')
-    return
+  } else {
+    log(`还缺平台: ${missing.join(', ')}`)
+    log('在对应机器上 checkout 同一个提交，用同一个 --version 再跑一次：')
+    log(`  node scripts/release.mjs --beta --version ${version}`)
+    if (missing.includes('darwin-x86_64')) {
+      log('（macOS 补 Intel 版再加 --target x86_64-apple-darwin）')
+    }
   }
-  log(`还缺平台: ${missing.join(', ')}`)
-  log('在对应机器上 checkout 同一个提交，用同一个 --version 再跑一次：')
-  log(`  node scripts/release.mjs --beta --version ${version}`)
-  if (missing.includes('darwin-x86_64')) {
-    log('（macOS 补 Intel 版再加 --target x86_64-apple-darwin）')
-  }
+
+  // 走到这里说明产物已经传上 Gitee；失败路径会 throw，不会清掉还没上传的包
+  cleanLocalArtifacts(platform, missing)
 }
 
 async function main() {
+  if (NOTES) {
+    prepareStableChangelog()
+    return
+  }
+
   if (BETA) {
     await releaseBeta()
     return
@@ -1211,6 +1352,9 @@ async function main() {
   log(`平台: ${platform.key} (${platform.label})`)
   log(`仓库: ${REPO}  分支: ${BRANCH}`)
   if (TARGET) log(`构建目标: ${TARGET}`)
+
+  // 正式版不能绕过仓库里的更新日志；本地 --no-publish 试构建除外。
+  if (!SKIP_PUBLISH) assertStableChangelog(version)
 
   build()
 
@@ -1247,7 +1391,7 @@ async function main() {
   const platforms = { ...(published?.platforms || {}), [platform.key]: entry }
   const manifest = {
     version,
-    notes: `ws-workbench v${version}`,
+    notes: buildChangelog(`v${version}`, { stable: true }),
     pub_date: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
     platforms,
   }

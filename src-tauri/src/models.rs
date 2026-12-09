@@ -258,6 +258,22 @@ pub struct ProjectConfig {
     /// 打包时跳过文件名含空格的文件（默认跳过；关掉后这类文件也会打包）
     #[serde(default = "default_true")]
     pub pack_skip_spaced_files: bool,
+    /// 点「打包」时是否生成 ZIP 压缩包（默认 true）；关闭后改为复制到输出目录。
+    #[serde(default = "default_true")]
+    pub pack_as_zip: bool,
+    /// 打包成功后打开产物所在目录并选中产物（macOS Finder / Windows 资源管理器）
+    #[serde(default = "default_true")]
+    pub pack_reveal_output: bool,
+    /// 钉钉群的 openConversationId。`None` = 该项目打包完不发消息。
+    /// 通过钉钉 CLI（`dws chat search --query "<群名>"`）查得。
+    #[serde(default)]
+    pub dingtalk_chat_id: Option<String>,
+    /// 群名，仅用于界面展示；发送时只用 `dingtalk_chat_id`。
+    #[serde(default)]
+    pub dingtalk_chat_name: Option<String>,
+    /// 消息带「AI 发送」角标；默认 true（钉钉默认行为），关掉传 `--ai-tag=false`。
+    #[serde(default = "default_true")]
+    pub dingtalk_ai_tag: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +284,19 @@ pub struct PackResult {
     pub skipped_files: u64,
     pub elapsed_ms: u64,
     pub errors: Vec<String>,
+    /// 产物的绝对路径：普通打包是输出目录，ZIP 打包是 zip 文件
+    pub output_path: String,
+    /// 本次打包的钉钉通知结果；没配 webhook 时为 `None`
+    #[serde(default)]
+    pub notify: Option<NotifyOutcome>,
+}
+
+/// 一次群通知的结果，随 [`PackResult`] 回到前端
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotifyOutcome {
+    pub ok: bool,
+    /// 失败原因（已脱敏，不含 webhook / access_token）；成功时是「已发送到钉钉群」
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,7 +368,7 @@ mod default_exclude_tests {
         assert!(!has("_*"), "下划线开头不再默认排除");
     }
 
-    /// 老项目缺空间过滤字段时默认两个都跳过
+    /// 老项目缺空间过滤 / ZIP / 打包后显示字段时默认都为 true
     #[test]
     fn project_space_flags_default_to_true() {
         let project: ProjectConfig = serde_json::from_str(
@@ -348,6 +377,8 @@ mod default_exclude_tests {
         .unwrap();
         assert!(project.pack_skip_spaced_dirs);
         assert!(project.pack_skip_spaced_files);
+        assert!(project.pack_as_zip);
+        assert!(project.pack_reveal_output);
     }
 
     #[test]
