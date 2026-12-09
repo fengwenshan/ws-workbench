@@ -318,10 +318,7 @@ fn user_choice_prog_id(scheme: &str) -> Option<String> {
     (!prog_id.is_empty()).then(|| prog_id.to_string())
 }
 
-/// `HKCR\<ProgId>\shell\open\command` 的命令行里抠出 exe 路径。
-///
-/// 典型值：`"C:\...\chrome.exe" --single-argument %1`、`"C:\...\360se.exe" "%1"`。
-/// 有引号取引号内路径；没有引号时（老式注册表写法）取第一个空白前的片段。
+/// `HKCR\<ProgId>\shell\open\command` 的命令行里抠出 exe 路径，并要求文件真实存在。
 fn prog_id_open_command(prog_id: &str) -> Option<PathBuf> {
     use winreg::enums::HKEY_CLASSES_ROOT;
     use winreg::RegKey;
@@ -330,18 +327,25 @@ fn prog_id_open_command(prog_id: &str) -> Option<PathBuf> {
         .open_subkey(format!(r"{prog_id}\shell\open\command"))
         .ok()?;
     let command: String = key.get_value("").ok()?;
+    exe_from_open_command(&command).filter(|path| path.is_file())
+}
+
+/// 从 `shell\open\command` 的命令行文本里取出 exe 路径（不碰文件系统）。
+///
+/// 典型值：`"C:\...\chrome.exe" --single-argument %1`、`"C:\...\360se.exe" "%1"`。
+/// 有引号取引号内路径；没有引号时（老式注册表写法）取第一个空白前的片段。
+fn exe_from_open_command(command: &str) -> Option<PathBuf> {
     let command = command.trim();
     if command.is_empty() {
         return None;
     }
     let raw = if let Some(rest) = command.strip_prefix('"') {
         let end = rest.find('"')?;
-        &rest[..end]
+        rest[..end].trim()
     } else {
         command.split_whitespace().next()?
     };
-    let path = PathBuf::from(raw);
-    path.is_file().then_some(path)
+    (!raw.is_empty()).then(|| PathBuf::from(raw))
 }
 
 /// 两条路径是否指向同一个 exe：只比文件名（大小写不敏感）。
@@ -620,6 +624,40 @@ mod tests {
             None,
         ));
         assert!(!same_executable(Path::new(r"C:\"), Some(Path::new(r"C:\chrome.exe"))));
+    }
+
+    /// open command 解析：带引号 / 不带引号 / 空值 / 引号未闭合
+    #[test]
+    fn exe_from_open_command_handles_registered_command_shapes() {
+        // Chrome 的写法：引号包住带空格的路径，后面跟参数
+        assert_eq!(
+            exe_from_open_command(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --single-argument %1"#
+            ),
+            Some(PathBuf::from(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+            )),
+        );
+        // 360 安全浏览器：引号路径后直接跟 %1
+        assert_eq!(
+            exe_from_open_command(r#""C:\app\360\360se6\Application\360se.exe" "%1""#),
+            Some(PathBuf::from(r"C:\app\360\360se6\Application\360se.exe")),
+        );
+        // 老式无引号写法：取第一个空白前的片段
+        assert_eq!(
+            exe_from_open_command(r"C:\Tools\browser.exe --single-argument %1"),
+            Some(PathBuf::from(r"C:\Tools\browser.exe")),
+        );
+        // 前后空白要去掉
+        assert_eq!(
+            exe_from_open_command("  \"C:\\Tools\\b.exe\" %1  "),
+            Some(PathBuf::from(r"C:\Tools\b.exe")),
+        );
+        // 空值、引号未闭合、引号内为空都返回 None
+        assert_eq!(exe_from_open_command(""), None);
+        assert_eq!(exe_from_open_command("   "), None);
+        assert_eq!(exe_from_open_command(r#""C:\Tools\b.exe %1"#), None);
+        assert_eq!(exe_from_open_command(r#""  " %1"#), None);
     }
 
     /// 实机自检：UserChoice 里读出的 ProgId 与 open command 指向本机真实存在的 exe
