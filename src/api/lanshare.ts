@@ -76,6 +76,12 @@ export interface LanShareSnapshot {
   download_dir: string
   download_dir_custom: boolean
   local_addresses: string[]
+  /** 选定的发现地址；null = 全部网卡（自动） */
+  discovery_ip: string | null
+  /** 当前可选的发现地址（本机非链路本地 IPv4） */
+  discovery_addresses: string[]
+  /** 当前实际生效的发现地址；选定地址不在本机时为全部候选 */
+  active_discovery_addresses: string[]
   peers: LanPeer[]
   pending_offers: PendingOffer[]
   /** 接收文件前是否需要本机确认（默认 false：直接接收落盘，不产生待接收请求） */
@@ -169,6 +175,11 @@ export function setLanShareAlias(alias: string): Promise<LanShareSnapshot> {
 /** 修改接收目录；传 null 回退默认目录，返回最新快照 */
 export function setLanShareDownloadDir(dir: string | null): Promise<LanShareSnapshot> {
   return invoke<LanShareSnapshot>('lan_share_set_download_dir', { dir })
+}
+
+/** 设置发现广播使用的本机地址；传 null 回退「全部网卡（自动）」，返回最新快照 */
+export function setLanShareDiscoveryIp(ip: string | null): Promise<LanShareSnapshot> {
+  return invoke<LanShareSnapshot>('lan_share_set_discovery_ip', { ip })
 }
 
 /** 接受 / 拒绝一条待接收请求 */

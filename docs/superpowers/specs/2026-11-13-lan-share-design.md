@@ -21,7 +21,7 @@
 
 - 不与官方 LocalSend App 互通（自定义协议，双方都必须是本应用）
 - 不做传输加密 / 密码 / 一次性 PIN（局域网内信任模型，文件名与内容为明文）
-- 不做断点续传、多网卡手动选择、IPv6
+- 不做断点续传、IPv6（多网卡手动选择后来补上了，见 `2026-12-29-lanshare-discovery-address-design.md`）
 
 ## 2. 交互设计
 
@@ -65,11 +65,12 @@
 }
 ```
 
-- `addresses` 是本机全部 IPv4（第一项是发出这条 announce 的网卡地址）；旧版本没有这个字段，按空数组处理
+- `addresses` 默认是本机全部 IPv4（第一项是发出这条 announce 的网卡地址）；设置页选定「广播地址」后只带该地址（见 `2026-12-29-lanshare-discovery-address-design.md`）；旧版本没有这个字段，按空数组处理
 - 收到后候选地址 = [报文源 IP] + `addresses`（去重）；**不能**直接拿源 IP 当对端地址
 - 候选地址逐个探测（TCP connect，800 ms/个），第一个通的写回 peer 表并显示在面板上；发送前再用 `/info` 确认一次，失败自动换下一个候选
 - 组播只有一个方向通（VPN 抢路由、防火墙只挡一个方向）时：收到新设备即用单播回一份 announce 给它探测成功的地址，并且每 3 秒对已知设备各单播一份心跳，保证双方 `last_seen` 都能续上
 - announce 的发送 socket 按网卡各建一个并显式 `IP_MULTICAST_IF`：Windows 发组播是按路由表选出口的，只绑源地址会被 VPN 的 `224.0.0.0/4` 路由抢走
+- 默认「全部网卡（自动）」并保留一个默认出口兜底 socket；在设置页选定某个本机地址后，组播收发与子网扫描都只走该地址，不再保留默认出口兜底（见 `2026-12-29-lanshare-discovery-address-design.md`）
 - `fingerprint` 相同的报文视为自己，忽略
 
 ### 3.2 传输（HTTP over TCP，明文）

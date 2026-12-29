@@ -85,7 +85,12 @@ fn run(inner: InnerRef, http_port: u16, stop: Arc<AtomicBool>, changed: Arc<Atom
             .unwrap_or(true);
         if due {
             last_scan = Some(Instant::now());
-            let targets = scan_targets(http_port);
+            // 与发现线程同一套规则：设置里指定了网卡就只扫该地址所在 /24，
+            // 否则扫全部候选地址的 /24。候选在锁外枚举（Windows 上要起进程）。
+            let candidates = super::discovery_ipv4_addresses();
+            let selected = lock_inner(&inner).settings.discovery_ip.clone();
+            let addresses = super::effective_discovery_addresses(selected.as_deref(), &candidates);
+            let targets = scan_targets(&addresses);
             let found = probe_concurrently(&targets, http_port, &stop);
             // 注入 peer 表放回单线程做，避免扫描线程之间抢业务锁
             let mut injected = 0usize;
@@ -104,15 +109,14 @@ fn run(inner: InnerRef, http_port: u16, stop: Arc<AtomicBool>, changed: Arc<Atom
     }
 }
 
-/// 候选地址：本机每个非链路本地 IPv4 所在网段的全部主机地址。
+/// 候选地址：给定本机 IPv4 所在网段的全部主机地址。
 ///
 /// 只按 /24 扫：局域网发现几乎都是 /24，扫更大会把扫描量放大到上千，
 /// 违背「兜底」的定位；/24 之外的设备组播本来就覆盖不到，不该指望扫描。
 /// 去掉网络号（末位 0）与广播（末位 255）以及本机自己的地址。
-fn scan_targets(http_port: u16) -> Vec<Ipv4Addr> {
-    let _ = http_port; // 保留参数对称性：将来若改按端口分段可复用
+fn scan_targets(addresses: &[String]) -> Vec<Ipv4Addr> {
     let mut targets: Vec<Ipv4Addr> = Vec::new();
-    for ip in super::discovery_ipv4_addresses() {
+    for ip in addresses {
         let Ok(v4) = ip.parse::<Ipv4Addr>() else {
             continue;
         };
@@ -308,7 +312,8 @@ mod tests {
     #[ignore = "需要真实局域网，手工冒烟用"]
     fn real_lan_scan() {
         let started = Instant::now();
-        let targets = scan_targets(super::super::DISCOVERY_PORT);
+        let addresses = super::super::discovery_ipv4_addresses();
+        let targets = scan_targets(&addresses);
         println!("候选地址 {} 个，用时 {:?}", targets.len(), started.elapsed());
         let stop = Arc::new(AtomicBool::new(false));
         let found = probe_concurrently(&targets, super::super::DISCOVERY_PORT, &stop);
@@ -338,6 +343,20 @@ mod tests {
         assert!(targets.contains(&Ipv4Addr::new(192, 168, 1, 1)));
         assert!(targets.contains(&Ipv4Addr::new(192, 168, 1, 254)));
         assert!(!targets.contains(&Ipv4Addr::new(192, 168, 1, 0)));
+    }
+
+    /// 指定网卡后只扫该地址所在 /24，不会再带上其它网卡（例如 VPN）的网段。
+    #[test]
+    fn scan_targets_follow_given_addresses_only() {
+        let targets = scan_targets(&["192.168.3.2".to_string()]);
+        assert_eq!(targets.len(), 253);
+        assert!(!targets.contains(&Ipv4Addr::new(192, 168, 3, 2)));
+        assert!(targets
+            .iter()
+            .all(|ip| ip.octets()[..3] == [192, 168, 3]));
+        assert!(!targets
+            .iter()
+            .any(|ip| ip.octets()[..3] == [192, 168, 136]));
     }
 
     #[test]

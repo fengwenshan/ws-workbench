@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { message } from 'ant-design-vue'
-import { setLanShareDownloadDir, type LanShareSnapshot } from '@/api/lanshare'
+import { Select, message } from 'ant-design-vue'
+import {
+  setLanShareDiscoveryIp,
+  setLanShareDownloadDir,
+  type LanShareSnapshot,
+} from '@/api/lanshare'
 import { openDir } from '@/api/system'
 import { pickDirectory } from '@/utils/dialog'
 import LanAliasEditor from './LanAliasEditor.vue'
@@ -25,8 +29,35 @@ const emit = defineEmits<{
 }>()
 
 const savingDir = ref(false)
+const savingDiscovery = ref(false)
 
 const localAddresses = computed(() => (props.snapshot?.local_addresses ?? []).join(' · '))
+/** 下拉里的「全部网卡（自动）」用空串表示，保存时再转成 null */
+const AUTO_DISCOVERY = ''
+const discoveryValue = computed(() => props.snapshot?.discovery_ip ?? AUTO_DISCOVERY)
+const discoveryOptions = computed(() => {
+  const options: { value: string; label: string }[] = [
+    { value: AUTO_DISCOVERY, label: '全部网卡（自动）' },
+  ]
+  for (const ip of props.snapshot?.discovery_addresses ?? []) {
+    options.push({ value: ip, label: ip })
+  }
+  const selected = props.snapshot?.discovery_ip ?? ''
+  // 选定的地址已经不在本机：照样显示出来，由右侧的生效地址说明已回退
+  if (selected && !options.some((item) => item.value === selected)) {
+    options.push({ value: selected, label: `${selected}（当前不可用）` })
+  }
+  return options
+})
+const activeDiscoveryAddresses = computed(() =>
+  (props.snapshot?.active_discovery_addresses ?? []).join(' · '),
+)
+const discoveryFallback = computed(() => {
+  const snapshot = props.snapshot
+  if (!snapshot) return true
+  if (!snapshot.discovery_ip) return true
+  return !snapshot.discovery_addresses.includes(snapshot.discovery_ip)
+})
 /** 身份是主网卡 MAC 时完整显示；取不到 MAC 回退 UUID 时按设计只给短指纹（title 仍显示全量） */
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i
 const deviceIdFull = computed(() => props.snapshot?.fingerprint ?? '')
@@ -41,6 +72,21 @@ function errorText(err: unknown): string {
   if (typeof err === 'string') return err
   if (err instanceof Error) return err.message
   return String(err)
+}
+
+async function onDiscoveryChange(value: unknown) {
+  if (!props.snapshot || savingDiscovery.value) return
+  const next = String(value)
+  if (next === discoveryValue.value) return
+  savingDiscovery.value = true
+  try {
+    emit('updated', await setLanShareDiscoveryIp(next || null))
+    message.success('广播地址已更新')
+  } catch (err) {
+    message.error(`设置广播地址失败：${errorText(err)}`)
+  } finally {
+    savingDiscovery.value = false
+  }
 }
 
 async function chooseDownloadDir() {
@@ -155,6 +201,23 @@ async function openDownloadDir() {
             <div class="setting-row">
               <span class="setting-label">本机地址</span>
               <p class="setting-value mono">{{ localAddresses || '未获取到可用网卡地址' }}</p>
+            </div>
+
+            <div class="setting-row">
+              <span class="setting-label">广播地址</span>
+              <div class="setting-value discovery-line">
+                <Select
+                  :value="discoveryValue"
+                  :options="discoveryOptions"
+                  :disabled="savingDiscovery"
+                  :loading="savingDiscovery"
+                  class="discovery-select"
+                  @change="onDiscoveryChange"
+                />
+                <span v-if="discoveryFallback" class="discovery-active mono">
+                  {{ activeDiscoveryAddresses || '未获取到可用网卡地址' }}
+                </span>
+              </div>
             </div>
 
             <div class="setting-row">
@@ -333,6 +396,23 @@ async function openDownloadDir() {
 
 .mono {
   font-family: var(--font-mono);
+}
+
+/* 广播地址：下拉选择发现网卡；自动 / 回退时把实际生效的地址列在旁边 */
+.discovery-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.discovery-select {
+  width: 200px;
+}
+.discovery-active {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  word-break: break-all;
 }
 
 @media (max-width: 760px) {

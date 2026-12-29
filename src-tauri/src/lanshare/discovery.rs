@@ -21,7 +21,8 @@ use tauri::{AppHandle, Manager};
 
 use super::protocol::Announce;
 use super::{
-    discovery_ipv4_addresses, emit_snapshot, lock_inner, unix_millis, InnerRef, ANNOUNCE_INTERVAL,
+    discovery_addresses_from, effective_discovery_addresses, emit_snapshot, local_ipv4_addresses,
+    lock_inner, selected_discovery_address, unix_millis, InnerRef, ANNOUNCE_INTERVAL,
     DISCOVERY_PORT, MULTICAST_GROUP,
 };
 
@@ -140,7 +141,8 @@ impl Drop for DiscoveryHandle {
     }
 }
 
-/// 绑定组播 socket 并加入本机所有 IPv4 网卡的组播组。
+/// 绑定组播 socket。**不在这里加入组播组**：成员关系由发现线程按当前生效地址
+/// 维护（`sync_multicast_membership`），设置里切换网卡时才能把旧地址 leave 掉。
 ///
 /// 用 socket2 显式开 `SO_REUSEADDR`：同机同时跑开发版 + 安装版（或测试脚本）时，
 /// 两个 socket 都能绑 53417 并各自收到组播；std 的 `UdpSocket::bind` 没有这个选项。
@@ -167,50 +169,67 @@ fn bind_socket() -> Result<UdpSocket, String> {
     // 同机调试（开发版 + 安装版）能收到自己发的 announce；业务侧按 fingerprint 忽略自己
     let _ = socket.set_multicast_loop_v4(true);
     let _ = socket.set_multicast_ttl_v4(1);
-
-    let addresses = discovery_ipv4_addresses();
-    let (joined, problems) = join_multicast_on(&socket, &addresses);
-    log_join_report(&addresses, joined, &problems);
     Ok(socket)
 }
 
-/// 在这些地址对应的网卡上加入发现组播组。
+/// 按目标地址同步组播成员关系：新地址 join、不再使用的地址 leave。
 ///
-/// 启动时调一次，**网络变化后还要再调**：组播成员关系是绑在网卡地址上的，
-/// 换了 Wi-Fi / 拔插网线之后旧成员关系不再收包，不重新 join 就会出现
-/// 「别人看得见我、我看不见别人」（`git` 上现场排查过的真实症状）。
-fn join_multicast_on(socket: &UdpSocket, addresses: &[String]) -> (usize, Vec<String>) {
+/// 组播成员关系是绑在网卡地址上的：换了 Wi-Fi / 拔插网线之后旧成员关系不再收包，
+/// 必须重新 join；用户在设置里切换发现网卡时，还要把被排除网卡的旧成员关系 leave 掉，
+/// 否则接收 socket 仍会收到那些网卡的组播，与「只用这块网卡」的语义不符。
+///
+/// `joined` 记录当前已加入的地址（含默认接口回退 `0.0.0.0`）。`allow_default` 为
+/// false（用户明确选了网卡）时，加入失败不回退默认接口，避免继续收到被排除网卡的广播。
+fn sync_multicast_membership(
+    socket: &UdpSocket,
+    joined: &mut Vec<Ipv4Addr>,
+    addresses: &[String],
+    allow_default: bool,
+) -> Vec<String> {
     let group = Ipv4Addr::from(MULTICAST_GROUP);
-    let mut joined = 0usize;
+    let mut target: Vec<Ipv4Addr> = addresses
+        .iter()
+        .filter_map(|address| address.parse::<Ipv4Addr>().ok())
+        .collect();
+    target.sort();
+    target.dedup();
     let mut problems: Vec<String> = Vec::new();
-    for address in addresses {
-        let Ok(ip) = address.parse::<Ipv4Addr>() else {
-            problems.push(format!("{address}：不是合法 IPv4"));
+    joined.retain(|ip| {
+        if target.contains(ip) {
+            true
+        } else {
+            // 网卡已断开时 leave 也会失败，忽略即可（该地址对应的成员关系随网卡消失）
+            let _ = socket.leave_multicast_v4(&group, ip);
+            false
+        }
+    });
+    for ip in &target {
+        if joined.contains(ip) {
             continue;
-        };
-        match socket.join_multicast_v4(&group, &ip) {
-            Ok(()) => joined += 1,
-            // 成员关系已在这块网卡上（换网抖动 / 完整重 join 时会重复）就是成功，
-            // 不能当失败刷日志；EADDRINUSE 在 BSD 系就是「已加入」的意思。
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => joined += 1,
-            Err(err) => problems.push(format!("{address}：{err}")),
+        }
+        match socket.join_multicast_v4(&group, ip) {
+            Ok(()) => joined.push(*ip),
+            // 成员关系已在这块网卡上（换网抖动 / 重复 join）就是成功，不能当失败刷日志；
+            // EADDRINUSE 在 BSD 系就是「已加入」的意思。
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => joined.push(*ip),
+            Err(err) => problems.push(format!("{ip}：{err}")),
         }
     }
-    if joined == 0 {
+    if joined.is_empty() && allow_default {
         // 拿不到网卡列表时退回默认接口再试一次；失败也不直接报错，
         // 单机（无网卡）场景下仍允许启动，只是发现不到别人。
         match socket.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED) {
             Ok(()) => {
-                joined += 1;
+                joined.push(Ipv4Addr::UNSPECIFIED);
                 problems.push("已回退到默认接口加入组播".to_string());
             }
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                joined += 1;
+                joined.push(Ipv4Addr::UNSPECIFIED);
             }
             Err(err) => problems.push(format!("默认接口加入组播也失败：{err}")),
         }
     }
-    (joined, problems)
+    problems
 }
 
 /// 加入组播的结果落日志：成功时一行带地址，失败时逐条列出原因（现场最需要的就是这个）。
@@ -229,6 +248,15 @@ fn log_join_report(addresses: &[String], joined: usize, problems: &[String]) {
             "加入组播组 224.0.0.167：成功 {joined} 块；异常 {}",
             problems.join("；")
         ));
+    }
+}
+
+/// 日志里的发现地址来源说明：指定了哪块网卡，或自动使用全部网卡。
+fn discovery_selection_text(selected: Option<&str>, restricted: bool) -> String {
+    if restricted {
+        format!("指定 {}", selected.unwrap_or(""))
+    } else {
+        "自动：全部网卡".to_string()
     }
 }
 
@@ -262,21 +290,39 @@ fn run(
     let mut last_reply: HashMap<String, Instant> = HashMap::new();
     let mut stats = DiscoveryStats::default();
     let mut stats_at = Instant::now();
-    // 发送 announce 用的 socket 按网卡各建一个：默认路由可能被 VPN（utun）占着，
-    // 只靠一个 socket 发可能根本出不了物理网卡。按本机 IPv4 各绑一个发送源，
-    // 保证每个物理 / 隧道网卡上都能发出组播（接收仍走上面绑定 53417 的 socket）。
-    let (mut senders, mut sender_problems) = announce_senders();
-    let mut addresses = discovery_ipv4_addresses();
+    // 发现使用的地址：设置里可能指定了某块网卡，也可能使用全部候选（自动）。
+    // 接收 socket 的组播成员关系与发送 socket 都按生效地址同步；指定网卡时不保留
+    // 默认路由兜底，否则广播又可能从 VPN / 别的网卡发出去。
+    let mut raw_addresses = local_ipv4_addresses();
+    let candidates = discovery_addresses_from(&raw_addresses);
+    let mut selected = lock_inner(&inner).settings.discovery_ip.clone();
+    let mut addresses = effective_discovery_addresses(selected.as_deref(), &candidates);
+    let mut restricted = selected_discovery_address(selected.as_deref(), &candidates).is_some();
+    if selected.as_deref().map(|ip| !ip.trim().is_empty()).unwrap_or(false) && !restricted {
+        super::logs::warn(format!(
+            "选定的发现地址 {} 当前不在本机，已回退为全部网卡",
+            selected.as_deref().unwrap_or("")
+        ));
+    }
+    let mut joined: Vec<Ipv4Addr> = Vec::new();
+    let join_problems =
+        sync_multicast_membership(&socket, &mut joined, &addresses, !restricted);
+    log_join_report(&addresses, joined.len(), &join_problems);
+    // 发送 announce 用的 socket 按生效网卡各建一个：默认路由可能被 VPN（utun）占着，
+    // 只靠一个 socket 发可能根本出不了物理网卡。
+    let (mut senders, mut sender_problems) = announce_senders(&addresses, !restricted);
     stats.note_sender_problems(&sender_problems);
     super::logs::info(format!(
         "发现服务启动：监听 UDP {DISCOVERY_PORT} / 组播 224.0.0.167（TTL=1）；HTTP 端口 {http_port}；\
-         本机地址 {}；发送 socket {} 个（含默认出口兜底）",
+         发现地址 {}（{}）；发送 socket {} 个{}",
         if addresses.is_empty() {
             "（无）".to_string()
         } else {
             addresses.join("、")
         },
-        senders.len()
+        discovery_selection_text(selected.as_deref(), restricted),
+        senders.len(),
+        if restricted { "" } else { "（含默认出口兜底）" }
     ));
     let mut senders_at = Instant::now();
     let mut addresses_at = Instant::now();
@@ -305,35 +351,77 @@ fn run(
         // 现场表现就是「别人看得见我、我看不见别人」。
         if addresses_at.elapsed() >= NET_CHECK_INTERVAL {
             addresses_at = Instant::now();
-            let current = discovery_ipv4_addresses();
-            if address_set_changed(&addresses, &current) {
-                super::logs::info(format!(
-                    "本机地址变化：{} → {}",
-                    if addresses.is_empty() {
-                        "（无）".to_string()
-                    } else {
-                        addresses.join("、")
-                    },
-                    if current.is_empty() {
-                        "（无）".to_string()
-                    } else {
-                        current.join("、")
-                    }
-                ));
-                let (joined, join_problems) = join_multicast_on(&socket, &current);
-                log_join_report(&current, joined, &join_problems);
-                let (new_senders, new_problems) = announce_senders();
-                senders = new_senders;
-                sender_problems = new_problems;
-                stats.note_sender_problems(&sender_problems);
-                addresses = current;
-                senders_at = Instant::now();
-                // 地址集合变了通常意味着「网络刚就绪」或「换了网络」：这时设备身份也该重算。
-                // 启动早于 Wi-Fi 拿到 IP 时 `primary_mac()` 会取不到 MAC，旧指纹（含历史占位值）
-                // 就会一直用下去，所以在发现线程里补这一次。
-                if let Some(app) = app.as_ref() {
-                    if app.state::<super::LanShareState>().refresh_identity(app) {
-                        dirty = true;
+            let current_raw = local_ipv4_addresses();
+            let current_candidates = discovery_addresses_from(&current_raw);
+            let current_selected = lock_inner(&inner).settings.discovery_ip.clone();
+            let current_addresses =
+                effective_discovery_addresses(current_selected.as_deref(), &current_candidates);
+            let current_restricted =
+                selected_discovery_address(current_selected.as_deref(), &current_candidates)
+                    .is_some();
+            let selection_changed = current_selected != selected;
+            let effective_changed = address_set_changed(&addresses, &current_addresses);
+            let raw_changed = address_set_changed(&raw_addresses, &current_raw);
+            if selection_changed || effective_changed || raw_changed {
+                if raw_changed {
+                    super::logs::info(format!(
+                        "本机地址变化：{} → {}",
+                        if raw_addresses.is_empty() {
+                            "（无）".to_string()
+                        } else {
+                            raw_addresses.join("、")
+                        },
+                        if current_raw.is_empty() {
+                            "（无）".to_string()
+                        } else {
+                            current_raw.join("、")
+                        }
+                    ));
+                    // 设置页的「本机地址 / 广播地址」候选跟着刷新
+                    lock_inner(&inner).local_addresses = current_raw.clone();
+                }
+                if selection_changed {
+                    super::logs::info(format!(
+                        "发现地址设置变更：{}",
+                        discovery_selection_text(current_selected.as_deref(), current_restricted)
+                    ));
+                } else if effective_changed
+                    && current_selected.as_deref().map(|ip| !ip.trim().is_empty()).unwrap_or(false)
+                    && !current_restricted
+                {
+                    super::logs::warn(format!(
+                        "选定的发现地址 {} 当前不在本机，已回退为全部网卡",
+                        current_selected.as_deref().unwrap_or("")
+                    ));
+                }
+                if selection_changed || effective_changed {
+                    let join_problems = sync_multicast_membership(
+                        &socket,
+                        &mut joined,
+                        &current_addresses,
+                        !current_restricted,
+                    );
+                    log_join_report(&current_addresses, joined.len(), &join_problems);
+                    let (new_senders, new_problems) =
+                        announce_senders(&current_addresses, !current_restricted);
+                    senders = new_senders;
+                    sender_problems = new_problems;
+                    stats.note_sender_problems(&sender_problems);
+                    addresses = current_addresses;
+                    senders_at = Instant::now();
+                }
+                selected = current_selected;
+                restricted = current_restricted;
+                raw_addresses = current_raw;
+                dirty = true;
+                if raw_changed {
+                    // 地址集合变了通常意味着「网络刚就绪」或「换了网络」：这时设备身份也该重算。
+                    // 启动早于 Wi-Fi 拿到 IP 时 `primary_mac()` 会取不到 MAC，旧指纹（含历史占位值）
+                    // 就会一直用下去，所以在发现线程里补这一次。
+                    if let Some(app) = app.as_ref() {
+                        if app.state::<super::LanShareState>().refresh_identity(app) {
+                            dirty = true;
+                        }
                     }
                 }
             }
@@ -354,13 +442,13 @@ fn run(
                 }
             }
         }
-        // 兜底：即使地址没变也定期重建发送 socket（网卡抖动、VPN 抢组播路由）
+        // 兜底：即使地址没变也定期重建发送 socket（网卡抖动、VPN 抢组播路由）。
+        // 仍用当前生效地址，不能重新枚举全部地址把设置里的选择覆盖掉。
         if senders_at.elapsed() >= Duration::from_secs(60) {
-            let (new_senders, new_problems) = announce_senders();
+            let (new_senders, new_problems) = announce_senders(&addresses, !restricted);
             senders = new_senders;
             sender_problems = new_problems;
             stats.note_sender_problems(&sender_problems);
-            addresses = discovery_ipv4_addresses();
             senders_at = Instant::now();
         }
         let due = last_announce
@@ -502,18 +590,20 @@ fn run(
     emit_snapshot(&inner, app.as_ref());
 }
 
-/// 为每块本机网卡建一个 announce 发送 socket。
+/// 为生效的每块网卡建一个 announce 发送 socket。
 ///
 /// 绑到网卡自己的 IPv4 上，并且显式设 `IP_MULTICAST_IF`：只绑源地址不够——
 /// Windows 发组播是按路由表选出口的，开着 VPN 时 `224.0.0.0/4` 会走虚拟网卡，
 /// announce 根本出不了物理网卡（对端也就永远看不到我们）。
-fn announce_senders() -> (Vec<UdpSocket>, Vec<String>) {
+///
+/// `allow_default` 仅在有「全部网卡（自动）」时保留默认路由兜底；用户指定了网卡
+/// 就不能再兜底，否则广播可能从被排除的 VPN / 虚拟网卡发出去。
+fn announce_senders(addresses: &[String], allow_default: bool) -> (Vec<UdpSocket>, Vec<String>) {
     use socket2::{Domain, Protocol, Socket, Type};
 
     let mut sockets = Vec::new();
     let mut problems: Vec<String> = Vec::new();
-    let addresses = discovery_ipv4_addresses();
-    for address in &addresses {
+    for address in addresses {
         let Ok(ip) = address.parse::<Ipv4Addr>() else {
             continue;
         };
@@ -537,18 +627,20 @@ fn announce_senders() -> (Vec<UdpSocket>, Vec<String>) {
         let _ = socket.set_multicast_ttl_v4(1);
         sockets.push(socket.into());
     }
-    // 始终保留一个走系统默认路由的出口兜底。定址 socket 把 IP_MULTICAST_IF
-    // 钉在虚拟网卡 / 隧道上时，send_to 会报 `No route to host (os error 65)`；
-    // 现场（Parallels 虚拟机）几块定址 socket 全部失败的分钟里，只有这个
-    // 不绑网卡的 socket 还有机会把 announce 发出物理网卡。
-    // 具体网卡 socket 在前面，send_announce 仍会逐个尝试，互不遮挡。
-    match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-        Ok(socket) => {
-            let _ = socket.set_multicast_loop_v4(true);
-            let _ = socket.set_multicast_ttl_v4(1);
-            sockets.push(socket);
+    if allow_default {
+        // 自动模式下始终保留一个走系统默认路由的出口兜底。定址 socket 把
+        // IP_MULTICAST_IF 钉在虚拟网卡 / 隧道上时，send_to 会报
+        // `No route to host (os error 65)`；现场（Parallels 虚拟机）几块定址
+        // socket 全部失败的分钟里，只有这个不绑网卡的 socket 还有机会把 announce
+        // 发出物理网卡。具体网卡 socket 在前面，send_announce 仍会逐个尝试。
+        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            Ok(socket) => {
+                let _ = socket.set_multicast_loop_v4(true);
+                let _ = socket.set_multicast_ttl_v4(1);
+                sockets.push(socket);
+            }
+            Err(err) => problems.push(format!("默认出口 socket 创建失败：{err}")),
         }
-        Err(err) => problems.push(format!("默认出口 socket 创建失败：{err}")),
     }
     if sockets.is_empty() && addresses.is_empty() {
         problems.push("枚举不到本机 IPv4，且默认出口也建不起来".to_string());
