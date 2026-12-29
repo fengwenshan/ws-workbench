@@ -13,6 +13,7 @@
 //! 验证步骤：在开着 Hyper-V 默认交换机与 WSL 的 Windows 机装本版，两台机器同网段互开 LANLink，
 //! 手动确认左栏互相出现且在线点常亮；期望：即使组播日志「收到 0」，扫描也能在 10 秒内发现对方。
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +22,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::protocol::InfoResponse;
-use super::{lock_inner, unix_millis, InnerRef};
+use super::{lock_inner, unix_millis, DiscoveryNetwork, InnerRef};
 
 /// 多久扫一轮。组播正常时这是多余的保险，放慢一点省流量；
 /// 组播失效时设备上一次 announce 已经进不来，靠这轮续命。必须小于 PEER_TIMEOUT，
@@ -41,6 +42,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 /// 只有一两个网段时线程更少，不会为 500 个地址就开几十个线程。
 const IPS_PER_THREAD: usize = 16;
 const MAX_SCAN_THREADS: usize = 64;
+/// 网段前缀小于 `/22` 时只扫描该地址所在的 `/22`。
+///
+/// 现场 VPN 地址池就是 `/22`（`192.168.136.0/22`），对端在同一个 `/22`
+/// 的 `192.168.139.0/24`；按 `/24` 扫会漏掉。继续放大到 `/16` 会一次展开
+/// 六万多个地址，超出扫描间隔，所以最宽只到 `/22`（约 1024 个目标）。
+const MIN_SCAN_PREFIX: u8 = 22;
 
 /// 子网扫描线程句柄：Drop 时置停止标记并 join。
 pub(crate) struct SubnetScanner {
@@ -79,18 +86,35 @@ impl Drop for SubnetScanner {
 
 fn run(inner: InnerRef, http_port: u16, stop: Arc<AtomicBool>, changed: Arc<AtomicBool>) {
     let mut last_scan: Option<Instant> = None;
+    let mut last_ranges: Vec<String> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         let due = last_scan
             .map(|at| at.elapsed() >= SCAN_INTERVAL)
             .unwrap_or(true);
         if due {
             last_scan = Some(Instant::now());
-            // 与发现线程同一套规则：设置里指定了网卡就只扫该地址所在 /24，
-            // 否则扫全部候选地址的 /24。候选在锁外枚举（Windows 上要起进程）。
-            let candidates = super::discovery_ipv4_addresses();
+            // 与发现线程同一套规则：指定了网卡就只扫该地址所在网段，否则扫全部
+            // 候选地址所在网段。前缀从网卡拿（VPN 可能是 /22），不能固定按 /24。
+            let networks = super::local_discovery_networks();
+            let candidates: Vec<String> =
+                networks.iter().map(|network| network.ip.clone()).collect();
             let selected = lock_inner(&inner).settings.discovery_ip.clone();
             let addresses = super::effective_discovery_addresses(selected.as_deref(), &candidates);
-            let targets = scan_targets(&addresses);
+            let active_networks = networks_for_addresses(&networks, &addresses);
+            let targets = scan_targets(&active_networks);
+            let ranges = scan_ranges(&active_networks);
+            if ranges != last_ranges {
+                super::logs::info(format!(
+                    "子网扫描范围：{}（{} 个地址）",
+                    if ranges.is_empty() {
+                        "（无）".to_string()
+                    } else {
+                        ranges.join("、")
+                    },
+                    targets.len()
+                ));
+                last_ranges = ranges;
+            }
             let found = probe_concurrently(&targets, http_port, &stop);
             // 注入 peer 表放回单线程做，避免扫描线程之间抢业务锁
             let mut injected = 0usize;
@@ -109,27 +133,70 @@ fn run(inner: InnerRef, http_port: u16, stop: Arc<AtomicBool>, changed: Arc<Atom
     }
 }
 
+/// 按生效地址筛选出要扫描的网段，保留地址与前缀的对应关系。
+fn networks_for_addresses(
+    networks: &[DiscoveryNetwork],
+    addresses: &[String],
+) -> Vec<DiscoveryNetwork> {
+    networks
+        .iter()
+        .filter(|network| addresses.iter().any(|ip| ip == &network.ip))
+        .cloned()
+        .collect()
+}
+
+/// 实际扫描时使用的前缀：过宽的网段截到 `/22`，避免一次展开几万个地址。
+fn scan_prefix(prefix: u8) -> u8 {
+    prefix.clamp(MIN_SCAN_PREFIX, 32)
+}
+
+/// 把地址按前缀对齐到网段起始地址。
+fn network_base(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    Ipv4Addr::from(u32::from(ip) & mask)
+}
+
+/// 给日志用的、实际会扫描的网段列表（已按 `/22` 上限截断）。
+fn scan_ranges(networks: &[DiscoveryNetwork]) -> Vec<String> {
+    networks
+        .iter()
+        .filter_map(|network| {
+            let ip = network.ip.parse::<Ipv4Addr>().ok()?;
+            let prefix = scan_prefix(network.prefix);
+            Some(format!("{}/{}", network_base(ip, prefix), prefix))
+        })
+        .collect()
+}
+
 /// 候选地址：给定本机 IPv4 所在网段的全部主机地址。
 ///
-/// 只按 /24 扫：局域网发现几乎都是 /24，扫更大会把扫描量放大到上千，
-/// 违背「兜底」的定位；/24 之外的设备组播本来就覆盖不到，不该指望扫描。
-/// 去掉网络号（末位 0）与广播（末位 255）以及本机自己的地址。
-fn scan_targets(addresses: &[String]) -> Vec<Ipv4Addr> {
+/// 按网卡真实前缀展开（VPN 常见 `/22`），前缀小于 `/22` 时只扫该地址所在的
+/// 那块 `/22`，避免 `/16` 之类的宽网段把扫描量放大到几万。去掉网络地址、广播
+/// 地址与本机地址；多个网段落在同一子网时目标去重。
+fn scan_targets(networks: &[DiscoveryNetwork]) -> Vec<Ipv4Addr> {
     let mut targets: Vec<Ipv4Addr> = Vec::new();
-    for ip in addresses {
-        let Ok(v4) = ip.parse::<Ipv4Addr>() else {
+    let mut seen = HashSet::new();
+    for network in networks {
+        let Ok(ip) = network.ip.parse::<Ipv4Addr>() else {
             continue;
         };
-        let octets = v4.octets();
-        let base = [octets[0], octets[1], octets[2], 0];
-        for last in 1u8..=254 {
-            let candidate = Ipv4Addr::new(base[0], base[1], base[2], last);
-            if candidate == v4 || targets.contains(&candidate) {
+        let prefix = scan_prefix(network.prefix);
+        let base = u32::from(network_base(ip, prefix));
+        let host_count = 1u32 << (32 - prefix);
+        // 网络地址与广播地址不扫；/31、/32 没有可扫主机。
+        for offset in 1..host_count.saturating_sub(1) {
+            let candidate = Ipv4Addr::from(base + offset);
+            if candidate == ip || !seen.insert(candidate) {
                 continue;
             }
             targets.push(candidate);
         }
     }
+    targets.sort_unstable();
     targets
 }
 
@@ -233,6 +300,13 @@ mod tests {
     use std::io::Write;
     use std::net::TcpListener;
 
+    fn network(ip: &str, prefix: u8) -> DiscoveryNetwork {
+        DiscoveryNetwork {
+            ip: ip.to_string(),
+            prefix,
+        }
+    }
+
     /// 起一个应答 `/info` 的 mock 接收端，验证 probe_info 能解析真实 HTTP 响应
     fn mock_info_server() -> (u16, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -308,13 +382,23 @@ mod tests {
 
     /// 手工冒烟：在真实网络上跑一轮扫描，只打印结果不注入任何状态。
     /// `cargo test --lib -- --ignored real_lan_scan --nocapture`
+    /// 可设置 `LANSHARE_SCAN_IP=192.168.136.98` 只扫指定本机地址所在网段。
     #[test]
     #[ignore = "需要真实局域网，手工冒烟用"]
     fn real_lan_scan() {
         let started = Instant::now();
-        let addresses = super::super::discovery_ipv4_addresses();
-        let targets = scan_targets(&addresses);
-        println!("候选地址 {} 个，用时 {:?}", targets.len(), started.elapsed());
+        let networks = super::super::local_discovery_networks();
+        let candidates: Vec<String> = networks.iter().map(|network| network.ip.clone()).collect();
+        let selected = std::env::var("LANSHARE_SCAN_IP").ok();
+        let addresses = super::super::effective_discovery_addresses(selected.as_deref(), &candidates);
+        let active_networks = networks_for_addresses(&networks, &addresses);
+        let targets = scan_targets(&active_networks);
+        println!(
+            "扫描网段 {}，目标 {} 个，用时 {:?}",
+            scan_ranges(&active_networks).join("、"),
+            targets.len(),
+            started.elapsed()
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let found = probe_concurrently(&targets, super::super::DISCOVERY_PORT, &stop);
         println!("扫描耗时 {:?}", started.elapsed());
@@ -327,28 +411,54 @@ mod tests {
 
     #[test]
     fn scan_targets_cover_local_subnet_without_self() {
-        // 用纯函数验证网段展开规则（真实网卡由 discovery_ipv4_addresses 提供，
+        // 用纯函数验证网段展开规则（真实网卡由 local_discovery_networks 提供，
         // 测试机地址不稳定，这里只测展开算法本身）。
-        let base = [192u8, 168, 1, 0];
-        let mut targets = Vec::new();
-        let self_ip = Ipv4Addr::new(192, 168, 1, 7);
-        for last in 1u8..=254 {
-            let candidate = Ipv4Addr::new(base[0], base[1], base[2], last);
-            if candidate != self_ip {
-                targets.push(candidate);
-            }
-        }
+        let targets = scan_targets(&[network("192.168.1.7", 24)]);
         assert_eq!(targets.len(), 253);
-        assert!(!targets.contains(&self_ip));
+        assert!(!targets.contains(&Ipv4Addr::new(192, 168, 1, 7)));
         assert!(targets.contains(&Ipv4Addr::new(192, 168, 1, 1)));
         assert!(targets.contains(&Ipv4Addr::new(192, 168, 1, 254)));
         assert!(!targets.contains(&Ipv4Addr::new(192, 168, 1, 0)));
+        assert!(!targets.contains(&Ipv4Addr::new(192, 168, 1, 255)));
     }
 
-    /// 指定网卡后只扫该地址所在 /24，不会再带上其它网卡（例如 VPN）的网段。
+    /// VPN 地址池是 `/22`，对端在同一个 `/22` 的另一个 `/24` 里；
+    /// 扫描必须按真实前缀展开，否则会漏掉 192.168.139.212。
     #[test]
-    fn scan_targets_follow_given_addresses_only() {
-        let targets = scan_targets(&["192.168.3.2".to_string()]);
+    fn scan_targets_use_interface_prefix() {
+        let targets = scan_targets(&[network("192.168.136.98", 22)]);
+        assert_eq!(targets.len(), 1021);
+        assert!(targets.contains(&Ipv4Addr::new(192, 168, 139, 212)));
+        assert!(!targets.contains(&Ipv4Addr::new(192, 168, 136, 98)));
+        assert!(!targets.contains(&Ipv4Addr::new(192, 168, 136, 0)));
+        assert!(!targets.contains(&Ipv4Addr::new(192, 168, 139, 255)));
+    }
+
+    /// 网段比 `/22` 更宽时只扫该地址所在的 `/22`，避免展开几万个地址。
+    #[test]
+    fn scan_targets_cap_wide_networks() {
+        let targets = scan_targets(&[network("10.1.2.3", 16)]);
+        assert_eq!(targets.len(), 1021);
+        assert!(targets.contains(&Ipv4Addr::new(10, 1, 0, 1)));
+        assert!(targets.contains(&Ipv4Addr::new(10, 1, 3, 254)));
+        assert!(!targets.contains(&Ipv4Addr::new(10, 1, 4, 1)));
+        assert!(!targets.contains(&Ipv4Addr::new(10, 1, 2, 3)));
+    }
+
+    /// 指定网卡后只扫该地址所在网段，不会再带上其它网卡（例如 LAN 或 VPN）。
+    #[test]
+    fn scan_targets_follow_selected_network_only() {
+        let networks = [
+            network("192.168.3.2", 24),
+            network("192.168.136.98", 22),
+        ];
+        let candidates: Vec<String> = networks.iter().map(|item| item.ip.clone()).collect();
+        let addresses = super::super::effective_discovery_addresses(
+            Some("192.168.3.2"),
+            &candidates,
+        );
+        let selected = networks_for_addresses(&networks, &addresses);
+        let targets = scan_targets(&selected);
         assert_eq!(targets.len(), 253);
         assert!(!targets.contains(&Ipv4Addr::new(192, 168, 3, 2)));
         assert!(targets

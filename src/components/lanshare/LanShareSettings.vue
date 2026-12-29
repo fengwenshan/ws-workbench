@@ -31,7 +31,9 @@ const emit = defineEmits<{
 const savingDir = ref(false)
 const savingDiscovery = ref(false)
 
-const localAddresses = computed(() => (props.snapshot?.local_addresses ?? []).join(' · '))
+const localAddressList = computed(() => props.snapshot?.local_addresses ?? [])
+const activeDiscoveryList = computed(() => props.snapshot?.active_discovery_addresses ?? [])
+const activeDiscoverySet = computed(() => new Set(activeDiscoveryList.value))
 /** 下拉里的「全部网卡（自动）」用空串表示，保存时再转成 null */
 const AUTO_DISCOVERY = ''
 const discoveryValue = computed(() => props.snapshot?.discovery_ip ?? AUTO_DISCOVERY)
@@ -49,9 +51,6 @@ const discoveryOptions = computed(() => {
   }
   return options
 })
-const activeDiscoveryAddresses = computed(() =>
-  (props.snapshot?.active_discovery_addresses ?? []).join(' · '),
-)
 const discoveryFallback = computed(() => {
   const snapshot = props.snapshot
   if (!snapshot) return true
@@ -200,7 +199,20 @@ async function openDownloadDir() {
 
             <div class="setting-row">
               <span class="setting-label">本机地址</span>
-              <p class="setting-value mono">{{ localAddresses || '未获取到可用网卡地址' }}</p>
+              <div v-if="localAddressList.length" class="setting-value">
+                <span class="address-list mono">
+                  <span
+                    v-for="ip in localAddressList"
+                    :key="ip"
+                    class="address-chip"
+                    :class="{ 'is-broadcast': activeDiscoverySet.has(ip) }"
+                    :title="activeDiscoverySet.has(ip) ? '正在用于广播发现' : '未用于广播发现'"
+                  >
+                    {{ ip }}
+                  </span>
+                </span>
+              </div>
+              <p v-else class="setting-value">未获取到可用网卡地址</p>
             </div>
 
             <div class="setting-row">
@@ -214,8 +226,18 @@ async function openDownloadDir() {
                   class="discovery-select"
                   @change="onDiscoveryChange"
                 />
-                <span v-if="discoveryFallback" class="discovery-active mono">
-                  {{ activeDiscoveryAddresses || '未获取到可用网卡地址' }}
+                <span v-if="discoveryFallback" class="discovery-active">
+                  <span v-if="activeDiscoveryList.length" class="address-list mono">
+                    <span
+                      v-for="ip in activeDiscoveryList"
+                      :key="ip"
+                      class="address-chip is-broadcast"
+                      title="正在用于广播发现"
+                    >
+                      {{ ip }}
+                    </span>
+                  </span>
+                  <template v-else>未获取到可用网卡地址</template>
                 </span>
               </div>
             </div>
@@ -396,6 +418,26 @@ async function openDownloadDir() {
 
 .mono {
   font-family: var(--font-mono);
+}
+
+/* 地址标签：当前参与广播发现的项用浅灰底 + 深色加粗，未参与项弱化 */
+.address-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.address-chip {
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.address-chip.is-broadcast {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 /* 广播地址：下拉选择发现网卡；自动 / 回退时把实际生效的地址列在旁边 */

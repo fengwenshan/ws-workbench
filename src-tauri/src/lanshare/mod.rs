@@ -1576,24 +1576,46 @@ fn hostname() -> Option<String> {
     }
 }
 
-/// 本机可用 IPv4 地址（去重、过滤回环）；给面板展示用。
-pub fn local_ipv4_addresses() -> Vec<String> {
+/// 本机用于发现的一个 IPv4 及其所在网段前缀。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveryNetwork {
+    pub ip: String,
+    /// 网卡拿不到前缀时按 `/24` 处理。
+    pub prefix: u8,
+}
+
+/// 本机 IPv4 及网段前缀（去重、过滤回环）；给面板展示和子网扫描用。
+fn local_ipv4_networks() -> Vec<DiscoveryNetwork> {
     let Ok(info) = crate::netinfo::NetworkInfo::current() else {
         return Vec::new();
     };
-    let mut addresses: Vec<String> = Vec::new();
+    let mut networks: Vec<DiscoveryNetwork> = Vec::new();
     for interface in info.interfaces {
         for address in interface.addresses {
             if !address.family.eq_ignore_ascii_case("ipv4") {
                 continue;
             }
-            if address.ip.parse::<std::net::Ipv4Addr>().is_ok() && !addresses.contains(&address.ip)
-            {
-                addresses.push(address.ip);
+            if address.ip.parse::<std::net::Ipv4Addr>().is_err() {
+                continue;
             }
+            if networks.iter().any(|item| item.ip == address.ip) {
+                continue;
+            }
+            networks.push(DiscoveryNetwork {
+                ip: address.ip,
+                prefix: address.prefix.unwrap_or(24),
+            });
         }
     }
-    addresses
+    networks
+}
+
+/// 本机可用 IPv4 地址（去重、过滤回环）；给面板展示用。
+pub fn local_ipv4_addresses() -> Vec<String> {
+    local_ipv4_networks()
+        .into_iter()
+        .map(|item| item.ip)
+        .collect()
 }
 
 /// 组播发现专用的本机 IPv4：在 [`local_ipv4_addresses`] 上剔除链路本地地址。
@@ -1606,6 +1628,23 @@ pub fn local_ipv4_addresses() -> Vec<String> {
 /// 面板展示仍走 `local_ipv4_addresses`，这里只影响发现的收发与地址抖动判断。
 pub fn discovery_ipv4_addresses() -> Vec<String> {
     discovery_addresses_from(&local_ipv4_addresses())
+}
+
+/// 发现可用的本机地址与各自网段前缀，供子网扫描按真实前缀展开。
+///
+/// 与 [`discovery_addresses_from`] 共用同一套链路本地过滤；子网扫描用它而不是
+/// 只拿 IP 字符串，否则 VPN 的 `/22` 会被误当成 `/24`，对端落在同一个 `/22`
+/// 的另一个 `/24` 时永远扫不到。
+pub(crate) fn local_discovery_networks() -> Vec<DiscoveryNetwork> {
+    local_ipv4_networks()
+        .into_iter()
+        .filter(|item| {
+            item.ip
+                .parse::<Ipv4Addr>()
+                .map(|v4| !is_ipv4_link_local(v4))
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
 /// 从面板展示的地址里挑出可用于发现的地址（去链路本地）：发现与快照共用同一套过滤。
