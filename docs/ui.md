@@ -17,7 +17,7 @@
 | `--primary` | `#2563eb` | `#3b82f6` | 主按钮、选中、链接 |
 | `--primary-hover` | `#1d4ed8` | `#60a5fa` | 主按钮 hover |
 | `--primary-soft` | `#eff6ff` | `rgba(59,130,246,.16)` | 选中底、浅强调块 |
-| `--success` / `--success-soft` / `--success-text` | `#10b981` / `#ecfdf5` / `#047857` | `#34d399` / `rgba(52,211,153,.14)` / `#34d399` | 成功态 |
+| `--success` / `--success-soft` / `--success-text` | `#10b981` / `#ecfdf5` / `#047857` | `#34d399` / `rgba(52,211,153,.14)` / `#34d399` | 成功态、正在生效的状态标签（如 LANLink 参与广播的本机地址） |
 | `--warning` / `--warning-soft` / `--warning-text` | `#f59e0b` / `#fffbeb` / `#b45309` | `#fbbf24` / `rgba(251,191,36,.14)` / `#fbbf24` | 警告、待接收 |
 | `--danger` / `--danger-soft` / `--danger-text` | `#ef4444` / `#fef2f2` / `#dc2626` | `#f87171` / `rgba(248,113,113,.14)` / `#f87171` | 危险、错误 |
 | `--bg-primary` | `#ffffff` | `#1e293b` | 卡片、面板 |

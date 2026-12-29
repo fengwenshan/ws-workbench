@@ -39,15 +39,6 @@ pub fn lan_share_set_download_dir(
     state(&app)?.set_download_dir(&app, dir)
 }
 
-/// 设置发现广播使用的本机地址（`null` / 空串 = 全部网卡自动）
-#[tauri::command]
-pub fn lan_share_set_discovery_ip(
-    app: AppHandle,
-    ip: Option<String>,
-) -> Result<LanShareSnapshot, String> {
-    state(&app)?.set_discovery_ip(&app, ip)
-}
-
 /// 接受 / 拒绝待接收请求
 #[tauri::command]
 pub fn lan_share_respond_offer(

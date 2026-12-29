@@ -120,9 +120,6 @@ pub struct LanShareSettings {
     /// 本机给其它设备起的备注：fingerprint -> 备注（只在本机显示，不广播给对端）
     #[serde(default)]
     pub peer_remarks: HashMap<String, String>,
-    /// 发现（组播广播 + 子网扫描）使用的本机 IPv4；None = 全部网卡（自动）
-    #[serde(default)]
-    pub discovery_ip: Option<String>,
 }
 
 impl LanShareSettings {
@@ -136,7 +133,6 @@ impl LanShareSettings {
             fingerprint: uuid::Uuid::new_v4().to_string(),
             require_accept: false,
             peer_remarks: HashMap::new(),
-            discovery_ip: None,
         }
     }
 
@@ -251,13 +247,7 @@ pub struct LanShareSnapshot {
     pub download_dir: String,
     pub download_dir_custom: bool,
     pub local_addresses: Vec<String>,
-    /// 用户选定的发现地址；None = 全部网卡（自动）
-    #[serde(default)]
-    pub discovery_ip: Option<String>,
-    /// 当前可用于发现的候选地址（本机非链路本地 IPv4）
-    #[serde(default)]
-    pub discovery_addresses: Vec<String>,
-    /// 当前实际生效的发现地址；选定地址不在本机时回退为全部候选
+    /// 当前实际参与广播发现的本机地址（自动使用全部非链路本地 IPv4）
     #[serde(default)]
     pub active_discovery_addresses: Vec<String>,
     pub peers: Vec<LanPeer>,
@@ -1086,25 +1076,6 @@ impl LanShareState {
         Ok(self.snapshot())
     }
 
-    /// 设置发现（组播广播 + 子网扫描）使用的本机 IPv4；`None` / 空串回退「全部网卡（自动）」。
-    ///
-    /// 发现线程每 3 秒读一次设置，切换后自动同步组播成员与发送 socket；这里只负责校验与落盘。
-    pub fn set_discovery_ip(
-        &self,
-        app: &AppHandle,
-        ip: Option<String>,
-    ) -> Result<LanShareSnapshot, String> {
-        let candidates = discovery_ipv4_addresses();
-        let normalized = normalize_discovery_ip(ip.as_deref(), &candidates)?;
-        {
-            let mut inner = lock_inner(&self.inner);
-            inner.settings.discovery_ip = normalized;
-        }
-        self.persist_with_warning(app);
-        emit_snapshot(&self.inner, Some(app));
-        Ok(self.snapshot())
-    }
-
     /// 接受 / 拒绝待接收请求。
     ///
     /// 拆成 `respond_offer_inner` 是为了让测试不依赖 AppHandle：
@@ -1281,11 +1252,7 @@ pub(crate) fn snapshot_of(inner: &Inner) -> LanShareSnapshot {
         .map(|entry| entry.peer.clone())
         .collect();
     peers.sort_by(|a, b| a.alias.to_lowercase().cmp(&b.alias.to_lowercase()));
-    let discovery_addresses = discovery_addresses_from(&inner.local_addresses);
-    let active_discovery_addresses = effective_discovery_addresses(
-        inner.settings.discovery_ip.as_deref(),
-        &discovery_addresses,
-    );
+    let active_discovery_addresses = discovery_addresses_from(&inner.local_addresses);
     LanShareSnapshot {
         enabled: inner.settings.enabled,
         running: inner.running,
@@ -1295,8 +1262,6 @@ pub(crate) fn snapshot_of(inner: &Inner) -> LanShareSnapshot {
         download_dir: inner.download_dir.to_string_lossy().to_string(),
         download_dir_custom: inner.download_dir_custom,
         local_addresses: inner.local_addresses.clone(),
-        discovery_ip: inner.settings.discovery_ip.clone(),
-        discovery_addresses,
         active_discovery_addresses,
         peers,
         pending_offers: inner.pending_offers(),
@@ -1618,18 +1583,6 @@ pub fn local_ipv4_addresses() -> Vec<String> {
         .collect()
 }
 
-/// 组播发现专用的本机 IPv4：在 [`local_ipv4_addresses`] 上剔除链路本地地址。
-///
-/// `169.254.0.0/16` 常挂在 utun / VPN 隧道虚拟网卡上（现场：Parallels 虚拟机的
-/// `utun19 169.254.1.199`）。把它用作 `IP_ADD_MEMBERSHIP` 的接口或
-/// `IP_MULTICAST_IF` 的出口会把 macOS 的组播收发整体带偏：announce 报
-/// `No route to host (os error 65)`，接收 socket 连自己发的回环包都收不到
-/// （现场日志连续几小时「收到 0 个 / 自己 0」）。
-/// 面板展示仍走 `local_ipv4_addresses`，这里只影响发现的收发与地址抖动判断。
-pub fn discovery_ipv4_addresses() -> Vec<String> {
-    discovery_addresses_from(&local_ipv4_addresses())
-}
-
 /// 发现可用的本机地址与各自网段前缀，供子网扫描按真实前缀展开。
 ///
 /// 与 [`discovery_addresses_from`] 共用同一套链路本地过滤；子网扫描用它而不是
@@ -1658,53 +1611,6 @@ pub(crate) fn discovery_addresses_from(local: &[String]) -> Vec<String> {
         })
         .cloned()
         .collect()
-}
-
-/// 设置里选定的发现地址，只有仍在本机候选里时才生效；否则返回 None（回退自动）。
-pub(crate) fn selected_discovery_address(
-    selected: Option<&str>,
-    candidates: &[String],
-) -> Option<String> {
-    let selected = selected?.trim();
-    if selected.is_empty() {
-        return None;
-    }
-    candidates
-        .iter()
-        .find(|ip| ip.as_str() == selected)
-        .cloned()
-}
-
-/// 实际生效的发现地址：选定地址仍可用时只返回它，否则退回全部候选（自动）。
-pub(crate) fn effective_discovery_addresses(
-    selected: Option<&str>,
-    candidates: &[String],
-) -> Vec<String> {
-    match selected_discovery_address(selected, candidates) {
-        Some(ip) => vec![ip],
-        None => candidates.to_vec(),
-    }
-}
-
-/// 校验并规范化命令输入：空串 / None → 自动；非空必须是本机当前可用于发现的 IPv4。
-pub(crate) fn normalize_discovery_ip(
-    input: Option<&str>,
-    candidates: &[String],
-) -> Result<Option<String>, String> {
-    let trimmed = input.map(str::trim).unwrap_or("");
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let parsed = trimmed
-        .parse::<Ipv4Addr>()
-        .map_err(|_| format!("不是合法的 IPv4 地址：{trimmed}"))?;
-    if is_ipv4_link_local(parsed) {
-        return Err("链路本地地址（169.254.x.x）不能用于局域网发现".to_string());
-    }
-    if !candidates.iter().any(|ip| ip == trimmed) {
-        return Err(format!("本机当前没有地址 {trimmed}"));
-    }
-    Ok(Some(trimmed.to_string()))
 }
 
 /// `169.254.0.0/16`：IPv4 链路本地地址，不适合做局域网发现的组播出口。
@@ -1930,90 +1836,33 @@ mod tests {
         // 默认直接接收，不要求对方确认；备注表为空
         assert!(!snapshot.require_accept);
         assert!(snapshot.peer_remarks.is_empty());
-        // 发现地址默认自动（全部网卡）
-        assert!(snapshot.discovery_ip.is_none());
-        assert!(snapshot.discovery_addresses.is_empty());
+        // 自动模式：全部可用网卡都参与广播（测试环境无真实网卡时为空）
         assert!(snapshot.active_discovery_addresses.is_empty());
     }
 
-    fn candidates() -> Vec<String> {
-        vec!["192.168.1.5".to_string(), "10.0.0.2".to_string()]
-    }
-
     #[test]
-    fn discovery_selection_only_uses_present_address() {
-        let all = candidates();
-        assert_eq!(
-            effective_discovery_addresses(Some("192.168.1.5"), &all),
-            vec!["192.168.1.5"]
-        );
-        assert_eq!(effective_discovery_addresses(None, &all), all);
-        assert_eq!(
-            effective_discovery_addresses(Some("192.168.9.9"), &all),
-            all,
-            "选定地址不在本机时必须回退为全部候选"
-        );
-        assert_eq!(
-            selected_discovery_address(Some("192.168.9.9"), &all),
-            None
-        );
-    }
-
-    #[test]
-    fn discovery_selection_rejects_invalid_addresses() {
-        let all = candidates();
-        assert_eq!(
-            normalize_discovery_ip(Some("192.168.1.5"), &all),
-            Ok(Some("192.168.1.5".to_string()))
-        );
-        assert_eq!(normalize_discovery_ip(None, &all), Ok(None));
-        assert_eq!(normalize_discovery_ip(Some("  "), &all), Ok(None));
-        assert!(normalize_discovery_ip(Some("not-an-ip"), &all).is_err());
-        assert!(normalize_discovery_ip(Some("169.254.1.2"), &all).is_err());
-        assert!(
-            normalize_discovery_ip(Some("192.168.1.6"), &all).is_err(),
-            "不在本机的地址应拒绝"
-        );
-    }
-
-    #[test]
-    fn old_settings_without_discovery_ip_still_load() {
-        let parsed: LanShareSettings =
-            serde_json::from_value(serde_json::json!({"alias": "旧配置"})).unwrap();
+    fn old_settings_with_legacy_discovery_ip_still_load() {
+        // 老配置里保存过手动选择的 discovery_ip，取消选择功能后应安静忽略、回退自动
+        let parsed: LanShareSettings = serde_json::from_value(serde_json::json!({
+            "alias": "旧配置",
+            "discovery_ip": "192.168.136.98"
+        }))
+        .unwrap();
         assert_eq!(parsed.alias, "旧配置");
-        assert!(parsed.discovery_ip.is_none());
     }
 
     #[test]
-    fn snapshot_reports_selected_and_fallback_discovery_addresses() {
+    fn snapshot_reports_all_active_discovery_addresses() {
         let (_dir, state) = state_with_temp_dir();
-        {
-            let mut inner = lock_inner(&state.inner);
-            inner.local_addresses = vec![
-                "192.168.1.5".to_string(),
-                "169.254.1.2".to_string(),
-                "10.0.0.2".to_string(),
-            ];
-            inner.settings.discovery_ip = Some("10.0.0.2".to_string());
-        }
+        lock_inner(&state.inner).local_addresses = vec![
+            "192.168.1.5".to_string(),
+            "169.254.1.2".to_string(),
+            "10.0.0.2".to_string(),
+        ];
         let snapshot = state.snapshot();
         assert_eq!(
-            snapshot.discovery_addresses,
+            snapshot.active_discovery_addresses,
             vec!["192.168.1.5".to_string(), "10.0.0.2".to_string()]
-        );
-        assert_eq!(
-            snapshot.active_discovery_addresses,
-            vec!["10.0.0.2".to_string()]
-        );
-        assert_eq!(snapshot.discovery_ip.as_deref(), Some("10.0.0.2"));
-
-        // 选定地址离线：保留选择，但生效地址回退为全部候选
-        lock_inner(&state.inner).local_addresses = vec!["192.168.1.5".to_string()];
-        let snapshot = state.snapshot();
-        assert_eq!(snapshot.discovery_ip.as_deref(), Some("10.0.0.2"));
-        assert_eq!(
-            snapshot.active_discovery_addresses,
-            vec!["192.168.1.5".to_string()]
         );
     }
 

@@ -1567,7 +1567,6 @@ pub fn run() {
             commands::lan_share_unread_total,
             commands::lan_share_set_alias,
             commands::lan_share_set_download_dir,
-            commands::lan_share_set_discovery_ip,
             commands::lan_share_respond_offer,
             commands::lan_share_send_files,
             // 局域网分享（2026-11-16 聊天化改造）：会话 / 消息 / 发消息 / 已读 / 删除会话

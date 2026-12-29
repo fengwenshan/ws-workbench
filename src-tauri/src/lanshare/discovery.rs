@@ -21,9 +21,8 @@ use tauri::{AppHandle, Manager};
 
 use super::protocol::Announce;
 use super::{
-    discovery_addresses_from, effective_discovery_addresses, emit_snapshot, local_ipv4_addresses,
-    lock_inner, selected_discovery_address, unix_millis, InnerRef, ANNOUNCE_INTERVAL,
-    DISCOVERY_PORT, MULTICAST_GROUP,
+    discovery_addresses_from, emit_snapshot, local_ipv4_addresses, lock_inner, unix_millis,
+    InnerRef, ANNOUNCE_INTERVAL, DISCOVERY_PORT, MULTICAST_GROUP,
 };
 
 /// 发现线程自检日志的节拍：每分钟一行「发多少 / 收多少 / 有没有失败」，
@@ -251,15 +250,6 @@ fn log_join_report(addresses: &[String], joined: usize, problems: &[String]) {
     }
 }
 
-/// 日志里的发现地址来源说明：指定了哪块网卡，或自动使用全部网卡。
-fn discovery_selection_text(selected: Option<&str>, restricted: bool) -> String {
-    if restricted {
-        format!("指定 {}", selected.unwrap_or(""))
-    } else {
-        "自动：全部网卡".to_string()
-    }
-}
-
 /// 本机 IPv4 集合是否发生了变化（顺序无关）。
 ///
 /// 发现线程用它在换网后决定要不要重新 join 组播、重建发送 socket。
@@ -290,39 +280,26 @@ fn run(
     let mut last_reply: HashMap<String, Instant> = HashMap::new();
     let mut stats = DiscoveryStats::default();
     let mut stats_at = Instant::now();
-    // 发现使用的地址：设置里可能指定了某块网卡，也可能使用全部候选（自动）。
-    // 接收 socket 的组播成员关系与发送 socket 都按生效地址同步；指定网卡时不保留
-    // 默认路由兜底，否则广播又可能从 VPN / 别的网卡发出去。
+    // 发现始终使用全部可用网卡（自动）：每块非链路本地 IPv4 各建一个发送 socket
+    // 并显式设 IP_MULTICAST_IF，另保留一个走默认路由的兜底 socket。
     let mut raw_addresses = local_ipv4_addresses();
-    let candidates = discovery_addresses_from(&raw_addresses);
-    let mut selected = lock_inner(&inner).settings.discovery_ip.clone();
-    let mut addresses = effective_discovery_addresses(selected.as_deref(), &candidates);
-    let mut restricted = selected_discovery_address(selected.as_deref(), &candidates).is_some();
-    if selected.as_deref().map(|ip| !ip.trim().is_empty()).unwrap_or(false) && !restricted {
-        super::logs::warn(format!(
-            "选定的发现地址 {} 当前不在本机，已回退为全部网卡",
-            selected.as_deref().unwrap_or("")
-        ));
-    }
+    let mut addresses = discovery_addresses_from(&raw_addresses);
     let mut joined: Vec<Ipv4Addr> = Vec::new();
-    let join_problems =
-        sync_multicast_membership(&socket, &mut joined, &addresses, !restricted);
+    let join_problems = sync_multicast_membership(&socket, &mut joined, &addresses, true);
     log_join_report(&addresses, joined.len(), &join_problems);
     // 发送 announce 用的 socket 按生效网卡各建一个：默认路由可能被 VPN（utun）占着，
     // 只靠一个 socket 发可能根本出不了物理网卡。
-    let (mut senders, mut sender_problems) = announce_senders(&addresses, !restricted);
+    let (mut senders, mut sender_problems) = announce_senders(&addresses, true);
     stats.note_sender_problems(&sender_problems);
     super::logs::info(format!(
         "发现服务启动：监听 UDP {DISCOVERY_PORT} / 组播 224.0.0.167（TTL=1）；HTTP 端口 {http_port}；\
-         发现地址 {}（{}）；发送 socket {} 个{}",
+         发现地址 {}（自动：全部网卡）；发送 socket {} 个（含默认出口兜底）",
         if addresses.is_empty() {
             "（无）".to_string()
         } else {
             addresses.join("、")
         },
-        discovery_selection_text(selected.as_deref(), restricted),
         senders.len(),
-        if restricted { "" } else { "（含默认出口兜底）" }
     ));
     let mut senders_at = Instant::now();
     let mut addresses_at = Instant::now();
@@ -352,17 +329,10 @@ fn run(
         if addresses_at.elapsed() >= NET_CHECK_INTERVAL {
             addresses_at = Instant::now();
             let current_raw = local_ipv4_addresses();
-            let current_candidates = discovery_addresses_from(&current_raw);
-            let current_selected = lock_inner(&inner).settings.discovery_ip.clone();
-            let current_addresses =
-                effective_discovery_addresses(current_selected.as_deref(), &current_candidates);
-            let current_restricted =
-                selected_discovery_address(current_selected.as_deref(), &current_candidates)
-                    .is_some();
-            let selection_changed = current_selected != selected;
+            let current_addresses = discovery_addresses_from(&current_raw);
             let effective_changed = address_set_changed(&addresses, &current_addresses);
             let raw_changed = address_set_changed(&raw_addresses, &current_raw);
-            if selection_changed || effective_changed || raw_changed {
+            if effective_changed || raw_changed {
                 if raw_changed {
                     super::logs::info(format!(
                         "本机地址变化：{} → {}",
@@ -377,41 +347,20 @@ fn run(
                             current_raw.join("、")
                         }
                     ));
-                    // 设置页的「本机地址 / 广播地址」候选跟着刷新
+                    // 设置页的「本机地址」跟着刷新
                     lock_inner(&inner).local_addresses = current_raw.clone();
                 }
-                if selection_changed {
-                    super::logs::info(format!(
-                        "发现地址设置变更：{}",
-                        discovery_selection_text(current_selected.as_deref(), current_restricted)
-                    ));
-                } else if effective_changed
-                    && current_selected.as_deref().map(|ip| !ip.trim().is_empty()).unwrap_or(false)
-                    && !current_restricted
-                {
-                    super::logs::warn(format!(
-                        "选定的发现地址 {} 当前不在本机，已回退为全部网卡",
-                        current_selected.as_deref().unwrap_or("")
-                    ));
-                }
-                if selection_changed || effective_changed {
-                    let join_problems = sync_multicast_membership(
-                        &socket,
-                        &mut joined,
-                        &current_addresses,
-                        !current_restricted,
-                    );
+                if effective_changed {
+                    let join_problems =
+                        sync_multicast_membership(&socket, &mut joined, &current_addresses, true);
                     log_join_report(&current_addresses, joined.len(), &join_problems);
-                    let (new_senders, new_problems) =
-                        announce_senders(&current_addresses, !current_restricted);
+                    let (new_senders, new_problems) = announce_senders(&current_addresses, true);
                     senders = new_senders;
                     sender_problems = new_problems;
                     stats.note_sender_problems(&sender_problems);
                     addresses = current_addresses;
                     senders_at = Instant::now();
                 }
-                selected = current_selected;
-                restricted = current_restricted;
                 raw_addresses = current_raw;
                 dirty = true;
                 if raw_changed {
@@ -443,9 +392,8 @@ fn run(
             }
         }
         // 兜底：即使地址没变也定期重建发送 socket（网卡抖动、VPN 抢组播路由）。
-        // 仍用当前生效地址，不能重新枚举全部地址把设置里的选择覆盖掉。
         if senders_at.elapsed() >= Duration::from_secs(60) {
-            let (new_senders, new_problems) = announce_senders(&addresses, !restricted);
+            let (new_senders, new_problems) = announce_senders(&addresses, true);
             senders = new_senders;
             sender_problems = new_problems;
             stats.note_sender_problems(&sender_problems);

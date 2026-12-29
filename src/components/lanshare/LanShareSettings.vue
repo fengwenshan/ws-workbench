@@ -1,11 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Select, message } from 'ant-design-vue'
-import {
-  setLanShareDiscoveryIp,
-  setLanShareDownloadDir,
-  type LanShareSnapshot,
-} from '@/api/lanshare'
+import { message } from 'ant-design-vue'
+import { setLanShareDownloadDir, type LanShareSnapshot } from '@/api/lanshare'
 import { openDir } from '@/api/system'
 import { pickDirectory } from '@/utils/dialog'
 import LanAliasEditor from './LanAliasEditor.vue'
@@ -29,34 +25,11 @@ const emit = defineEmits<{
 }>()
 
 const savingDir = ref(false)
-const savingDiscovery = ref(false)
 
 const localAddressList = computed(() => props.snapshot?.local_addresses ?? [])
-const activeDiscoveryList = computed(() => props.snapshot?.active_discovery_addresses ?? [])
-const activeDiscoverySet = computed(() => new Set(activeDiscoveryList.value))
-/** 下拉里的「全部网卡（自动）」用空串表示，保存时再转成 null */
-const AUTO_DISCOVERY = ''
-const discoveryValue = computed(() => props.snapshot?.discovery_ip ?? AUTO_DISCOVERY)
-const discoveryOptions = computed(() => {
-  const options: { value: string; label: string }[] = [
-    { value: AUTO_DISCOVERY, label: '全部网卡（自动）' },
-  ]
-  for (const ip of props.snapshot?.discovery_addresses ?? []) {
-    options.push({ value: ip, label: ip })
-  }
-  const selected = props.snapshot?.discovery_ip ?? ''
-  // 选定的地址已经不在本机：照样显示出来，由右侧的生效地址说明已回退
-  if (selected && !options.some((item) => item.value === selected)) {
-    options.push({ value: selected, label: `${selected}（当前不可用）` })
-  }
-  return options
-})
-const discoveryFallback = computed(() => {
-  const snapshot = props.snapshot
-  if (!snapshot) return true
-  if (!snapshot.discovery_ip) return true
-  return !snapshot.discovery_addresses.includes(snapshot.discovery_ip)
-})
+const activeDiscoverySet = computed(
+  () => new Set(props.snapshot?.active_discovery_addresses ?? []),
+)
 /** 身份是主网卡 MAC 时完整显示；取不到 MAC 回退 UUID 时按设计只给短指纹（title 仍显示全量） */
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i
 const deviceIdFull = computed(() => props.snapshot?.fingerprint ?? '')
@@ -71,21 +44,6 @@ function errorText(err: unknown): string {
   if (typeof err === 'string') return err
   if (err instanceof Error) return err.message
   return String(err)
-}
-
-async function onDiscoveryChange(value: unknown) {
-  if (!props.snapshot || savingDiscovery.value) return
-  const next = String(value)
-  if (next === discoveryValue.value) return
-  savingDiscovery.value = true
-  try {
-    emit('updated', await setLanShareDiscoveryIp(next || null))
-    message.success('广播地址已更新')
-  } catch (err) {
-    message.error(`设置广播地址失败：${errorText(err)}`)
-  } finally {
-    savingDiscovery.value = false
-  }
 }
 
 async function chooseDownloadDir() {
@@ -206,40 +164,13 @@ async function openDownloadDir() {
                     :key="ip"
                     class="address-chip"
                     :class="{ 'is-broadcast': activeDiscoverySet.has(ip) }"
-                    :title="activeDiscoverySet.has(ip) ? '正在用于广播发现' : '未用于广播发现'"
+                    :title="activeDiscoverySet.has(ip) ? '绿色：正在用于广播发现' : '未用于广播发现'"
                   >
                     {{ ip }}
                   </span>
                 </span>
               </div>
               <p v-else class="setting-value">未获取到可用网卡地址</p>
-            </div>
-
-            <div class="setting-row">
-              <span class="setting-label">广播地址</span>
-              <div class="setting-value discovery-line">
-                <Select
-                  :value="discoveryValue"
-                  :options="discoveryOptions"
-                  :disabled="savingDiscovery"
-                  :loading="savingDiscovery"
-                  class="discovery-select"
-                  @change="onDiscoveryChange"
-                />
-                <span v-if="discoveryFallback" class="discovery-active">
-                  <span v-if="activeDiscoveryList.length" class="address-list mono">
-                    <span
-                      v-for="ip in activeDiscoveryList"
-                      :key="ip"
-                      class="address-chip is-broadcast"
-                      title="正在用于广播发现"
-                    >
-                      {{ ip }}
-                    </span>
-                  </span>
-                  <template v-else>未获取到可用网卡地址</template>
-                </span>
-              </div>
             </div>
 
             <div class="setting-row">
@@ -420,7 +351,7 @@ async function openDownloadDir() {
   font-family: var(--font-mono);
 }
 
-/* 地址标签：当前参与广播发现的项用浅灰底 + 深色加粗，未参与项弱化 */
+/* 地址标签：当前参与广播发现的项用绿色底 + 绿色加粗文字 + 绿点，未参与项弱化 */
 .address-list {
   display: inline-flex;
   flex-wrap: wrap;
@@ -435,26 +366,19 @@ async function openDownloadDir() {
   white-space: nowrap;
 }
 .address-chip.is-broadcast {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--success-soft);
+  color: var(--success-text);
   font-weight: 600;
 }
-
-/* 广播地址：下拉选择发现网卡；自动 / 回退时把实际生效的地址列在旁边 */
-.discovery-line {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-.discovery-select {
-  width: 200px;
-}
-.discovery-active {
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--text-muted);
-  word-break: break-all;
+.address-chip.is-broadcast::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 6px;
+  background: var(--success);
 }
 
 @media (max-width: 760px) {

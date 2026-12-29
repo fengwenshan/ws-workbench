@@ -93,16 +93,10 @@ fn run(inner: InnerRef, http_port: u16, stop: Arc<AtomicBool>, changed: Arc<Atom
             .unwrap_or(true);
         if due {
             last_scan = Some(Instant::now());
-            // 与发现线程同一套规则：指定了网卡就只扫该地址所在网段，否则扫全部
-            // 候选地址所在网段。前缀从网卡拿（VPN 可能是 /22），不能固定按 /24。
+            // 自动使用全部可用网卡所在网段；前缀从网卡拿（VPN 可能是 /22），不能固定按 /24。
             let networks = super::local_discovery_networks();
-            let candidates: Vec<String> =
-                networks.iter().map(|network| network.ip.clone()).collect();
-            let selected = lock_inner(&inner).settings.discovery_ip.clone();
-            let addresses = super::effective_discovery_addresses(selected.as_deref(), &candidates);
-            let active_networks = networks_for_addresses(&networks, &addresses);
-            let targets = scan_targets(&active_networks);
-            let ranges = scan_ranges(&active_networks);
+            let targets = scan_targets(&networks);
+            let ranges = scan_ranges(&networks);
             if ranges != last_ranges {
                 super::logs::info(format!(
                     "子网扫描范围：{}（{} 个地址）",
@@ -131,18 +125,6 @@ fn run(inner: InnerRef, http_port: u16, stop: Arc<AtomicBool>, changed: Arc<Atom
         // 停止时最多等 200ms，和 PROBE_TIMEOUT 一个量级
         std::thread::sleep(Duration::from_millis(200));
     }
-}
-
-/// 按生效地址筛选出要扫描的网段，保留地址与前缀的对应关系。
-fn networks_for_addresses(
-    networks: &[DiscoveryNetwork],
-    addresses: &[String],
-) -> Vec<DiscoveryNetwork> {
-    networks
-        .iter()
-        .filter(|network| addresses.iter().any(|ip| ip == &network.ip))
-        .cloned()
-        .collect()
 }
 
 /// 实际扫描时使用的前缀：过宽的网段截到 `/22`，避免一次展开几万个地址。
@@ -382,20 +364,15 @@ mod tests {
 
     /// 手工冒烟：在真实网络上跑一轮扫描，只打印结果不注入任何状态。
     /// `cargo test --lib -- --ignored real_lan_scan --nocapture`
-    /// 可设置 `LANSHARE_SCAN_IP=192.168.136.98` 只扫指定本机地址所在网段。
     #[test]
     #[ignore = "需要真实局域网，手工冒烟用"]
     fn real_lan_scan() {
         let started = Instant::now();
         let networks = super::super::local_discovery_networks();
-        let candidates: Vec<String> = networks.iter().map(|network| network.ip.clone()).collect();
-        let selected = std::env::var("LANSHARE_SCAN_IP").ok();
-        let addresses = super::super::effective_discovery_addresses(selected.as_deref(), &candidates);
-        let active_networks = networks_for_addresses(&networks, &addresses);
-        let targets = scan_targets(&active_networks);
+        let targets = scan_targets(&networks);
         println!(
             "扫描网段 {}，目标 {} 个，用时 {:?}",
-            scan_ranges(&active_networks).join("、"),
+            scan_ranges(&networks).join("、"),
             targets.len(),
             started.elapsed()
         );
@@ -445,28 +422,19 @@ mod tests {
         assert!(!targets.contains(&Ipv4Addr::new(10, 1, 2, 3)));
     }
 
-    /// 指定网卡后只扫该地址所在网段，不会再带上其它网卡（例如 LAN 或 VPN）。
+    /// 自动模式覆盖全部本机网卡网段（例如 LAN /24 + VPN /22），目标去重。
     #[test]
-    fn scan_targets_follow_selected_network_only() {
+    fn scan_targets_cover_all_networks() {
         let networks = [
             network("192.168.3.2", 24),
             network("192.168.136.98", 22),
         ];
-        let candidates: Vec<String> = networks.iter().map(|item| item.ip.clone()).collect();
-        let addresses = super::super::effective_discovery_addresses(
-            Some("192.168.3.2"),
-            &candidates,
-        );
-        let selected = networks_for_addresses(&networks, &addresses);
-        let targets = scan_targets(&selected);
-        assert_eq!(targets.len(), 253);
+        let targets = scan_targets(&networks);
+        assert_eq!(targets.len(), 253 + 1021);
         assert!(!targets.contains(&Ipv4Addr::new(192, 168, 3, 2)));
-        assert!(targets
-            .iter()
-            .all(|ip| ip.octets()[..3] == [192, 168, 3]));
-        assert!(!targets
-            .iter()
-            .any(|ip| ip.octets()[..3] == [192, 168, 136]));
+        assert!(!targets.contains(&Ipv4Addr::new(192, 168, 136, 98)));
+        assert!(targets.contains(&Ipv4Addr::new(192, 168, 3, 5)));
+        assert!(targets.contains(&Ipv4Addr::new(192, 168, 139, 212)));
     }
 
     #[test]

@@ -106,8 +106,6 @@ function fixtures() {
       download_dir: '/Users/you/Downloads',
       download_dir_custom: false,
       local_addresses: ['192.168.1.110'],
-      discovery_ip: null,
-      discovery_addresses: ['192.168.1.110'],
       active_discovery_addresses: ['192.168.1.110'],
       peers: [
         {
@@ -228,7 +226,6 @@ export function installBrowserTauriShim(): void {
     vault_encrypt: () => 'v1.preview',
     vault_decrypt: () => '',
     lan_share_snapshot: () => data.lanSnapshot,
-    lan_share_set_discovery_ip: () => data.lanSnapshot,
     lan_share_unread_total: () => 0,
     lan_share_conversations: () => data.lanConversations,
     lan_share_messages: () => data.lanMessages,
